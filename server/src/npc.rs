@@ -348,7 +348,7 @@ fn buy_good(state: &SharedState, session_id: u64, npc_object_id: u32, goods_inde
         };
         if gold < price {
             to_session.push(ServerMessage::Chat { message: "金币不足".into(), chat_type: 1 });
-        } else if inventory_len >= 40 {
+        } else if inventory_len >= crate::state::BAG_SLOTS as usize {
             to_session.push(ServerMessage::Chat { message: "背包已满".into(), chat_type: 1 });
         } else {
             let item = match guard.make_item(item_index, good.count) {

@@ -5,6 +5,7 @@
 //! 地图、战斗、背包、技能、NPC 对话等纵切玩法。
 
 mod gfx;
+mod ui;
 
 use gfx::{Resources, FLOOR_ITEMS_LIB};
 use rustcrystal_common::data::MapGrid;
@@ -14,7 +15,7 @@ use rustcrystal_common::protocol::{
     SelectInfo, ServerMessage, UserItemView,
 };
 use sdl3::event::Event;
-use sdl3::keyboard::Keycode;
+use sdl3::keyboard::{Keycode, Mod};
 use sdl3::mouse::MouseButton;
 use sdl3::pixels::Color;
 use sdl3::rect::Rect;
@@ -181,6 +182,12 @@ enum Screen { Login, Select, Game }
 struct GameState {
     map_title: String,
     map_file: String,
+    map_width: i32,
+    map_height: i32,
+    /// 当前地图在小地图库 `MMap.Lib` 里使用的帧号（`MapInfoPacket.mini_map`）。
+    mini_map: u16,
+    big_map: u16,
+    map_light: u8,
     grid: Option<Arc<MapGrid>>,
     x: i32,
     y: i32,
@@ -329,7 +336,21 @@ struct App {
     class_id: u8,
     chat_input: String,
     show_bag: bool,
-    show_skills: bool,
+    /// 背包当前页（0 第一页 6..45，1 第二页 46..85）。
+    game_inventory_page: usize,
+    /// 人物面板（原版 `CharacterDialog`）：关闭/打开 + 当前页（0 人物/1 属性/2 状态/3 技能）。
+    show_character: bool,
+    char_page: u8,
+    char_start: usize,
+    /// 聊天框档位（原版 `ChatDialog.WindowSize` 0/1/2）与当前顶部行号。
+    chat_size: usize,
+    chat_start: usize,
+    chat_filter: usize,
+    /// 原版腰带栏（默认显示）及翻转状态。
+    show_belt: bool,
+    belt_flipped: bool,
+    show_buffs_expanded: bool,
+    last_click: Option<(Instant, i32, i32)>,
     game: GameState,
     net: Option<NetClient>,
     gfx: Resources,
@@ -364,7 +385,13 @@ impl App {
             reg_account: String::new(), reg_password: String::new(), reg_confirm: String::new(),
             status, screen: Screen::Login, characters: Vec::new(), selected: None,
             new_name: String::new(), gender: 0, class_id: 0, chat_input: String::new(),
-            show_bag: false, show_skills: false, game: GameState::default(), net: None, gfx,
+            show_bag: false,
+            game_inventory_page: 0,
+            show_character: false, char_page: 0, char_start: 0,
+            chat_size: 0, chat_start: 0, chat_filter: 0,
+            show_belt: true, belt_flipped: false, show_buffs_expanded: false,
+            last_click: None,
+            game: GameState::default(), net: None, gfx,
             focus: InputFocus::LoginAccount, mouse: (0.0, 0.0), mouse_down: false,
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
@@ -390,10 +417,16 @@ impl App {
         self.game.npc_dialog = None;
         self.game.map_title = info.title.clone();
         self.game.map_file = info.file_name.clone();
+        self.game.mini_map = info.mini_map;
+        self.game.big_map = info.big_map;
+        self.game.map_light = info.light;
         self.game.x = x;
         self.game.y = y;
         self.game.direction = direction;
-        self.game.grid = rustcrystal_common::data::load_map_grid(&self.maps_dir, &info.file_name).ok().map(Arc::new);
+        let grid = rustcrystal_common::data::load_map_grid(&self.maps_dir, &info.file_name).ok();
+        self.game.map_width = grid.as_ref().map(|g| g.width as i32).unwrap_or(0);
+        self.game.map_height = grid.as_ref().map(|g| g.height as i32).unwrap_or(0);
+        self.game.grid = grid.map(Arc::new);
         self.status = format!("已进入地图「{}」", self.game.map_title);
     }
 
@@ -628,6 +661,7 @@ impl App {
             ServerMessage::Chat { message, .. } => {
                 self.game.chat.push(message);
                 if self.game.chat.len() > 100 { self.game.chat.remove(0); }
+                self.on_chat_message();
             }
             ServerMessage::ObjectMonster(m) => {
                 let now = Instant::now();
@@ -905,8 +939,40 @@ impl App {
         if let Some(field) = self.focused_text() { field.push_str(text); }
     }
 
-    fn on_key(&mut self, code: Keycode) {
+    fn on_key(&mut self, code: Keycode, mods: Mod) {
         if self.door_opening { return; }
+        if self.screen == Screen::Game {
+            // F1..F8 施放技能栏 1，Ctrl+F1..F8 施放技能栏 2（原版 SkillBarDialog 的 1/2 栏绑定）。
+            let f_slot = match code {
+                Keycode::F1 => Some(0usize), Keycode::F2 => Some(1), Keycode::F3 => Some(2),
+                Keycode::F4 => Some(3), Keycode::F5 => Some(4), Keycode::F6 => Some(5),
+                Keycode::F7 => Some(6), Keycode::F8 => Some(7), _ => None,
+            };
+            if let Some(slot) = f_slot {
+                let ctrl = mods.contains(Mod::LCTRLMOD) || mods.contains(Mod::RCTRLMOD);
+                self.cast_bar_slot(if ctrl { 1 } else { 0 }, slot);
+                return;
+            }
+            if self.focus == InputFocus::Chat {
+                match code {
+                    Keycode::Backspace => { self.chat_input.pop(); }
+                    Keycode::Return => {
+                        if !self.chat_input.is_empty() {
+                            let message = std::mem::take(&mut self.chat_input);
+                            self.send(ClientMessage::Chat { message });
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match code {
+                Keycode::B => { self.show_bag = !self.show_bag; return; }
+                Keycode::C => { self.toggle_character_page(0); return; }
+                Keycode::N => { self.toggle_character_page(3); return; }
+                _ => {}
+            }
+        }
         match code {
             Keycode::Backspace => { if let Some(field) = self.focused_text() { field.pop(); } }
             Keycode::Return => {
@@ -928,12 +994,13 @@ impl App {
             Keycode::Right | Keycode::D => self.move_player(2),
             Keycode::Down | Keycode::S => self.move_player(4),
             Keycode::Left | Keycode::A => self.move_player(6),
-            // 空格/B/N 只在游戏画面生效，避免在输入框里打空格触发攻击或误开面板。
+            // 空格只在游戏画面生效，避免在输入框里打空格触发攻击。
             Keycode::Space if self.screen == Screen::Game => {
                 self.send(ClientMessage::Attack { direction: self.game.direction, spell: 0 });
             }
             Keycode::B if self.screen == Screen::Game => { self.show_bag = !self.show_bag; }
-            Keycode::N if self.screen == Screen::Game => { self.show_skills = !self.show_skills; }
+            Keycode::C if self.screen == Screen::Game => { self.toggle_character_page(0); }
+            Keycode::N if self.screen == Screen::Game => { self.toggle_character_page(3); }
             Keycode::_1 => self.cast_slot(0),
             Keycode::_2 => self.cast_slot(1),
             Keycode::_3 => self.cast_slot(2),
@@ -984,7 +1051,7 @@ impl App {
         match self.screen {
             Screen::Login => self.login_click(x, y),
             Screen::Select => self.select_click(x, y),
-            Screen::Game => self.game_click(x, y),
+            Screen::Game => self.game_click_btn(x, y, 0, false),
         }
     }
 }
@@ -1073,18 +1140,6 @@ impl App {
             else if hit || selected { hover }
             else { normal };
         self.draw_image(canvas, lib, index, x, y, false);
-    }
-
-    fn draw_bar(canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32, ratio: f32, color: Color) {
-        canvas.set_draw_color(Color::RGB(18, 20, 22));
-        let _ = canvas.fill_rect(Rect::new(x, y, w as u32, h as u32));
-        let filled = ((w as f32) * ratio.clamp(0.0, 1.0)) as u32;
-        if filled > 0 {
-            canvas.set_draw_color(color);
-            let _ = canvas.fill_rect(Rect::new(x + 1, y + 1, filled.saturating_sub(2), (h - 2) as u32));
-        }
-        canvas.set_draw_color(Color::RGB(126, 104, 64));
-        let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
     }
 
     fn draw_panel(canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32) {
@@ -1249,107 +1304,6 @@ impl App {
     fn world_to_object_screen(&self, x: i32, y: i32) -> (i32, i32) {
         let (fx, fy) = self.world_to_screen(x, y);
         (fx + cell_view_offset().0, fy)
-    }
-
-    fn draw_minimap(&self, canvas: &mut Canvas<Window>, x: i32, y: i32, size: i32) {
-        let Some(grid) = self.game.grid.as_ref() else { return };
-        let cells = 32;
-        let cell = (size / cells).max(1);
-        Self::draw_panel(canvas, x, y, size, size);
-        for dy in -(cells / 2)..(cells / 2) {
-            for dx in -(cells / 2)..(cells / 2) {
-                let wx = self.game.x + dx;
-                let wy = self.game.y + dy;
-                if !grid.in_bounds(wx, wy) { continue; }
-                canvas.set_draw_color(if grid.is_walkable(wx, wy) {
-                    Color::RGB(72, 84, 72)
-                } else {
-                    Color::RGB(38, 36, 32)
-                });
-                let _ = canvas.fill_rect(Rect::new(
-                    x + 1 + (dx + cells / 2) * cell,
-                    y + 1 + (dy + cells / 2) * cell,
-                    cell as u32, cell as u32,
-                ));
-            }
-        }
-        for npc in self.game.npcs.values() {
-            let dx = npc.x - self.game.x;
-            let dy = npc.y - self.game.y;
-            if dx.abs() < cells / 2 && dy.abs() < cells / 2 {
-                canvas.set_draw_color(Color::RGB(80, 220, 210));
-                let _ = canvas.fill_rect(Rect::new(
-                    x + 1 + (dx + cells / 2) * cell,
-                    y + 1 + (dy + cells / 2) * cell, cell as u32, cell as u32));
-            }
-        }
-        for monster in self.game.monsters.values() {
-            let dx = monster.x - self.game.x;
-            let dy = monster.y - self.game.y;
-            if dx.abs() < cells / 2 && dy.abs() < cells / 2 {
-                canvas.set_draw_color(Color::RGB(220, 96, 72));
-                let _ = canvas.fill_rect(Rect::new(
-                    x + 1 + (dx + cells / 2) * cell,
-                    y + 1 + (dy + cells / 2) * cell, cell as u32, cell as u32));
-            }
-        }
-        canvas.set_draw_color(Color::RGB(255, 226, 110));
-        let _ = canvas.fill_rect(Rect::new(x + size / 2, y + size / 2, cell as u32, cell as u32));
-    }
-
-    fn draw_hud(&mut self, canvas: &mut Canvas<Window>) {
-        Self::draw_panel(canvas, 0, 0, SCREEN_W as i32, 28);
-        let name = format!("{}  Lv{}", self.game.name, self.game.level);
-        let map = format!("{} ({}, {})", self.game.map_title, self.game.x, self.game.y);
-        let gold = format!("金币 {}", self.game.gold);
-        self.draw_text(canvas, &name, 10, 6, 14, Color::RGB(240, 222, 182));
-        self.draw_text(canvas, &map, 210, 6, 14, Color::RGB(198, 188, 164));
-        self.draw_text(canvas, &gold, 820, 6, 14, Color::RGB(240, 208, 112));
-        Self::draw_bar(canvas, 10, 30, 180, 12,
-            self.game.hp as f32 / self.game.max_hp.max(1) as f32, Color::RGB(210, 70, 62));
-        Self::draw_bar(canvas, 10, 44, 180, 12,
-            self.game.mp as f32 / self.game.max_mp.max(1) as f32, Color::RGB(70, 130, 220));
-        let hp_text = format!("{} / {}", self.game.hp, self.game.max_hp.max(1));
-        let mp_text = format!("{} / {}", self.game.mp, self.game.max_mp.max(1));
-        self.draw_text(canvas, &hp_text, 196, 28, 12, Color::RGB(238, 190, 176));
-        self.draw_text(canvas, &mp_text, 196, 42, 12, Color::RGB(178, 204, 240));
-    }
-
-    fn draw_equipment_panel(&mut self, canvas: &mut Canvas<Window>) {
-        let names: Vec<String> = (0..14).map(|slot| {
-            self.game.equipment.get(slot)
-                .and_then(|entry| entry.as_ref())
-                .map(|(_, item)| item.name.clone())
-                .unwrap_or_default()
-        }).collect();
-        let slots = ["武器", "盔甲", "头盔", "项链", "戒指1", "戒指2", "手镯1",
-                     "手镯2", "鞋子", "腰带", "勋章", "宝石", "护符", "副手"];
-        let (x, y) = (848, 32);
-        Self::draw_panel(canvas, x, y, 168, 240);
-        self.draw_text(canvas, "装备", x + 12, y + 8, 15, Color::RGB(240, 212, 150));
-        for (i, label) in slots.iter().enumerate() {
-            let sy = y + 30 + i as i32 * 14;
-            let text = if names[i].is_empty() { label.to_string() } else { names[i].clone() };
-            let color = if names[i].is_empty() { Color::RGB(122, 116, 100) } else { Color::RGB(226, 210, 168) };
-            self.draw_text(canvas, &text, x + 12, sy, 12, color);
-        }
-    }
-
-    fn draw_hotkey_bar(&mut self, canvas: &mut Canvas<Window>) {
-        let magics: Vec<_> = self.game.magics.iter().take(8).cloned().collect();
-        let (x, y) = (8, SCREEN_H as i32 - 180);
-        Self::draw_panel(canvas, x, y, 8 * 78 + 4, 30);
-        for i in 0..8 {
-            let bx = x + 2 + i as i32 * 78;
-            canvas.set_draw_color(if i < magics.len() { Color::RGB(58, 50, 36) } else { Color::RGB(34, 32, 30) });
-            let _ = canvas.fill_rect(Rect::new(bx, y + 2, 74, 26));
-            canvas.set_draw_color(Color::RGB(126, 104, 64));
-            let _ = canvas.draw_rect(Rect::new(bx, y + 2, 74, 26));
-            self.draw_text(canvas, &format!("{}", i + 1), bx + 4, y + 7, 12, Color::RGB(228, 196, 120));
-            if let Some(magic) = magics.get(i) {
-                self.draw_text(canvas, &magic.name, bx + 20, y + 7, 12, Color::RGB(226, 216, 190));
-            }
-        }
     }
 
     /// 自己的纸娃娃外观：职业/性别/发型 + 装备栏武器/衣服的 Shape/Effect
@@ -1917,86 +1871,6 @@ impl App {
         canvas.present();
     }
 
-    /// 只绘制不提交（离屏截图测试用；正常主循环走 `draw_game`）。
-    fn draw_game_frame(&mut self, canvas: &mut Canvas<Window>) {
-        canvas.set_draw_color(Color::RGB(8, 10, 12));
-        canvas.clear();
-        self.draw_world(canvas);
-
-        self.draw_hud(canvas);
-        self.draw_minimap(canvas, 8, 58, 160);
-        self.draw_equipment_panel(canvas);
-        self.draw_hotkey_bar(canvas);
-
-        if let Some(stats) = self.game.stats.clone() {
-            let line = format!("DC {}-{}  MC {}-{}  AC {}-{}  幸运 {}  暴击 {}%  吸血 {}%  经验 {}",
-                stats.min_dc, stats.max_dc, stats.min_mc, stats.max_mc, stats.min_ac, stats.max_ac,
-                stats.luck, stats.crit, stats.lifesteal, self.game.exp);
-            self.draw_text(canvas, &line, 200, 58, 13, Color::RGB(184, 218, 182));
-        }
-        let buffs: Vec<String> = self.game.buffs.iter().map(|(label, _)| label.clone()).collect();
-        if !buffs.is_empty() {
-            self.draw_text(canvas, &format!("状态：{}", buffs.join(" / ")), 200, 76, 13,
-                Color::RGB(180, 230, 200));
-        }
-
-        let chat_y = SCREEN_H as i32 - 148;
-        Self::draw_panel(canvas, 0, chat_y, SCREEN_W as i32, 148);
-        let start = self.game.chat.len().saturating_sub(6);
-        let chat: Vec<String> = self.game.chat[start..].to_vec();
-        for (i, line) in chat.iter().enumerate() {
-            self.draw_text(canvas, line, 8, chat_y + 8 + i as i32 * 18, 14, Color::RGB(216, 210, 196));
-        }
-        self.draw_input(canvas, 8, SCREEN_H as i32 - 28, 620, 22, &self.chat_input.clone(), false,
-            self.focus == InputFocus::Chat);
-        self.draw_text(canvas, "Enter发送 B背包 N技能 1-8施放 空格攻击 WASD移动 ESC关闭窗口",
-            640, SCREEN_H as i32 - 26, 13, Color::RGB(176, 168, 148));
-
-        if self.show_bag { self.draw_bag(canvas); }
-        if self.show_skills { self.draw_skills(canvas); }
-        if let Some(dialog) = self.game.npc_dialog.clone() { self.draw_npc_dialog(canvas, &dialog); }
-    }
-
-    fn draw_bag(&mut self, canvas: &mut Canvas<Window>) {
-        let (x, y): (i32, i32) = (120, 90);
-        canvas.set_draw_color(Color::RGBA(28, 26, 24, 240));
-        let _ = canvas.fill_rect(Rect::new(x, y, 440, 400));
-        canvas.set_draw_color(Color::RGB(170, 138, 80));
-        let _ = canvas.draw_rect(Rect::new(x, y, 440, 400));
-        self.draw_text(canvas, "背包", x + 12, y + 8, 18, Color::RGB(240, 210, 150));
-        let items: Vec<_> = self.game.inventory.iter().take(15).cloned().collect();
-        for (i, item) in items.iter().enumerate() {
-            let ix = x + 12 + (i as i32 % 5) * 84;
-            let iy = y + 40 + (i as i32 / 5) * 54;
-            canvas.set_draw_color(if self.game.selected_item == Some(item.unique_id) {
-                Color::RGB(90, 72, 40)
-            } else { Color::RGB(48, 44, 38) });
-            let _ = canvas.fill_rect(Rect::new(ix, iy, 78, 48));
-            self.draw_text(canvas, &format!("{} x{}", item.name, item.count), ix + 4, iy + 6, 12, Color::RGB(228, 216, 186));
-        }
-        let use_b = Button::new(x + 12, y + 360, 90, 28, "使用");
-        let equip_b = Button::new(x + 112, y + 360, 90, 28, "装备");
-        let drop_b = Button::new(x + 212, y + 360, 90, 28, "丢弃");
-        let close_b = Button::new(x + 330, y + 360, 90, 28, "关闭");
-        for b in [&use_b, &equip_b, &drop_b, &close_b] { self.draw_button(canvas, b, true); }
-    }
-
-    fn draw_skills(&mut self, canvas: &mut Canvas<Window>) {
-        let (x, y): (i32, i32) = (600, 90);
-        canvas.set_draw_color(Color::RGBA(28, 26, 24, 240));
-        let _ = canvas.fill_rect(Rect::new(x, y, 300, 330));
-        canvas.set_draw_color(Color::RGB(170, 138, 80));
-        let _ = canvas.draw_rect(Rect::new(x, y, 300, 330));
-        self.draw_text(canvas, "技能（1-8 施放）", x + 10, y + 8, 18, Color::RGB(240, 210, 150));
-        let magics: Vec<_> = self.game.magics.iter().take(8).cloned().collect();
-        for (i, magic) in magics.iter().enumerate() {
-            let label = format!("{} [{}] Lv{} 耗蓝{}", magic.name, i + 1, magic.level, magic.base_cost);
-            self.draw_text(canvas, &label, x + 12, y + 40 + i as i32 * 30, 14, Color::RGB(224, 214, 190));
-        }
-        let close = Button::new(x + 100, y + 292, 100, 28, "关闭");
-        self.draw_button(canvas, &close, true);
-    }
-
     fn draw_npc_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog) {
         let (x, y) = (260, 110);
         canvas.set_draw_color(Color::RGBA(26, 24, 22, 242));
@@ -2139,106 +2013,6 @@ impl App {
         }
     }
 
-    fn game_click(&mut self, x: f32, y: f32) {
-        let (ix, iy) = (x as i32, y as i32);
-        let hotkey_y = SCREEN_H as i32 - 180;
-        for i in 0..8 {
-            if Rect::new(10 + i as i32 * 78, hotkey_y + 2, 74, 26).contains((ix, iy)) {
-                self.cast_slot(i);
-                return;
-            }
-        }
-        if Rect::new(8, SCREEN_H as i32 - 28, 620, 22).contains((ix, iy)) {
-            self.focus = InputFocus::Chat;
-            return;
-        }
-        if self.show_bag {
-            if Rect::new(132, 450, 90, 28).contains((ix, iy)) {
-                if let Some(id) = self.game.selected_item { self.send(ClientMessage::UseItem { unique_id: id }); }
-                return;
-            }
-            if Rect::new(232, 450, 90, 28).contains((ix, iy)) {
-                if let Some(id) = self.game.selected_item {
-                    let slot = self.game.inventory.iter().find(|v| v.unique_id == id)
-                        .map(|v| item_slot_hint(&v.name)).unwrap_or(0);
-                    self.send(ClientMessage::EquipItem { unique_id: id, slot });
-                }
-                return;
-            }
-            if Rect::new(332, 450, 90, 28).contains((ix, iy)) {
-                if let Some(id) = self.game.selected_item {
-                    self.send(ClientMessage::DropItem { unique_id: id, count: 1 });
-                }
-                return;
-            }
-            if Rect::new(450, 450, 90, 28).contains((ix, iy)) { self.show_bag = false; return; }
-            for (i, item) in self.game.inventory.iter().take(15).enumerate() {
-                let rx = 132 + (i as i32 % 5) * 84;
-                let ry = 130 + (i as i32 / 5) * 54;
-                if Rect::new(rx, ry, 78, 48).contains((ix, iy)) { self.game.selected_item = Some(item.unique_id); }
-            }
-            return;
-        }
-        if self.show_skills {
-            if Rect::new(700, 382, 100, 28).contains((ix, iy)) { self.show_skills = false; return; }
-            for (i, magic) in self.game.magics.iter().take(8).enumerate() {
-                if Rect::new(612, 130 + i as i32 * 30, 280, 26).contains((ix, iy)) {
-                    self.send(ClientMessage::Magic {
-                        spell: magic.spell, direction: self.game.direction,
-                        target_id: self.game.target.unwrap_or(0),
-                    });
-                    return;
-                }
-            }
-            return;
-        }
-        if let Some(dialog) = self.game.npc_dialog.clone() {
-            if Rect::new(460, 392, 100, 28).contains((ix, iy)) {
-                self.game.npc_dialog = None;
-                return;
-            }
-            let mut iy_line = 122;
-            for line in &dialog.lines {
-                for part in parse_dialog_parts(line) {
-                    if part.key.is_some() && iy_line <= iy && iy <= iy_line + 20 && ix >= 272 && ix <= 748 {
-                        self.game.last_npc_object_id = Some(dialog.object_id);
-                        self.send(ClientMessage::CallNpc { object_id: dialog.object_id, key: part.key.unwrap() });
-                        return;
-                    }
-                    iy_line += 22;
-                }
-            }
-            return;
-        }
-
-        let (wx, wy) = screen_to_cell_pos(self.game.x, self.game.y, ix, iy);
-        for (&id, g) in self.game.ground_gold.iter() {
-            if (g.1, g.2) == (wx, wy) { self.send(ClientMessage::PickUp { object_id: id }); return; }
-        }
-        for (&id, item) in self.game.ground_items.iter() {
-            if (item.x, item.y) == (wx, wy) { self.send(ClientMessage::PickUp { object_id: id }); return; }
-        }
-        let npc_id = self.game.npcs.iter().find(|(_, n)| (n.x - wx).abs() <= 1 && (n.y - wy).abs() <= 1)
-            .map(|(id, _)| *id);
-        if let Some(id) = npc_id {
-            self.game.last_npc_object_id = Some(id);
-            self.send(ClientMessage::CallNpc { object_id: id, key: "@main".into() });
-            return;
-        }
-        let target = self.game.monsters.iter()
-            .filter(|(_, m)| (m.x - wx).abs() <= 2 && (m.y - wy).abs() <= 2)
-            .min_by_key(|(_, m)| (m.x - wx).abs() + (m.y - wy).abs())
-            .map(|(id, m)| (*id, m.x, m.y));
-        if let Some((id, mx, my)) = target {
-            let dx = mx - self.game.x;
-            let dy = my - self.game.y;
-            let direction = if dx.abs() >= dy.abs() { if dx >= 0 { 2 } else { 6 } }
-                else if dy >= 0 { 4 } else { 0 };
-            self.game.direction = direction;
-            self.game.target = Some(id);
-            self.send(ClientMessage::Attack { direction, spell: 0 });
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2596,10 +2370,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.door_opening {
                         // 开门动画期间忽略 ESC，避免打断登录过场。
                     } else if app.screen == Screen::Game {
-                        app.show_bag = false;
-                        app.show_skills = false;
-                        app.game.npc_dialog = None;
-                        app.focus = InputFocus::None;
+                        // 原版 ESC：依次关闭 NPC 对话 / 人物面板 / 背包 / 聊天输入。
+                        if app.game.npc_dialog.is_some() {
+                            app.game.npc_dialog = None;
+                        } else if app.show_character {
+                            app.show_character = false;
+                        } else if app.show_bag {
+                            app.show_bag = false;
+                        } else if app.focus == InputFocus::Chat {
+                            app.focus = InputFocus::None;
+                        }
                     } else if app.register_open {
                         app.register_open = false;
                     } else if app.create_open {
@@ -2608,14 +2388,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break 'running;
                     }
                 }
-                Event::KeyDown { keycode: Some(code), repeat: false, .. } => app.on_key(code),
+                Event::KeyDown { keycode: Some(code), repeat: false, keymod, .. } => app.on_key(code, keymod),
                 Event::TextInput { text, .. } => app.on_text(&text),
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => {
                     app.mouse = (x, y);
                     app.mouse_down = true;
-                    app.on_click(x, y);
+                    if app.screen == Screen::Game {
+                        let (ix, iy) = (x as i32, y as i32);
+                        let now = Instant::now();
+                        let double = app.last_click.map(|(t, lx, ly)| {
+                            now.duration_since(t) <= Duration::from_millis(350)
+                                && (lx - ix).abs() <= 4 && (ly - iy).abs() <= 4
+                        }).unwrap_or(false);
+                        app.last_click = if double { None } else { Some((now, ix, iy)) };
+                        app.game_click_btn(x, y, 0, double);
+                    } else {
+                        app.last_click = None;
+                        app.on_click(x, y);
+                    }
+                }
+                Event::MouseButtonDown { mouse_btn: MouseButton::Right, x, y, .. } => {
+                    app.mouse = (x, y);
+                    if app.screen == Screen::Game { app.game_click_btn(x, y, 2, false); }
                 }
                 Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } => app.mouse_down = false,
+                Event::MouseButtonUp { mouse_btn: MouseButton::Right, .. } => app.mouse_down = false,
+                Event::MouseWheel { y, .. } => {
+                    if app.screen == Screen::Game {
+                        app.scroll_chat(if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 });
+                    }
+                }
                 Event::MouseMotion { x, y, .. } => app.mouse = (x, y),
                 _ => {}
             }

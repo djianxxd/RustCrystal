@@ -303,6 +303,13 @@ pub struct ItemInfo {
     pub stack_size: u16,
     pub durability: u16,
     pub price: u32,
+    pub weight: u16,
+    /// `Items."需要条件类型"`：0 等级、1 最大防御…11 最小道术（C# `RequiredType`）。
+    pub required_type: u8,
+    /// `Items."需要性别"`：0 不限、1 男、2 女（C# `RequiredGender` 编码）。
+    pub required_gender: u8,
+    /// `Items."需要职业"`：C# `ClassToCode` 编码（0/7 全职业、1 战士…6 战法道、100+ 为位掩码组合）。
+    pub required_class: u8,
     pub required_level: i32,
     pub min_ac: i32,
     pub max_ac: i32,
@@ -316,6 +323,34 @@ pub struct ItemInfo {
     pub max_sc: i32,
     pub hp: i32,
     pub mp: i32,
+    pub accuracy: i32,
+    pub agility: i32,
+    pub attack_speed: i32,
+    pub luck: i32,
+    pub bag_weight: i32,
+    pub hand_weight: i32,
+    pub wear_weight: i32,
+    pub reflect: i32,
+    pub strength: i32,
+    pub holy: i32,
+    pub freezing: i32,
+    pub poison_attack: i32,
+    pub magic_resist: i32,
+    pub poison_resist: i32,
+    pub health_recovery: i32,
+    pub spell_recovery: i32,
+    pub poison_recovery: i32,
+    pub crit_rate: i32,
+    pub crit_damage: i32,
+    pub hp_rate_percent: i32,
+    pub mp_rate_percent: i32,
+    pub ac_rate_percent: i32,
+    pub mac_rate_percent: i32,
+    pub dc_rate_percent: i32,
+    pub mc_rate_percent: i32,
+    pub sc_rate_percent: i32,
+    pub attack_speed_rate_percent: i32,
+    pub hp_steal: i32,
 }
 
 /// 装备的专属效果类别。数值由物品名称与模板字段共同判定，保持纵切实现的简单可验证。
@@ -347,6 +382,41 @@ impl ItemInfo {
             19 => Some(13),// Mount
             _ => None,
         }
+    }
+
+    /// 可穿戴的性别位掩码（C# `RequiredGender`：1 男、2 女、3 不限）。
+    pub fn required_gender_mask(&self) -> u8 {
+        match self.required_gender {
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        }
+    }
+
+    /// 可穿戴的职业位掩码（C# `RequiredClass`：1 战士、2 法师、4 道士、8 刺客、16 弓手）。
+    /// 数据库 `需要职业` 采用 `ClassToCode` 顺序编码，0/7 表示全部职业。
+    pub fn required_class_mask(&self) -> u8 {
+        match self.required_class {
+            0 | 7 => 0x1F,
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            5 => 16,
+            6 => 1 | 2 | 4,
+            code if code >= 100 => (code - 100) as u8,
+            _ => 0x1F,
+        }
+    }
+
+    pub fn class_allowed(&self, class_id: u8) -> bool {
+        let bit = 1u8 << class_id.min(4);
+        self.required_class_mask() & bit != 0
+    }
+
+    pub fn gender_allowed(&self, gender: u8) -> bool {
+        let bit = if gender == 1 { 2 } else { 1 };
+        self.required_gender_mask() & bit != 0
     }
 
     /// 装备专属效果：优先认名字里的经典特效词，再退回属性列。
@@ -570,32 +640,74 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         entities.npcs.insert(info.id, info);
     }
 
-    // 物品表：编号、名称、分类、品级、图像、堆叠、持久、价格、需求等级与攻防属性。
+    // 物品表：编号、名称、分类、品级、图像、堆叠、持久、价格、需求限制与全部属性列。
     let mut stmt = conn.prepare(
         "SELECT \"物品编号\",\"物品名称\",\"分类\",\"品级\",\"图像编号\",\"外观\",\"效果\",\"堆叠上限\",\"持久\",\"价格\", \
-         \"需要条件数值\",\"属性_最小防御\",\"属性_最大防御\",\"属性_最小魔防\",\"属性_最大魔防\", \
+         \"重量\",\"需要条件类型\",\"需要性别\",\"需要职业\",\"需要条件数值\", \
+         \"属性_最小防御\",\"属性_最大防御\",\"属性_最小魔防\",\"属性_最大魔防\", \
          \"属性_最小攻击\",\"属性_最大攻击\",\"属性_最小魔法\",\"属性_最大魔法\", \
-         \"属性_最小道术\",\"属性_最大道术\",\"属性_生命上限\",\"属性_魔法上限\" FROM \"Items\""
+         \"属性_最小道术\",\"属性_最大道术\",\"属性_生命上限\",\"属性_魔法上限\", \
+         \"属性_准确\",\"属性_敏捷\",\"属性_攻击速度\",\"属性_幸运\", \
+         \"属性_背包负重\",\"属性_腕力\",\"属性_穿戴负重\",\"属性_反伤\",\"属性_强度\", \
+         \"属性_神圣\",\"属性_冰冻\",\"属性_毒攻\",\"属性_魔法躲避\",\"属性_毒物躲避\", \
+         \"属性_生命恢复\",\"属性_魔法恢复\",\"属性_毒物恢复\",\"属性_暴击率\",\"属性_暴击伤害\", \
+         \"属性_防御加成%\",\"属性_魔防加成%\",\"属性_攻击加成%\",\"属性_魔法加成%\",\"属性_道术加成%\", \
+         \"属性_攻速加成%\",\"属性_生命加成%\",\"属性_魔法值加成%\",\"属性_生命吸取%\" FROM \"Items\""
     ).map_err(|e| format!("查询 Items 失败：{e}"))?;
-    let rows = stmt.query_map([], |row| Ok(ItemInfo {
-        id: db_i64(row, 0) as i32,
-        name: db_str(row, 1),
-        kind: db_i64(row, 2) as u8,
-        grade: db_i64(row, 3) as u8,
-        image: db_i64(row, 4) as u16,
-        shape: db_i64(row, 5).max(0) as u16,
-        effect: db_i64(row, 6).max(0) as u16,
-        stack_size: (db_i64(row, 7).max(1)) as u16,
-        durability: db_i64(row, 8) as u16,
-        price: db_i64(row, 9).max(0) as u32,
-        required_level: db_i64(row, 10) as i32,
-        min_ac: db_i64(row, 11) as i32, max_ac: db_i64(row, 12) as i32,
-        min_mac: db_i64(row, 13) as i32, max_mac: db_i64(row, 14) as i32,
-        min_dc: db_i64(row, 15) as i32, max_dc: db_i64(row, 16) as i32,
-        min_mc: db_i64(row, 17) as i32, max_mc: db_i64(row, 18) as i32,
-        min_sc: db_i64(row, 19) as i32, max_sc: db_i64(row, 20) as i32,
-        hp: db_i64(row, 21) as i32, mp: db_i64(row, 22) as i32,
-    })).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| {
+        let g = |i: usize| db_i64(row, i) as i32;
+        Ok(ItemInfo {
+            id: g(0),
+            name: db_str(row, 1),
+            kind: g(2) as u8,
+            grade: g(3) as u8,
+            image: g(4) as u16,
+            shape: g(5).max(0) as u16,
+            effect: g(6).max(0) as u16,
+            stack_size: g(7).max(1) as u16,
+            durability: g(8) as u16,
+            price: g(9).max(0) as u32,
+            weight: g(10).clamp(0, u16::MAX as i32) as u16,
+            required_type: g(11).clamp(0, 255) as u8,
+            required_gender: g(12).clamp(0, 255) as u8,
+            required_class: g(13).clamp(0, 255) as u8,
+            required_level: g(14),
+            min_ac: g(15), max_ac: g(16),
+            min_mac: g(17), max_mac: g(18),
+            min_dc: g(19), max_dc: g(20),
+            min_mc: g(21), max_mc: g(22),
+            min_sc: g(23), max_sc: g(24),
+            hp: g(25), mp: g(26),
+            accuracy: g(27),
+            agility: g(28),
+            attack_speed: g(29),
+            luck: g(30),
+            bag_weight: g(31),
+            hand_weight: g(32),
+            wear_weight: g(33),
+            reflect: g(34),
+            strength: g(35),
+            holy: g(36),
+            freezing: g(37),
+            poison_attack: g(38),
+            magic_resist: g(39),
+            poison_resist: g(40),
+            health_recovery: g(41),
+            spell_recovery: g(42),
+            poison_recovery: g(43),
+            crit_rate: g(44),
+            crit_damage: g(45),
+            hp_rate_percent: g(46),
+            mp_rate_percent: g(47),
+            ac_rate_percent: g(48),
+            mac_rate_percent: g(49),
+            dc_rate_percent: g(50),
+            mc_rate_percent: g(51),
+            sc_rate_percent: g(52),
+            attack_speed_rate_percent: g(53),
+            hp_steal: g(54),
+        })
+    }).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;
         entities.item_by_name.insert(info.name.clone(), info.id);

@@ -38,7 +38,11 @@ Copy-Item (Join-Path $workspace "target\release\rustcrystal-server.exe") (Join-P
 Copy-Item (Join-Path $workspace "client\native\SDL3.dll") (Join-Path $clientDir "SDL3.dll") -Force
 
 $srcData = Join-Path $CrystalRoot "Data"
-$libs = @("ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib")
+$libs = @(
+    "ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib",
+    "Items.Lib", "StateItem.Lib", "MagIcon.Lib", "MagIcon2.Lib",
+    "MMap.Lib", "UI_32bit.Lib"
+)
 foreach ($lib in $libs) {
     $src = Join-Path $srcData $lib
     if (-not (Test-Path $src)) {

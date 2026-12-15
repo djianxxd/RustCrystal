@@ -294,6 +294,14 @@ pub struct ClientMagicView {
     pub base_cost: u8,
     pub level_cost: u8,
     pub range: u8,
+    /// 快捷栏绑定键：0 未绑定，1..8 F1..F8，9..16 Ctrl+F1..F8，17..24 Shift+F1..F8。
+    pub key: u8,
+    pub need1: u16,
+    pub need2: u16,
+    pub need3: u16,
+    pub level1: u8,
+    pub level2: u8,
+    pub level3: u8,
 }
 
 impl ClientMagicView {
@@ -307,6 +315,13 @@ impl ClientMagicView {
         w.u8(self.base_cost);
         w.u8(self.level_cost);
         w.u8(self.range);
+        w.u8(self.key);
+        w.u16(self.need1);
+        w.u16(self.need2);
+        w.u16(self.need3);
+        w.u8(self.level1);
+        w.u8(self.level2);
+        w.u8(self.level3);
         w.into_inner()
     }
 
@@ -320,6 +335,13 @@ impl ClientMagicView {
             base_cost: r.u8()?,
             level_cost: r.u8()?,
             range: r.u8()?,
+            key: r.u8()?,
+            need1: r.u16()?,
+            need2: r.u16()?,
+            need3: r.u16()?,
+            level1: r.u8()?,
+            level2: r.u8()?,
+            level3: r.u8()?,
         })
     }
 }
@@ -341,6 +363,30 @@ pub struct CharacterStatsView {
     pub crit: i32,
     pub lifesteal: i32,
     pub gold: u32,
+    pub min_mac: i32,
+    pub max_mac: i32,
+    pub attack_speed: i32,
+    pub accuracy: i32,
+    pub agility: i32,
+    pub crit_damage: i32,
+    pub magic_resist: i32,
+    pub poison_resist: i32,
+    pub health_recovery: i32,
+    pub spell_recovery: i32,
+    pub poison_recovery: i32,
+    pub holy: i32,
+    pub freezing: i32,
+    pub poison_attack: i32,
+    pub bag_weight: i32,
+    pub wear_weight: i32,
+    pub hand_weight: i32,
+    pub cur_bag_weight: i32,
+    pub cur_wear_weight: i32,
+    pub cur_hand_weight: i32,
+    pub max_experience: i64,
+    pub exp: i64,
+    pub bag_slots: u16,
+    pub free_slots: u16,
 }
 
 impl CharacterStatsView {
@@ -353,6 +399,16 @@ impl CharacterStatsView {
         w.i32(self.min_ac); w.i32(self.max_ac);
         w.i32(self.luck); w.i32(self.crit); w.i32(self.lifesteal);
         w.u32(self.gold);
+        w.i32(self.min_mac); w.i32(self.max_mac);
+        w.i32(self.attack_speed); w.i32(self.accuracy); w.i32(self.agility);
+        w.i32(self.crit_damage);
+        w.i32(self.magic_resist); w.i32(self.poison_resist);
+        w.i32(self.health_recovery); w.i32(self.spell_recovery); w.i32(self.poison_recovery);
+        w.i32(self.holy); w.i32(self.freezing); w.i32(self.poison_attack);
+        w.i32(self.bag_weight); w.i32(self.wear_weight); w.i32(self.hand_weight);
+        w.i32(self.cur_bag_weight); w.i32(self.cur_wear_weight); w.i32(self.cur_hand_weight);
+        w.i64(self.max_experience); w.i64(self.exp);
+        w.u16(self.bag_slots); w.u16(self.free_slots);
         w.into_inner()
     }
 
@@ -365,6 +421,16 @@ impl CharacterStatsView {
             min_ac: r.i32()?, max_ac: r.i32()?,
             luck: r.i32()?, crit: r.i32()?, lifesteal: r.i32()?,
             gold: r.u32()?,
+            min_mac: r.i32()?, max_mac: r.i32()?,
+            attack_speed: r.i32()?, accuracy: r.i32()?, agility: r.i32()?,
+            crit_damage: r.i32()?,
+            magic_resist: r.i32()?, poison_resist: r.i32()?,
+            health_recovery: r.i32()?, spell_recovery: r.i32()?, poison_recovery: r.i32()?,
+            holy: r.i32()?, freezing: r.i32()?, poison_attack: r.i32()?,
+            bag_weight: r.i32()?, wear_weight: r.i32()?, hand_weight: r.i32()?,
+            cur_bag_weight: r.i32()?, cur_wear_weight: r.i32()?, cur_hand_weight: r.i32()?,
+            max_experience: r.i64()?, exp: r.i64()?,
+            bag_slots: r.u16()?, free_slots: r.u16()?,
         })
     }
 }
@@ -1764,6 +1830,7 @@ mod tests {
         buffer.extend(ServerMessage::NewMagic(ClientMagicView {
             spell: 31, name: "火球术".into(), level: 1, experience: 0,
             icon: 81, base_cost: 5, level_cost: 2, range: 9,
+            key: 1, need1: 100, need2: 200, need3: 300, level1: 1, level2: 2, level3: 3,
         }).encode());
         buffer.extend(ServerMessage::MagicCast {
             object_id: 5, spell: 31, target_id: 8,
@@ -1816,6 +1883,8 @@ mod tests {
             ServerMessage::NewMagic(magic) => {
                 assert_eq!(magic.spell, 31);
                 assert_eq!(magic.name, "火球术");
+                assert_eq!((magic.key, magic.need1, magic.need3, magic.level3),
+                    (1, 100, 300, 3), "技能绑定键与升级需求应随包收发");
             }
             other => panic!("NewMagic 解析错误：{other:?}"),
         }
@@ -1855,6 +1924,13 @@ mod tests {
             max_hp: 180, max_mp: 140, min_dc: 5, max_dc: 12,
             min_mc: 6, max_mc: 11, min_sc: 2, max_sc: 4,
             min_ac: 3, max_ac: 7, luck: 2, crit: 8, lifesteal: 5, gold: 900,
+            min_mac: 1, max_mac: 6, attack_speed: 4, accuracy: 9, agility: 12,
+            crit_damage: 10, magic_resist: 2, poison_resist: 3,
+            health_recovery: 4, spell_recovery: 5, poison_recovery: 6,
+            holy: 7, freezing: 8, poison_attack: 9,
+            bag_weight: 120, wear_weight: 45, hand_weight: 18,
+            cur_bag_weight: 20, cur_wear_weight: 12, cur_hand_weight: 10,
+            max_experience: 2500, exp: 1200, bag_slots: 86, free_slots: 80,
         }).encode());
         buffer.extend(ServerMessage::GainGold { amount: 120, total: 1020 }.encode());
         buffer.extend(ServerMessage::ObjectGold {
@@ -1871,6 +1947,12 @@ mod tests {
                 assert_eq!(stats.max_hp, 180);
                 assert_eq!(stats.luck, 2);
                 assert_eq!(stats.gold, 900);
+                assert_eq!((stats.min_mac, stats.max_mac, stats.attack_speed), (1, 6, 4));
+                assert_eq!((stats.accuracy, stats.agility, stats.crit_damage), (9, 12, 10));
+                assert_eq!((stats.magic_resist, stats.poison_attack, stats.holy), (2, 9, 7));
+                assert_eq!((stats.bag_weight, stats.cur_bag_weight, stats.hand_weight), (120, 20, 18));
+                assert_eq!((stats.max_experience, stats.exp, stats.bag_slots, stats.free_slots),
+                    (2500, 1200, 86, 80));
             }
             other => panic!("角色属性包解析错误：{other:?}"),
         }

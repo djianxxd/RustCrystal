@@ -217,12 +217,11 @@ pub fn player_attack(
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
             else { return };
-            let (min_dc, max_dc, _, _, _, _, _, _, _, _) = guard.character_stats(character);
-            let effects = guard.character_effects(character);
+            let effects = guard.derived_stats(character);
             (character.x, character.y, character.level, character.hp, character.mp,
-             character.exp, (min_dc, max_dc), effects)
+             character.exp, (effects.min_dc, effects.max_dc), effects)
         };
-        let max_hp = 100 + level as i32 * 5 + effects.hp_bonus;
+        let max_hp = effects.max_hp;
         let (dx, dy) = step(direction);
         let (tx, ty) = (px + dx, py + dy);
 
@@ -608,14 +607,22 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     (session.account.clone(), session.char_index, guard.start_pos,
                      session.account.clone().unwrap_or_default())
                 };
+                let (respawn_hp, respawn_mp) = account.as_ref()
+                    .and_then(|name| guard.accounts.get(name))
+                    .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
+                    .map(|c| {
+                        let d = guard.derived_stats(c);
+                        (d.max_hp, d.max_mp)
+                    })
+                    .unwrap_or((1, 1));
                 if let Some(character) = account.as_ref()
                     .and_then(|name| guard.accounts.get_mut(name))
                     .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
                 {
                     character.hp -= damage;
                     if character.hp <= 0 {
-                        character.hp = 100;
-                        character.mp = 100;
+                        character.hp = respawn_hp;
+                        character.mp = respawn_mp;
                         character.x = start_pos.0;
                         character.y = start_pos.1;
                         logs.push(format!("[战斗] {character_name} 阵亡，已在出生点复活"));

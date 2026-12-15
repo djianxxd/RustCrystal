@@ -143,26 +143,16 @@ pub fn send_loadout(state: &SharedState, session_id: u64) {
                 base_cost: info.map(|i| i.base_cost).unwrap_or(0),
                 level_cost: info.map(|i| i.level_cost).unwrap_or(0),
                 range: info.map(|i| i.range).unwrap_or(0),
+                key: m.key,
+                need1: info.map(|i| i.need1).unwrap_or(0),
+                need2: info.map(|i| i.need2).unwrap_or(0),
+                need3: info.map(|i| i.need3).unwrap_or(0),
+                level1: info.map(|i| i.level1).unwrap_or(0),
+                level2: info.map(|i| i.level2).unwrap_or(0),
+                level3: info.map(|i| i.level3).unwrap_or(0),
             }));
         }
-        let (min_dc, max_dc, min_mc, max_mc, min_sc, max_sc, min_ac, max_ac, _, _) =
-            guard.character_stats(character);
-        let fx = guard.character_effects(character);
-        out.push(ServerMessage::CharacterStats(CharacterStatsView {
-            max_hp: 100 + character.level as i32 * 5 + fx.hp_bonus,
-            max_mp: 100 + character.level as i32 * 5 + fx.mp_bonus,
-            min_dc: min_dc + fx.attack_bonus,
-            max_dc: max_dc + fx.attack_bonus,
-            min_mc: min_mc + fx.magic_bonus,
-            max_mc: max_mc + fx.magic_bonus,
-            min_sc, max_sc,
-            min_ac: min_ac + fx.defence_bonus,
-            max_ac: max_ac + fx.defence_bonus,
-            luck: fx.luck,
-            crit: fx.crit,
-            lifesteal: fx.lifesteal,
-            gold: character.gold,
-        }));
+        out.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
         out
     };
     if let Ok(guard) = state.lock() {
@@ -336,13 +326,19 @@ pub fn pick_up(
                         {
                             slot.count = slot.count.saturating_add(picked.count);
                         } else {
-                            character.inventory.push(picked);
+                            character.inventory.push(picked.clone());
                         }
                     } else {
-                        character.inventory.push(picked);
+                        character.inventory.push(picked.clone());
                     }
                 }
             }
+            to_session.push(ServerMessage::NewItemInfo(ItemInfoView {
+                item_index: view.item_index,
+                name: view.name.clone(),
+                image: view.image,
+                kind: guard.entities.items.get(&picked.item_index).map(|i| i.kind).unwrap_or(0),
+            }));
             to_session.push(ServerMessage::GainedItem(view));
             broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
             log_line = Some(format!("[物品] 玩家拾取 {name}"));
@@ -399,8 +395,8 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
             else { return };
-            let fx = guard.character_effects(c);
-            (100 + c.level as i32 * 5 + fx.hp_bonus, 100 + c.level as i32 * 5 + fx.mp_bonus)
+            let derived = guard.derived_stats(c);
+            (derived.max_hp, derived.max_mp)
         };
         let Some(character) = account.as_ref()
             .and_then(|name| guard.accounts.get_mut(name))
@@ -409,8 +405,8 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
         let is_hp = info.name.contains("金创药") || info.hp > 0;
         let is_mp = info.name.contains("魔法药") || info.mp > 0;
         if is_hp || is_mp {
-            let heal = if is_hp { info.hp.max(50) } else { 0 };
-            let mana = if is_mp { info.mp.max(50) } else { 0 };
+            let heal = if is_hp { info.hp.max(1) } else { 0 };
+            let mana = if is_mp { info.mp.max(1) } else { 0 };
             character.hp = (character.hp + heal).min(max_hp);
             character.mp = (character.mp + mana).min(max_mp);
             // 消耗一个（堆叠则数量 -1，否则移除整件）。
@@ -425,6 +421,8 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             to_session.push(ServerMessage::Chat {
                 message: format!("使用 {}，HP+{} MP+{}", info.name, heal, mana), chat_type: 1,
             });
+            let snapshot = character.clone();
+            to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
         } else {
             to_session.push(ServerMessage::Chat {
                 message: format!("{} 暂不可使用", info.name), chat_type: 1,
@@ -497,15 +495,42 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
         let mut guard = state.lock().unwrap();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         let (account, index, object_id) = (session.account.clone(), session.char_index, session.object_id);
-        let Some(character) = account.as_ref()
-            .and_then(|n| guard.accounts.get_mut(n))
-            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-        else { return };
-        let Some(pos) = character.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
+        let Some(account_name) = account.clone() else { return };
+        let (pos, item_index) = {
+            let Some(character) = guard.accounts.get(&account_name)
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+            else { return };
+            let Some(pos) = character.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
+            (pos, character.inventory[pos].item_index)
+        };
+        let Some(info) = guard.entities.items.get(&item_index).cloned() else {
+            to_session.push(ServerMessage::Chat { message: "物品数据缺失".into(), chat_type: 1 });
+            return;
+        };
+        // 槽位匹配、性别、职业与条件校验（对应 C# `MirItemCell.CheckItem`）。
+        let block = {
+            let Some(character) = guard.accounts.get(&account_name)
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+            else { return };
+            if slot as usize >= character.equipment.len() {
+                Some("无效装备槽".to_string())
+            } else if let Some(expected) = info.equip_slot() {
+                if expected != slot {
+                    Some("装备位置不匹配".to_string())
+                } else {
+                    guard.equip_block_reason(character, &info)
+                }
+            } else {
+                Some(format!("{} 不能穿戴", info.name))
+            }
+        };
         let mut changed = false;
-        if slot as usize >= character.equipment.len() {
-            to_session.push(ServerMessage::Chat { message: "无效装备槽".into(), chat_type: 1 });
+        if let Some(reason) = block {
+            to_session.push(ServerMessage::Chat { message: reason, chat_type: 1 });
         } else {
+            let Some(character) = guard.accounts.get_mut(&account_name)
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+            else { return };
             changed = true;
             let item = character.inventory.remove(pos);
             if let Some(old) = character.equipment[slot as usize].take() {
@@ -517,15 +542,13 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
         }
         guard.save();
         let looks = if changed {
-            account.as_ref()
-                .and_then(|n| guard.accounts.get(n))
+            guard.accounts.get(&account_name)
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
                 .map(|c| character_looks(&guard, c))
         } else {
             None
         };
-        if let Some(character) = account.as_ref()
-            .and_then(|n| guard.accounts.get(n))
+        if let Some(character) = guard.accounts.get(&account_name)
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
         {
             to_session.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
@@ -691,42 +714,41 @@ pub fn cast_magic(
             return;
         }
         let level = magic.level;
-        let (min_dc, max_dc, min_mc, max_mc, min_sc, max_sc, _, _, _, _) = guard.character_stats(character);
-        let effects = guard.character_effects(character);
+        let stats = guard.derived_stats(character);
         // 随机数在不可变借用期间用本地 xorshift 生成，避免与 guard 的可变借用冲突。
         let mut rng = guard.rng;
         let mut next_rand = move || {
             rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
             ((rng >> 16) as u32) as i32
         };
-        let power = if max_mc > min_mc || max_sc > min_sc {
-            let a = if max_mc > min_mc {
-                min_mc + next_rand().unsigned_abs() as i32 % (max_mc - min_mc + 1)
+        let power = if stats.max_mc > stats.min_mc || stats.max_sc > stats.min_sc {
+            let a = if stats.max_mc > stats.min_mc {
+                stats.min_mc + next_rand().unsigned_abs() as i32 % (stats.max_mc - stats.min_mc + 1)
             } else { 0 };
-            let b = if max_sc > min_sc {
-                min_sc + next_rand().unsigned_abs() as i32 % (max_sc - min_sc + 1)
+            let b = if stats.max_sc > stats.min_sc {
+                stats.min_sc + next_rand().unsigned_abs() as i32 % (stats.max_sc - stats.min_sc + 1)
             } else { 0 };
-            a + b + effects.magic_bonus
+            a + b
         } else {
-            min_dc + next_rand().unsigned_abs() as i32 % (max_dc - min_dc + 1).max(1)
-                + effects.attack_bonus
+            stats.min_dc + next_rand().unsigned_abs() as i32
+                % (stats.max_dc - stats.min_dc + 1).max(1)
         };
         let damage_base = info.power_min + info.power_add as i32 * level as i32
             + info.magic_min + info.magic_add as i32 * level as i32;
         let multiplier = info.mult_base + info.mult_add * level as f32;
         let mut damage = ((damage_base + power) as f32 * multiplier.max(0.2)) as i32;
         if damage <= 0 { damage = 1 + level as i32; }
-        let critical = effects.crit > 0 && next_rand().unsigned_abs() as i32 % 100 < effects.crit;
+        let critical = stats.crit > 0 && next_rand().unsigned_abs() as i32 % 100 < stats.crit;
         if critical { damage *= 2; }
-        let max_hp = 100 + level as i32 * 5 + effects.hp_bonus;
-        let max_mp = 100 + level as i32 * 5 + effects.mp_bonus;
+        let max_hp = stats.max_hp;
+        let max_mp = stats.max_mp;
         let (name, hp, mp) = (character.name.clone(), character.hp, character.mp);
         Some((object_id, account, index, px, py, direction, cost, level, damage,
-              power, info.effect(), effects, max_hp, max_mp,
+              power, info.effect(), stats, max_hp, max_mp,
               info.name.clone(), name, hp, mp))
     };
     let Some((object_id, account, index, px, py, direction, cost, level, damage,
-              power, effect, effects, max_hp, _max_mp, info_name, player_name,
+              power, effect, stats, max_hp, _max_mp, info_name, player_name,
               old_hp, old_mp)) = calc else { return };
 
     let mp_after_cast = (old_mp - cost).max(0);
@@ -832,7 +854,7 @@ pub fn cast_magic(
                     let poison_damage = (damage / 2).max(1);
                     if let Some((mname, exp, dead)) = damage_monster(
                         &mut guard, tid, poison_damage, object_id, direction,
-                        monster_level, effects.luck, &mut broadcast,
+                        monster_level, stats.luck, &mut broadcast,
                     ) {
                         total_exp = exp;
                         if !dead {
@@ -897,7 +919,7 @@ pub fn cast_magic(
                     }
                     let pet_id = guard.world.next_object_id;
                     guard.world.next_object_id += 1;
-                    let hp = (40 + level as i32 * 12 + effects.hp_bonus).max(20);
+                    let hp = (40 + level as i32 * 12 + stats.max_hp / 2).max(20);
                     let attack = (power / 2).max(1);
                     let pet = crate::state::Monster {
                         object_id: pet_id,
@@ -964,14 +986,14 @@ pub fn cast_magic(
                         let hit = if i == 0 { damage } else { (damage / 2).max(1) };
                         if let Some((mname, exp, dead)) = damage_monster(
                             &mut guard, *tid, hit, object_id, direction,
-                            monster_level, effects.luck, &mut broadcast,
+                            monster_level, stats.luck, &mut broadcast,
                         ) {
                             total_exp = total_exp.saturating_add(exp);
                             if dead { killed.push(mname); }
                         }
                     }
-                    if effects.lifesteal > 0 {
-                        let heal = (damage as i64 * effects.lifesteal as i64 / 100).max(1) as i32;
+                    if stats.lifesteal > 0 {
+                        let heal = (damage as i64 * stats.lifesteal as i64 / 100).max(1) as i32;
                         let (new_hp, new_mp) = match account.as_ref()
                             .and_then(|n| guard.accounts.get_mut(n))
                             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
@@ -1038,25 +1060,48 @@ fn dir_step(direction: u8) -> (i32, i32) {
     (DX[d], DY[d])
 }
 
-/// 根据角色当前装备与 Buff 生成属性面板包。
+/// 根据角色当前职业等级基础、装备与 Buff 生成属性面板包。
 pub fn stats_message(guard: &RuntimeState, character: &Character) -> CharacterStatsView {
-    let (min_dc, max_dc, min_mc, max_mc, min_sc, max_sc, min_ac, max_ac, _, _) =
-        guard.character_stats(character);
-    let fx = guard.character_effects(character);
+    let d = guard.derived_stats(character);
     CharacterStatsView {
-        max_hp: 100 + character.level as i32 * 5 + fx.hp_bonus,
-        max_mp: 100 + character.level as i32 * 5 + fx.mp_bonus,
-        min_dc: min_dc + fx.attack_bonus,
-        max_dc: max_dc + fx.attack_bonus,
-        min_mc: min_mc + fx.magic_bonus,
-        max_mc: max_mc + fx.magic_bonus,
-        min_sc, max_sc,
-        min_ac: min_ac + fx.defence_bonus,
-        max_ac: max_ac + fx.defence_bonus,
-        luck: fx.luck,
-        crit: fx.crit,
-        lifesteal: fx.lifesteal,
+        max_hp: d.max_hp,
+        max_mp: d.max_mp,
+        min_dc: d.min_dc,
+        max_dc: d.max_dc,
+        min_mc: d.min_mc,
+        max_mc: d.max_mc,
+        min_sc: d.min_sc,
+        max_sc: d.max_sc,
+        min_ac: d.min_ac,
+        max_ac: d.max_ac,
+        luck: d.luck,
+        crit: d.crit,
+        lifesteal: d.lifesteal,
         gold: character.gold,
+        min_mac: d.min_mac,
+        max_mac: d.max_mac,
+        attack_speed: d.attack_speed,
+        accuracy: d.accuracy,
+        agility: d.agility,
+        crit_damage: d.crit_damage,
+        magic_resist: d.magic_resist,
+        poison_resist: d.poison_resist,
+        health_recovery: d.health_recovery,
+        spell_recovery: d.spell_recovery,
+        poison_recovery: d.poison_recovery,
+        holy: d.holy,
+        freezing: d.freezing,
+        poison_attack: d.poison_attack,
+        bag_weight: d.bag_weight,
+        wear_weight: d.wear_weight,
+        hand_weight: d.hand_weight,
+        cur_bag_weight: d.cur_bag_weight,
+        cur_wear_weight: d.cur_wear_weight,
+        cur_hand_weight: d.cur_hand_weight,
+        max_experience: d.max_experience,
+        exp: d.exp,
+        bag_slots: d.bag_slots,
+        free_slots: d.free_slots,
     }
 }
 

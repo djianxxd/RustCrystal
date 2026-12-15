@@ -1,6 +1,6 @@
 //! 服务端内存状态与演示账号库。
 
-use rustcrystal_common::data::{load_game_entities, load_map_grid, GameEntities, ItemSpecial, MapGrid, SpawnInfo};
+use rustcrystal_common::data::{load_game_entities, load_map_grid, GameEntities, MapGrid, SpawnInfo};
 use rustcrystal_common::protocol::SelectInfo;
 use std::time::Instant;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ pub struct CharacterMagic {
     pub spell: u8,
     pub level: u8,
     pub experience: u16,
+    /// 快捷栏绑定键：0 未绑定，1..8 F1..F8，9..16 Ctrl+F1..F8，17..24 Shift+F1..F8。
+    pub key: u8,
 }
 
 /// 角色身上临时增益：1 护盾、2 攻击、3 魔法、4 迅捷。
@@ -187,17 +189,84 @@ pub struct GameWorld {
     pub next_object_id: u32,
 }
 
-/// 装备与临时增益汇总出来的专属效果。
+/// 角色完整属性汇总：职业等级基础属性 + 装备属性 + 临时 Buff，
+/// 以及负重、经验上限与背包容量（对应 C# `UserObject.RefreshStats`）。
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CharacterEffects {
-    pub hp_bonus: i32,
-    pub mp_bonus: i32,
+pub struct CharacterDerived {
+    pub max_hp: i32,
+    pub max_mp: i32,
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub min_mac: i32,
+    pub max_mac: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+    pub min_mc: i32,
+    pub max_mc: i32,
+    pub min_sc: i32,
+    pub max_sc: i32,
+    pub accuracy: i32,
+    pub agility: i32,
+    pub attack_speed: i32,
+    /// 毫秒制攻击间隔：`1400 - (攻击速度*60 + min(370, 等级*14))`，最低 550。
+    pub attack_speed_ms: i32,
     pub luck: i32,
     pub crit: i32,
+    pub crit_damage: i32,
     pub lifesteal: i32,
-    pub attack_bonus: i32,
-    pub magic_bonus: i32,
-    pub defence_bonus: i32,
+    pub magic_resist: i32,
+    pub poison_resist: i32,
+    pub health_recovery: i32,
+    pub spell_recovery: i32,
+    pub poison_recovery: i32,
+    pub holy: i32,
+    pub freezing: i32,
+    pub poison_attack: i32,
+    pub bag_weight: i32,
+    pub wear_weight: i32,
+    pub hand_weight: i32,
+    pub cur_bag_weight: i32,
+    pub cur_wear_weight: i32,
+    pub cur_hand_weight: i32,
+    pub max_experience: i64,
+    pub exp: i64,
+    pub bag_slots: u16,
+    pub free_slots: u16,
+}
+
+/// 角色背包总容量：6 个腰带格 + 80 个背包格（C# `InventoryDialog` 两页 40 格）。
+pub const BAG_SLOTS: u16 = 86;
+
+fn calc_stat(level: i32, base: f32, gain: f32) -> i32 {
+    if gain == 0.0 { return base as i32; }
+    (base + level as f32 / gain) as i32
+}
+
+fn calc_health(class_id: u8, level: i32, base: f32, gain: f32, rate: f32) -> i32 {
+    if gain == 0.0 { return base as i32; }
+    let lv = level as f32;
+    let value = if class_id == 0 {
+        base + (lv / gain + rate + lv / 20.0) * lv
+    } else {
+        base + (lv / gain + rate) * lv
+    };
+    value as i32
+}
+
+fn calc_mana(class_id: u8, level: i32, base: f32, gain: f32, rate: f32) -> i32 {
+    if gain == 0.0 { return base as i32; }
+    let lv = level as f32;
+    let value = match class_id {
+        1 => base + ((lv / gain + 2.0) * 2.2 * lv) + lv * rate,
+        2 => base + lv / gain * 2.2 * lv + lv * rate,
+        _ => base + lv * gain + lv * rate,
+    };
+    value as i32
+}
+
+fn calc_weight(level: i32, base: f32, gain: f32) -> i32 {
+    if gain == 0.0 { return base as i32; }
+    (base + (level as f32 / gain) * level as f32) as i32
 }
 
 pub struct RuntimeState {
@@ -221,6 +290,8 @@ pub struct RuntimeState {
     pub rng: u64,
     pub monster_cap: usize,
     pub next_item_unique_id: u64,
+    /// 各等级升级所需经验（`Configs/ExpList.ini` 的 `[Exp] LevelN`，索引 N-1）。
+    pub exp_table: Vec<i64>,
 }
 
 impl RuntimeState {
@@ -231,6 +302,7 @@ impl RuntimeState {
             .flat_map(|a| a.characters.iter().map(|c| c.index))
             .max()
             .unwrap_or(0) + 1;
+        let exp_table = Self::exp_table_from_ini(&root.join("Configs").join("ExpList.ini"));
         Self {
             accounts,
             sessions: HashMap::new(),
@@ -251,7 +323,26 @@ impl RuntimeState {
             rng: 0x9E3779B97F4A7C15,
             monster_cap: 180,
             next_item_unique_id,
+            exp_table,
         }
+    }
+
+    /// 读取 `Configs/ExpList.ini` 的 `[Exp] Level1..Level500`，缺失时沿用上一级数值
+    /// （与 C# `Settings.LoadEXP` 一致）。
+    fn exp_table_from_ini(path: &Path) -> Vec<i64> {
+        let Ok(config) = rustcrystal_common::data::IniConfig::load(path) else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        let mut previous = 100i64;
+        for level in 1..=500 {
+            let value = config.get("Exp", &format!("Level{level}"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(previous);
+            previous = value;
+            list.push(value);
+        }
+        list
     }
 
     pub fn next_item_id(&mut self) -> u64 {
@@ -331,72 +422,230 @@ impl RuntimeState {
                 inventory.push(item);
             }
         }
-        // 按职业给一件初始武器和对应技能。
+        // 按职业给一件初始武器和对应技能（战法道 木剑 221，刺客 铁刀 281，弓手 木弓 298）。
         let (weapon, spells): (i32, &[u8]) = match class_id {
-            1 => (990, &[31, 32]),            // 法师：火球术、抗拒火环
-            2 => (990, &[61, 62]),            // 道士：治愈术、灵魂火符
-            3 => (990, &[121, 122]),          // 刺客：集中、直刺
-            4 => (990, &[121, 122]),          // 弓手：集中、直刺
+            1 => (222, &[31, 32]),            // 法师：匕首、火球术、抗拒火环
+            2 => (222, &[61, 62]),            // 道士：匕首、治愈术、灵魂火符
+            3 => (281, &[121, 122]),          // 刺客：铁刀、集中、直刺
+            4 => (298, &[121, 122]),          // 弓手：木弓、集中、直刺
             _ => (221, &[1, 2]),              // 战士：木剑、基础剑术、攻杀剑术
         };
         let mut equipment = vec![None; 14];
         if let Some(item) = self.make_item(weapon, 1) {
             equipment[0] = Some(item);
         }
-        let magics = spells.iter().map(|&spell| CharacterMagic {
-            spell, level: 1, experience: 0,
+        let magics = spells.iter().enumerate().map(|(i, &spell)| CharacterMagic {
+            spell, level: 1, experience: 0, key: (i + 1) as u8,
         }).collect();
         (inventory, equipment, magics, 5000)
     }
 
-    /// 角色身上的装备属性合计：(min_dc, max_dc, min_mc, max_mc, min_sc, max_sc,
-    /// min_ac, max_ac, min_mac, max_mac)。
-    pub fn character_stats(&self, character: &Character) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
-        let mut dc = (1, 2);
-        let mut mc = (0, 0);
-        let mut sc = (0, 0);
-        let mut ac = (0, 0);
-        let mut mac = (0, 0);
-        for slot in character.equipment.iter().filter_map(|v| v.as_ref()) {
-            if let Some(info) = self.entities.items.get(&slot.item_index) {
-                dc.0 += info.min_dc; dc.1 += info.max_dc;
-                mc.0 += info.min_mc; mc.1 += info.max_mc;
-                sc.0 += info.min_sc; sc.1 += info.max_sc;
-                ac.0 += info.min_ac; ac.1 += info.max_ac;
-                mac.0 += info.min_mac; mac.1 += info.max_mac;
-            }
-        }
-        (dc.0, dc.1, mc.0, mc.1, sc.0, sc.1, ac.0, ac.1, mac.0, mac.1)
-    }
+    /// 角色当前完整属性：职业等级基础 + 装备属性 + 临时 Buff + 负重/经验/容量。
+    pub fn derived_stats(&self, character: &Character) -> CharacterDerived {
+        let lv = character.level.max(1) as i32;
+        let class_id = character.class_id.min(4);
 
-    /// 装备专属属性与临时 Buff 的汇总，供战斗、掉落和客户端属性面板共用。
-    pub fn character_effects(&self, character: &Character) -> CharacterEffects {
-        let mut effects = CharacterEffects::default();
-        for item in character.equipment.iter().filter_map(|v| v.as_ref()) {
+        // 各职业 CoreStats（C# `BaseStats` 构造）：HP/MP/负重/腕力/穿戴负重与基础战斗属性。
+        let (base_hp, base_mp) = match class_id {
+            1 => (calc_health(class_id, lv, 14.0, 15.0, 1.8), calc_mana(class_id, lv, 13.0, 5.0, 0.0)),
+            2 => (calc_health(class_id, lv, 14.0, 6.0, 2.5), calc_mana(class_id, lv, 13.0, 8.0, 0.0)),
+            3 => (calc_health(class_id, lv, 14.0, 4.0, 3.25), calc_mana(class_id, lv, 11.0, 5.0, 0.0)),
+            4 => (calc_health(class_id, lv, 14.0, 4.0, 3.25), calc_mana(class_id, lv, 11.0, 4.0, 0.0)),
+            _ => (calc_health(0, lv, 14.0, 4.0, 4.5), calc_mana(0, lv, 11.0, 3.5, 0.0)),
+        };
+        let (bag_w, wear_w, hand_w) = match class_id {
+            1 => (calc_weight(lv, 50.0, 5.0), calc_weight(lv, 15.0, 100.0), calc_weight(lv, 12.0, 90.0)),
+            2 => (calc_weight(lv, 50.0, 4.0), calc_weight(lv, 15.0, 50.0), calc_weight(lv, 12.0, 42.0)),
+            3 => (calc_weight(lv, 50.0, 3.5), calc_weight(lv, 15.0, 33.0), calc_weight(lv, 12.0, 30.0)),
+            4 => (calc_weight(lv, 50.0, 4.0), calc_weight(lv, 15.0, 33.0), calc_weight(lv, 12.0, 30.0)),
+            _ => (calc_weight(lv, 50.0, 3.0), calc_weight(lv, 15.0, 20.0), calc_weight(lv, 12.0, 13.0)),
+        };
+        let (accuracy, agility, min_ac, max_ac, min_mac, max_mac,
+             min_dc, max_dc, min_mc, max_mc, min_sc, max_sc) = match class_id {
+            0 => {
+                let dc = calc_stat(lv, 0.0, 5.0);
+                (5, 15, 0, calc_stat(lv, 0.0, 7.0), 0, 0, dc, dc, 0, 0, 0, 0)
+            }
+            1 => {
+                let v = calc_stat(lv, 0.0, 7.0);
+                (5, 15, 0, 0, 0, 0, v, v, v, v, 0, 0)
+            }
+            2 => {
+                let v = calc_stat(lv, 0.0, 7.0);
+                (5, 18, 0, 0, calc_stat(lv, 0.0, 12.0), calc_stat(lv, 0.0, 6.0),
+                 v, v, 0, 0, v, v)
+            }
+            3 => {
+                let v = calc_stat(lv, 0.0, 8.0);
+                (5, 20, 0, 0, 0, 0, v, v, 0, 0, 0, 0)
+            }
+            _ => {
+                let v = calc_stat(lv, 0.0, 8.0);
+                (8, 15, 0, 0, 0, 0, v, v, v, v, 0, 0)
+            }
+        };
+
+        let mut d = CharacterDerived {
+            max_hp: base_hp,
+            max_mp: base_mp,
+            min_ac, max_ac, min_mac, max_mac,
+            min_dc, max_dc, min_mc, max_mc, min_sc, max_sc,
+            accuracy, agility,
+            attack_speed: 0, attack_speed_ms: 1400,
+            luck: 0, crit: 0, crit_damage: 0, lifesteal: 0,
+            magic_resist: 0, poison_resist: 0,
+            health_recovery: 0, spell_recovery: 0, poison_recovery: 0,
+            holy: 0, freezing: 0, poison_attack: 0,
+            bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
+            cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
+            max_experience: 0, exp: character.exp,
+            bag_slots: BAG_SLOTS, free_slots: 0,
+        };
+        let (mut hp_pct, mut mp_pct, mut ac_pct, mut mac_pct) = (0, 0, 0, 0);
+        let (mut dc_pct, mut mc_pct, mut sc_pct, mut as_pct) = (0, 0, 0, 0);
+
+        for item in character.inventory.iter() {
             if let Some(info) = self.entities.items.get(&item.item_index) {
-                effects.hp_bonus += info.hp;
-                effects.mp_bonus += info.mp;
-                match info.special() {
-                    ItemSpecial::Luck => effects.luck += 2,
-                    ItemSpecial::Critical => effects.crit += 12,
-                    ItemSpecial::Lifesteal => effects.lifesteal += 8,
-                    ItemSpecial::Vitality => effects.hp_bonus += 5,
-                    ItemSpecial::Mana => effects.mp_bonus += 5,
-                    ItemSpecial::None => {}
-                }
+                let weight = if info.stack_size > 1 {
+                    info.weight as i32 * item.count.max(1) as i32
+                } else {
+                    info.weight as i32
+                };
+                d.cur_bag_weight += weight;
             }
         }
+        for (slot, entry) in character.equipment.iter().enumerate() {
+            let Some(item) = entry else { continue };
+            let Some(info) = self.entities.items.get(&item.item_index) else { continue };
+            // 武器(1)/火把(12) 计腕力，其余计穿戴负重（与 C# RefreshEquipmentStats 一致）。
+            if info.kind == 1 || info.kind == 12 {
+                d.cur_hand_weight += info.weight as i32;
+            } else if slot < 14 {
+                d.cur_wear_weight += info.weight as i32;
+            }
+            if item.current_dura == 0 && info.durability > 0 {
+                continue;
+            }
+            d.max_hp += info.hp;
+            d.max_mp += info.mp;
+            d.min_ac += info.min_ac; d.max_ac += info.max_ac;
+            d.min_mac += info.min_mac; d.max_mac += info.max_mac;
+            d.min_dc += info.min_dc; d.max_dc += info.max_dc;
+            d.min_mc += info.min_mc; d.max_mc += info.max_mc;
+            d.min_sc += info.min_sc; d.max_sc += info.max_sc;
+            d.accuracy += info.accuracy;
+            d.agility += info.agility;
+            d.attack_speed += info.attack_speed;
+            d.luck += info.luck;
+            d.bag_weight += info.bag_weight;
+            d.hand_weight += info.hand_weight;
+            d.wear_weight += info.wear_weight;
+            d.holy += info.holy;
+            d.freezing += info.freezing;
+            d.poison_attack += info.poison_attack;
+            d.magic_resist += info.magic_resist;
+            d.poison_resist += info.poison_resist;
+            d.health_recovery += info.health_recovery;
+            d.spell_recovery += info.spell_recovery;
+            d.poison_recovery += info.poison_recovery;
+            d.crit += info.crit_rate;
+            d.crit_damage += info.crit_damage;
+            d.lifesteal += info.hp_steal;
+            hp_pct += info.hp_rate_percent;
+            mp_pct += info.mp_rate_percent;
+            ac_pct += info.ac_rate_percent;
+            mac_pct += info.mac_rate_percent;
+            dc_pct += info.dc_rate_percent;
+            mc_pct += info.mc_rate_percent;
+            sc_pct += info.sc_rate_percent;
+            as_pct += info.attack_speed_rate_percent;
+        }
+
+        // 临时 Buff：1 护盾、2 攻击、3 魔法、4 迅捷。
         let now = Instant::now();
         for buff in character.buffs.iter().filter(|b| b.until > now) {
             match buff.kind {
-                1 => effects.defence_bonus += buff.value,
-                2 => effects.attack_bonus += buff.value,
-                3 => effects.magic_bonus += buff.value,
-                4 => effects.attack_bonus += buff.value / 2,
+                1 => { d.min_ac += buff.value; d.max_ac += buff.value; }
+                2 => { d.min_dc += buff.value; d.max_dc += buff.value; }
+                3 => { d.min_mc += buff.value; d.max_mc += buff.value; }
+                4 => { let v = buff.value / 2; d.min_dc += v; d.max_dc += v; }
                 _ => {}
             }
         }
-        effects
+
+        // 百分比加成（C# RefreshStats 尾部）。
+        d.max_hp += d.max_hp * hp_pct / 100;
+        d.max_mp += d.max_mp * mp_pct / 100;
+        d.max_ac += d.max_ac * ac_pct / 100;
+        d.max_mac += d.max_mac * mac_pct / 100;
+        d.max_dc += d.max_dc * dc_pct / 100;
+        d.max_mc += d.max_mc * mc_pct / 100;
+        d.max_sc += d.max_sc * sc_pct / 100;
+        d.attack_speed += d.attack_speed * as_pct / 100;
+
+        // C# `RefreshStatCaps` 的属性上限。
+        d.magic_resist = d.magic_resist.min(2);
+        d.poison_resist = d.poison_resist.min(6);
+        d.crit = d.crit.min(18);
+        d.crit_damage = d.crit_damage.min(10);
+        d.freezing = d.freezing.min(6);
+        d.poison_attack = d.poison_attack.min(6);
+        d.health_recovery = d.health_recovery.min(8);
+        d.spell_recovery = d.spell_recovery.min(8);
+        d.poison_recovery = d.poison_recovery.min(6);
+
+        d.max_hp = d.max_hp.max(1);
+        d.max_mp = d.max_mp.max(1);
+        d.attack_speed_ms = 1400 - ((d.attack_speed * 60) + (lv * 14).min(370));
+        d.attack_speed_ms = d.attack_speed_ms.max(550);
+
+        d.max_experience = self.exp_table
+            .get((character.level.max(1) as usize) - 1)
+            .copied()
+            .filter(|v| *v > 0)
+            .unwrap_or(100);
+        let used = character.inventory.len().min(BAG_SLOTS as usize) as u16;
+        d.free_slots = BAG_SLOTS.saturating_sub(used);
+        d
+    }
+
+    /// 装备/等级/性别/条件校验；返回可发给客户端的失败提示。
+    pub fn equip_block_reason(&self, character: &Character, info: &rustcrystal_common::data::ItemInfo) -> Option<String> {
+        let Some(slot) = info.equip_slot() else {
+            return Some("该物品不能穿戴".into());
+        };
+        let _ = slot;
+        if !info.gender_allowed(character.gender) {
+            return Some(if character.gender == 1 { "女性角色不能穿戴该物品".into() } else { "男性角色不能穿戴该物品".into() });
+        }
+        if !info.class_allowed(character.class_id) {
+            return Some("当前职业不能使用该物品".into());
+        }
+        let d = self.derived_stats(character);
+        let (current, label) = match info.required_type {
+            0 => return if (character.level as i32) < info.required_level {
+                Some(format!("等级不足，需要 {} 级", info.required_level))
+            } else { None },
+            1 => (d.max_ac, "防御力不足"),
+            2 => (d.max_mac, "魔防不足"),
+            3 => (d.max_dc, "攻击力不足"),
+            4 => (d.max_mc, "魔法力不足"),
+            5 => (d.max_sc, "道术不足"),
+            6 => return if (character.level as i32) > info.required_level {
+                Some(format!("等级超过上限 {} 级", info.required_level))
+            } else { None },
+            7 => (d.min_ac, "基础防御不足"),
+            8 => (d.min_mac, "基础魔防不足"),
+            9 => (d.min_dc, "基础攻击不足"),
+            10 => (d.min_mc, "基础魔法不足"),
+            11 => (d.min_sc, "基础道术不足"),
+            _ => return None,
+        };
+        if current < info.required_level {
+            Some(format!("{label}，需要 {}", info.required_level))
+        } else {
+            None
+        }
     }
 
     /// 确定性伪随机，避免引入额外依赖，也方便测试复现。
@@ -506,6 +755,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                             spell: p[0].parse().ok()?,
                             level: p[1].parse().ok()?,
                             experience: p[2].parse().ok()?,
+                            key: p.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
                         })
                     }).collect::<Vec<_>>()
                 }).unwrap_or_default();
@@ -560,7 +810,7 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
                 .filter_map(|(slot, item)| item.as_ref().map(|it| format!("{}@{}", slot, encode_item(it))))
                 .collect::<Vec<_>>().join("|");
             let mag = c.magics.iter()
-                .map(|m| format!("{}:{}:{}", m.spell, m.level, m.experience))
+                .map(|m| format!("{}:{}:{}:{}", m.spell, m.level, m.experience, m.key))
                 .collect::<Vec<_>>().join("|");
             format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,

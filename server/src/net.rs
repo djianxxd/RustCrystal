@@ -391,7 +391,7 @@ fn handle(
                     guard.next_character_id += 1;
                     let safe_class = class_id.min(4);
                     let (inventory, equipment, magics, gold) = guard.starter_loadout(safe_class);
-                    let character = crate::state::Character {
+                    let mut character = crate::state::Character {
                         index,
                         name: name.clone(),
                         gender: gender.min(1),
@@ -401,8 +401,8 @@ fn handle(
                         y: guard.start_pos.1,
                         direction: 0,
                         map: guard.start_map.clone(),
-                        hp: 100,
-                        mp: 100,
+                        hp: 1,
+                        mp: 1,
                         exp: 0,
                         gold,
                         inventory,
@@ -410,6 +410,9 @@ fn handle(
                         magics,
                         buffs: Vec::new(),
                     };
+                    let derived = guard.derived_stats(&character);
+                    character.hp = derived.max_hp;
+                    character.mp = derived.max_mp;
                     let info = character.to_select_info();
                     if let Some(account) = guard.accounts.get_mut(&account_name) {
                         account.characters.push(character);
@@ -500,7 +503,7 @@ fn enter_game(
     logs: &SharedLog,
     maps: &Arc<Vec<MapInfoEntry>>,
 ) {
-    let (character, object_id, maps_dir) = {
+    let (character, object_id, maps_dir, max_experience, start_hp, start_mp) = {
         let mut guard = state.lock().unwrap();
         if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
             send_now(&mut guard, session_id, ServerMessage::StartGame {
@@ -517,11 +520,15 @@ fn enter_game(
             });
             return;
         };
+        let derived = guard.derived_stats(&character);
+        let start_hp = if character.hp <= 0 || character.hp > derived.max_hp { derived.max_hp } else { character.hp };
+        let start_mp = if character.mp <= 0 || character.mp > derived.max_mp { derived.max_mp } else { character.mp };
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.stage = Stage::Game;
             session.char_index = Some(index);
         }
-        (character, guard.sessions.get(&session_id).unwrap().object_id, guard.maps_dir.clone())
+        (character, guard.sessions.get(&session_id).unwrap().object_id,
+         guard.maps_dir.clone(), derived.max_experience, start_hp, start_mp)
     };
 
     let map = maps.iter().find(|m| m.file == character.map).cloned();
@@ -594,10 +601,10 @@ fn enter_game(
         y,
         direction: character.direction,
         hair: 0,
-        hp: character.hp,
-        mp: character.mp,
+        hp: start_hp,
+        mp: start_mp,
         experience: character.exp,
-        max_experience: 100,
+        max_experience,
         gold: character.gold,
         credit: 0,
     }));
@@ -1377,7 +1384,8 @@ mod tests {
                 | ServerMessage::ObjectGold { .. }
                 | ServerMessage::StatusEffect { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::MagicCast { .. }
-                | ServerMessage::HealthChanged { .. } => {}
+                | ServerMessage::HealthChanged { .. }
+                | ServerMessage::NewItemInfo(_) => {}
                 other => panic!("期望拾取包，收到 {other:?}"),
             }
         }
@@ -1444,7 +1452,7 @@ mod tests {
         for _ in 0..400 {
             match peer.recv() {
                 ServerMessage::CharacterStats(stats) => {
-                    assert!(stats.max_hp > 100);
+                    assert!(stats.max_hp > 0 && stats.bag_weight > 0, "属性应按职业等级计算");
                     got_stats = true;
                     break;
                 }
@@ -1498,12 +1506,12 @@ mod tests {
             if let Some(character) = guard.accounts.get_mut("effectuser")
                 .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
             {
-                character.hp = 20;
+                character.hp = 5;
                 character.mp = 300;
                 for spell in [63u8, 65u8] {
                     if !character.magics.iter().any(|m| m.spell == spell) {
                         character.magics.push(crate::state::CharacterMagic {
-                            spell, level: 1, experience: 0,
+                            spell, level: 1, experience: 0, key: 0,
                         });
                     }
                 }
@@ -1516,7 +1524,7 @@ mod tests {
         let (mut healed, mut heal_status) = (false, false);
         for _ in 0..120 {
             match peer.recv() {
-                ServerMessage::HealthChanged { hp, .. } if hp > 20 => healed = true,
+                ServerMessage::HealthChanged { hp, .. } if hp > 5 => healed = true,
                 ServerMessage::StatusEffect { effect: 5, .. } => heal_status = true,
                 ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::Chat { .. }
