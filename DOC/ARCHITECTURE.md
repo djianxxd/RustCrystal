@@ -1,6 +1,6 @@
 # 架构说明
 
-RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标是“纵切复刻”：以原 C# Crystal 项目的真实数据为输入，用 Rust 重建服务端与客户端的关键链路，UI 层用 `eframe/egui` 实现。
+RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标是“纵切复刻”：以原 C# Crystal 项目的真实数据为输入，用 Rust 重建服务端与客户端的关键链路。服务端管理窗口使用 `eframe/egui`；客户端使用 SDL3，登录/选人直接读取 C# 原版 `.Lib` 图库帧。
 
 ## Crate 划分
 
@@ -10,13 +10,15 @@ RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标�
 
 - `data.rs`：只读加载配置与游戏数据。
   - `IniConfig` 解析 `Configs/Setup.ini`。
-  - `MapGrid` 解析 `Maps/*.map`，支持 v0/v1/v6/v7；`load_map_grid()` 按文件名读取。
+  - `MapGrid` 解析 `Maps/*.map`，支持 v0/v1/v6/v7；`load_map_grid()` 按文件名读取。除 `walkable` 外还保存每格的 `MapCell`（`back_index/back_image`、`middle_*`、`front_*`、门与动画字段、`light`），字段与 C# `CellInfo` 对齐，按 `y * width + x` 索引。
   - `MapInfoEntry` / `LoadedData` 解析 `Envir/MapInfo.txt` 及 `RESPAWN(...)` 刷怪点。
   - `GameEntities` 聚合怪物、NPC、物品、技能、掉落配置与 NPC 脚本。
   - `ItemInfo::equip_slot()` / `ItemInfo::special()`、`MagicInfo`、`spell_value()`、`MagicEffect` 等玩法数据辅助。
 - `protocol.rs`： Crystal 帧格式与所有消息结构。
+- `library.rs`：Crystal `.Lib` 图库读取（v2/v3 帧表、GZip BGRA→RGBA、帧锚点偏移）；v3 的 `frameSeek` 处解析内嵌动作帧表为 `LibFrame`（`frame_def(action)` / `frame_defs()`，怪物/NPC 库用）；正式 `.Lib` 不存在时回退读取渐进下载留下的 `X.Lib.partial`；`frame_size()` 按帧缓存宽高，供地图渲染每帧查图块尺寸而不重复寻道。
+- `monster.rs`：由 `Shared/Enums.cs` 的 `Monster` 枚举生成的「外观枚举名 → 数值」表（505 项）与 `monster_image_from_name()`；`data.rs` 加载怪物表时用 `db_monster_image()` 还原 `Monsters."外观"` 的枚举名字符串。
 - `scripts.rs`：NPC 脚本文档解析，递归扫描 `Envir/NPCs/**/*.txt`。
-- `ui.rs`：中文字体加载（`msyh.ttc`）。
+- `ui.rs`：服务端中文字体加载（`msyh.ttc`）。
 
 ### `server`（`rustcrystal-server`）
 
@@ -27,16 +29,24 @@ RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标�
   - `RuntimeState`：账号表、会话表、活动地图世界缓存（`worlds`/`grids`）、实体表。
   - `character_effects()`：汇总装备与 Buff 的攻防、幸运、暴击、吸血等。
 - `world.rs`：世界构建、怪物 AI、玩家攻击、NPC 问候；`tick()` 每 250ms 逐图处理。
-- `items.rs`：物品/装备/技能/掉落逻辑，包括 `send_loadout()`、`roll_drops()`、`pick_up()`、`use_item()`、`equip_item()`/`remove_item()`、`cast_magic()`。
+- `items.rs`：物品/装备/技能/掉落逻辑，包括 `send_loadout()`、`roll_drops()`、`pick_up()`、`use_item()`、`equip_item()`/`remove_item()`、`cast_magic()`；`character_looks()` 由装备槽计算外观（武器/武器发光/衣服/翅膀），`broadcast_looks()` 在穿脱装备变化时向同图广播 `PlayerUpdate`。
 - `npc.rs`：NPC 脚本执行器，条件判断、动作执行、商店购买与换图调用。
 
 ### `client`（`rustcrystal-client`）
 
-单文件 `main.rs`，包含三个屏幕：Login、Select、Game。
+SDL3 客户端，两个源文件：
 
-- `NetClient`：独立网络线程负责收发 `ServerMessage`，UI 线程通过 `mpsc` 处理事件。
-- `GameState`：地图格子、角色/玩家/怪物/NPC/地面物、背包、装备、技能、Buff、NPC 对话窗口与聊天。
-- `game_ui()`：绘制地图与对象、键盘/鼠标交互、背包/装备/技能/NPC 对话窗口。
+- `main.rs`：事件循环与三个屏幕（Login、Select、Game）。
+  - `NetClient`：独立网络线程负责收发 `ServerMessage`，UI 线程通过 `mpsc` 处理事件。
+  - `GameState`：地图格子、角色/玩家/怪物/NPC/地面物、背包、装备、技能、Buff、NPC 对话窗口与聊天。
+  - `draw_login()` / `draw_select()` / `draw_game()`：SDL3 绘制；登录含注册面板，选人含创建/开始/删除与 `ChrSel` 原版动画；游戏界面包含 HUD、小地图、装备栏、技能快捷栏与聊天/背包/NPC 浮层。
+  - 游戏地图渲染：`draw_world()` 拆成 `draw_map_floor()` 与 `draw_map_objects()`，按 C# `GameScene.DrawFloor` / `DrawObjects` 的 48×32 格、视野偏移 `(10, 11)` 与 `ViewRange + 6` 逐行绘制 Back/Middle/Front 图层、前景大物体、叠加混合（Add）和 100ms 的 `map_anim` 动画计数；实体快照按同一格坐标逐行穿插在对象层中。
+  - 实体渲染：`snapshot_world_entities()` 收集金币/地面物/NPC/怪物/尸体/其他玩家/自己/伤害数字；`draw_world_entity()` 用 `draw_ground_item()`（`DNItems` 按非透明包围盒居中）、`draw_npc_sprite()`（站立循环）、`draw_monster_sprite()`（动作/方向帧 + 行走插值偏移）、`draw_corpse_sprite()`（Die→Dead）画原版帧；`MonsterView` 记录外观号/方向/当前动作 `MirAction`/动作起始时间/行走起点，`monster_anim_state()` 计算最终动作、已播毫秒与插值偏移，`resolve_frame_def()` / `special_monster_frame()` 复刻 C# 的帧表选择与特殊怪物固定帧表；玩家（自己与其他玩家）用 `draw_player_sprite()` 按 C# `PlayerObject.Draw` 顺序分层叠画身体/头发/武器/武器发光/翅膀，`PlayerLooks` + `draw_player_weapon()` 按职业/装备选库，`AnimState`/`player_anim_state()` 播放 `FrameSet.Player` 动作并插值行走；名字/血条/状态图标叠在精灵上方，缺图时回退色块占位。
+  - 坐标换算：`cell_floor_pos()` / `cell_object_pos` 对应地面层与实体锚点（实体比地面多 `offX`），`screen_to_cell_pos()` / `cell_view_offset()` 与 C# 地图坐标公式互逆，供绘制与点选共用。
+- `gfx.rs`：加载 `.Lib` 帧为 SDL 纹理（`Rc<Texture>` 缓存），用 `ab_glyph` 栅格化中文文本；`ensure_lib()` 支持带子目录的库键（`Monster/003`、`NPC/00`、`DNItems`），`true_size()` 返回帧的非透明包围盒尺寸（对应 C# `MImage.GetTrueSize`），`frame_def()` / `has_frame_table()` 暴露库内嵌帧表；地图图库按 C# `MapLibs` 槽位映射到 `Data/Map/WemadeMir2`（0=Tiles、1=Smtiles、2=Objects、3..28=Objects2..27、90=Objects_32bit），提供 `map_image()` / `map_image_add()` / `map_size()` / `map_offset()`，纹理缓存超过约 4200 项时清理旧地图纹理；`npc_lib_name()` / `monster_lib_name()` / `gold_item_frame()` 给出与 C# 一致的图库与金币帧映射；玩家纸娃娃命名 `player_body_lib()` / `player_hair_lib()` / `player_weapon_libs()` / `player_weapon_effect_lib()` / `player_wing_lib()` 与帧偏移 `player_layer_offsets()` 复刻 C# `PlayerObject.SetLibraries`。
+- `native/`：`SDL3.lib`（MSVC 链接导入库）与 `SDL3.dll`（运行时依赖）。
+
+发布时由 `scripts/build-dist.ps1` 构建 release，并把客户端与服务端分别放入 `dist/client` 与 `dist/server`；客户端目录额外携带从 C# 原版复制的 `Data`、`Fonts`、`Map`、`Sound`。
 
 ## 世界与地图模型
 

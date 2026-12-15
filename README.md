@@ -1,20 +1,26 @@
 # RustCrystal
 
-用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据 file 读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路，UI 使用 `eframe/egui`。
+用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 16 项测试全部通过。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 41 项测试全部通过（client 19、common 17、server 5）。
 
 ## 目录结构
 
 ```
 rustcrystal/
 ├── Cargo.toml            # workspace 定义（common / server / client）
-├── common/               # 共享库：协议、数据加载、NPC 脚本、字体工具
-│   └── src/{lib,data,protocol,scripts,ui}.rs
+├── common/               # 共享库：协议、数据加载、Lib 图库、怪物枚举、NPC 脚本
+│   └── src/{lib,data,library,monster,protocol,scripts,ui}.rs
 ├── server/               # 服务端：egui 管理窗口 + TCP 服务 + 世界逻辑
 │   └── src/{main,state,net,world,items,npc}.rs
-├── client/               # 客户端：egui 登录/选人/游戏画面
-│   └── src/main.rs
+├── client/               # SDL3 客户端：登录/选人/游戏画面 + 原版资源纹理
+│   ├── src/{main,gfx}.rs
+│   └── native/           # Windows MSVC 链接用 SDL3.lib 与运行用 SDL3.dll
+├── scripts/              # 发布脚本
+│   └── build-dist.ps1    # 构建 release 并组装 dist/client 与 dist/server
+├── dist/                 # 分离后的发布目录（由脚本生成）
+│   ├── client/           # exe + SDL3.dll + Data/Fonts/Map/Sound
+│   └── server/           # exe
 ├── DOC/                  # 项目文档（架构、协议、玩法、开发说明）
 └── data/                 # 运行时生成的账号库（accounts.txt）
 ```
@@ -34,6 +40,20 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
+### 生成分离的发布目录
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
+```
+
+脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse.Lib`、`Data/Prguse2.Lib`、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`。
+
+也可手动指定原版客户端资源根目录：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1 -CrystalRoot F:\code\Mir2\Crystal\Build\Client\Release
+```
+
 ### 启动服务端
 
 ```bash
@@ -50,6 +70,15 @@ cargo run -p rustcrystal-server -- \
 
 ### 启动客户端
 
+发布目录下的资源按可执行文件所在目录解析，直接运行即可：
+
+```powershell
+cd .\dist\client
+.\rustcrystal-client.exe --host 127.0.0.1 --port 7000
+```
+
+开发模式运行（需显式指定地图目录）：
+
 ```bash
 cargo run -p rustcrystal-client -- \
   --host 127.0.0.1 \
@@ -57,7 +86,7 @@ cargo run -p rustcrystal-client -- \
   --maps F:/code/Mir2/Crystal/Build/Server/Release/Maps
 ```
 
-客户端依次进入连接/握手、登录、选人、游戏画面。地图格子的绘制依赖 `--maps` 指向的 `.map` 文件。
+可用参数：`--host`、`--port`、`--resources <目录>`（默认 exe 所在目录）、`--maps <目录>`（默认 exe 同级的 `Map`）。客户端依次进入登录（含注册按钮）、选人（创建/开始/删除角色，使用 `ChrSel` 原版动画）、游戏画面。
 
 ## 已实现功能
 
@@ -68,6 +97,11 @@ cargo run -p rustcrystal-client -- \
 | 3 | 背包、装备、技能、掉落、拾取、用药、技能释放 |
 | 4 | 技能专属效果（治疗/群疗/增益/减益/传送/召唤/范围）、装备专属属性、金币掉落、幸运加成 |
 | 5 | NPC 脚本引擎（对话/条件/动作/商店）、多地图世界与传送换图 |
+| 6 | SDL3 客户端、原版 `.Lib` 图库读取、登录/注册/选人动画、游戏 HUD/小地图/装备栏/技能快捷栏、客户端与服务端发布目录分离 |
+| 7 | 登录背景/开门动画、选人界面原版背景与职业性别动画、创建人物对话框与按钮原版帧 |
+| 8 | 游戏内地图接入原版图块渲染：`MapCell` 解析、WemadeMir2 图库槽位、48×32 地面/中层/前景/动画图层与坐标反算 |
+| 9 | 游戏内实体原版帧动画：NPC/怪物/尸体/地面物品/金币、内嵌帧表、动作/方向/行走插值与状态同步 |
+| 10 | 玩家纸娃娃：自己与其他玩家按职业/性别/发型/装备叠画 `CArmour`/`CHair`/`CWeapon`/`CWeaponEffect`/`CHumEffect` 等分层与 `FrameSet.Player` 动作动画；服务端下发外观并在装备/卸装时广播 `PlayerUpdate` |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -88,10 +122,11 @@ cargo run -p rustcrystal-client -- \
 - `Envir/Drops/<怪物名>.txt`：怪物掉落概率表
 - `Envir/NPCs/**/*.txt`：NPC 脚本文档
 - `Maps/*.map`：地图格子数据，支持 v0/v1/v6/v7
+- 客户端资源：`Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、`Data/Monster/*.Lib`、`Data/NPC/*.Lib`、`Data/DNItems.Lib`（以及 `Flag/Gate/Siege/Pet/Dragon.Lib`）、纸娃娃图库 `Data/CArmour/`、`Data/CHair/`、`Data/CWeapon/`、`Data/CWeaponEffect/`、`Data/CHumEffect/`（以及 `AArmour/ARArmour/AHair/ARHair/AWeapon/ARWeapon`）、`Data/Map/WemadeMir2/`、`Sound/`、`Fonts/simhei.ttf`，全部取自 C# 客户端数据目录（`Build/ClientData`）并复制到 `dist/client`
 
 ## 已知边界
 
-- 客户端用色块绘制对象，未接入原版美术资源与动画。
+- 登录、选人界面、游戏内地图、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的纸娃娃均使用原版 `.Lib` 帧与动画；音效尚未接入，骑乘/垂钓/弓箭专属动作段尚未接入，刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
 - 技能脚本按 Spell 值分类的纵切实现；召唤兽无独立技能。
 - 装备专属效果依赖名称关键词与属性列，未覆盖完整 Crystal 装备特效表。
 - NPC 脚本未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。

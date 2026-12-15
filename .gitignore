@@ -8,6 +8,9 @@
 *.db-journal
 *.sqlite-journal
 
+# 发布产物（由 scripts/build-dist.ps1 生成，含原版大体积资源）
+/dist/
+
 # 编辑器 / IDE
 .idea/
 .vscode/

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 egui = "=0.31.1"
+flate2 = "=1.1.11"

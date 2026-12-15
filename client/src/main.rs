@@ -1,17 +1,121 @@
-use eframe::egui;
+//! RustCrystal SDL3 客户端。
+//!
+//! 登录/选人界面读取原版 Crystal 的 `.Lib` 图库（ChrSel / Title / Prguse），
+//! 按 C# LoginScene / SelectScene 的索引绘制动画与按钮；进入游戏后保留
+//! 地图、战斗、背包、技能、NPC 对话等纵切玩法。
+
+mod gfx;
+
+use gfx::{Resources, FLOOR_ITEMS_LIB};
 use rustcrystal_common::data::MapGrid;
+use rustcrystal_common::library::LibFrame;
 use rustcrystal_common::protocol::{
     self, CharacterStatsView, ClientMagicView, ClientMessage, MapInfoPacket, ObjectItemPacket,
     SelectInfo, ServerMessage, UserItemView,
 };
-use rustcrystal_common::ui::install_chinese_font;
+use sdl3::event::Event;
+use sdl3::keyboard::Keycode;
+use sdl3::mouse::MouseButton;
+use sdl3::pixels::Color;
+use sdl3::rect::Rect;
+use sdl3::render::Canvas;
+use sdl3::video::Window;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const SCREEN_W: u32 = 1024;
+const SCREEN_H: u32 = 768;
+
+// 原版地图格子尺寸（C# GameScene.CellWidth / CellHeight）。
+const CELL_W: i32 = 48;
+const CELL_H: i32 = 32;
+
+// C# `MirAction` 枚举数值（怪物/NPC `.Lib` 内嵌帧表按此索引动作）。
+const ACT_STANDING: u8 = 0;
+const ACT_WALKING: u8 = 1;
+const ACT_RUNNING: u8 = 2;
+const ACT_STANCE: u8 = 7;
+const ACT_ATTACK1: u8 = 9;
+const ACT_ATTACK2: u8 = 10;
+const ACT_ATTACK3: u8 = 11;
+const ACT_ATTACK4: u8 = 12;
+const ACT_STRUCK: u8 = 18;
+const ACT_HARVEST: u8 = 19;
+const ACT_SPELL: u8 = 20;
+const ACT_DIE: u8 = 21;
+const ACT_DEAD: u8 = 22;
+const ACT_REVIVE: u8 = 28;
+const ACT_MINE: u8 = 30;
+const ACT_SNEAK: u8 = 31;
+const ACT_DASH_ATTACK: u8 = 32;
+const ACT_LUNGE: u8 = 33;
+
+/// C# `FrameSet.DefaultNPC`：没有内嵌帧表的 NPC 库按站立 4 帧 / 450ms 播放。
+const DEFAULT_NPC_FRAMES: &[(u8, LibFrame)] = &[
+    (ACT_STANDING, LibFrame::simple(0, 4, 0, 450)),
+];
+
+/// C# `FrameSet.DefaultMonster`：没有内嵌帧表的怪物库按此帧表播放。
+const DEFAULT_MONSTER_FRAMES: &[(u8, LibFrame)] = &[
+    (ACT_STANDING, LibFrame::simple(0, 4, 0, 500)),
+    (ACT_WALKING, LibFrame::simple(32, 6, 0, 100)),
+    (ACT_ATTACK1, LibFrame::simple(80, 6, 0, 100)),
+    (ACT_STRUCK, LibFrame::simple(128, 2, 0, 200)),
+    (ACT_DIE, LibFrame::simple(144, 10, 0, 100)),
+    (ACT_DEAD, LibFrame::simple(153, 1, 9, 1000)),
+];
+
+/// C# `FrameSet.Player`（`Client/MirObjects/Frames.cs`，不含骑乘/垂钓/弓箭专属段）：
+/// 帧号 = `start + (count + skip) * dir + frame_index`，女性/职业专属动画再叠图层偏移。
+const PLAYER_FRAMES: &[(u8, LibFrame)] = &[
+    (ACT_STANDING, LibFrame::simple(0, 4, 0, 500)),
+    (ACT_WALKING, LibFrame::simple(32, 6, 0, 100)),
+    (ACT_RUNNING, LibFrame::simple(80, 6, 0, 100)),
+    (ACT_STANCE, LibFrame::simple(128, 1, 0, 1000)),
+    (ACT_ATTACK1, LibFrame::simple(136, 6, 0, 100)),
+    (ACT_ATTACK2, LibFrame::simple(184, 6, 0, 100)),
+    (ACT_ATTACK3, LibFrame::simple(232, 8, 0, 100)),
+    (ACT_ATTACK4, LibFrame::simple(416, 6, 0, 100)),
+    (ACT_SPELL, LibFrame::simple(296, 6, 0, 100)),
+    (ACT_HARVEST, LibFrame::simple(344, 2, 0, 300)),
+    (ACT_STRUCK, LibFrame::simple(360, 3, 0, 100)),
+    (ACT_DIE, LibFrame::simple(384, 4, 0, 100)),
+    (ACT_DEAD, LibFrame::simple(387, 1, 3, 1000)),
+    (ACT_REVIVE, LibFrame::simple(384, 4, 0, 100)),
+    (ACT_MINE, LibFrame::simple(184, 6, 0, 100)),
+    (ACT_LUNGE, LibFrame::simple(139, 1, 5, 1000)),
+    (ACT_SNEAK, LibFrame::simple(464, 6, 0, 100)),
+    (ACT_DASH_ATTACK, LibFrame::simple(80, 3, 3, 100)),
+];
+
+/// 死亡动画播完后尸体继续停留的时长（毫秒）。
+const CORPSE_EXTRA_MS: u64 = 1500;
+
+// C# LoginScene / SelectScene / NewCharacterDialog 使用 1024x768 下的固定坐标。
+const LOGIN_PANEL: (i32, i32) = (348, 274);   // Prguse 1084，328x220
+const REGISTER_DIALOG: (i32, i32) = (218, 154); // Prguse 63，588x460
+const CREATE_DIALOG: (i32, i32) = (218, 154);   // Prguse 73，588x460
+
+/// SDL3 的 Rect 只有 contains_point；这里补一个与旧代码兼容的点命中方法。
+trait RectContains {
+    fn contains(&self, point: (i32, i32)) -> bool;
+}
+
+impl RectContains for Rect {
+    fn contains(&self, point: (i32, i32)) -> bool {
+        self.contains_point(point)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 网络
+// ---------------------------------------------------------------------------
 
 struct NetClient {
     outbound: Sender<Vec<u8>>,
@@ -29,9 +133,7 @@ impl NetClient {
 
         thread::spawn(move || {
             for bytes in outgoing_rx {
-                if stream.write_all(&bytes).is_err() {
-                    break;
-                }
+                if stream.write_all(&bytes).is_err() { break; }
             }
         });
         thread::spawn(move || {
@@ -39,37 +141,24 @@ impl NetClient {
             let mut chunk = [0u8; 8192];
             loop {
                 match reader.read(&mut chunk) {
-                    Ok(0) => {
-                        let _ = inbound_tx.send(Err("服务器已关闭连接".into()));
-                        break;
-                    }
+                    Ok(0) => { let _ = inbound_tx.send(Err("服务器已关闭连接".into())); break; }
                     Ok(n) => {
                         buffer.extend_from_slice(&chunk[..n]);
                         let frames = match protocol::take_frames(&mut buffer) {
                             Ok(frames) => frames,
-                            Err(e) => {
-                                let _ = inbound_tx.send(Err(e));
-                                break;
-                            }
+                            Err(e) => { let _ = inbound_tx.send(Err(e)); break; }
                         };
                         for (id, body) in frames {
                             match protocol::decode_server(id, &body) {
                                 Ok(Some(message)) => {
-                                    if inbound_tx.send(Ok(message)).is_err() {
-                                        return;
-                                    }
+                                    if inbound_tx.send(Ok(message)).is_err() { return; }
                                 }
                                 Ok(None) => {}
-                                Err(e) => {
-                                    let _ = inbound_tx.send(Err(format!("解析包 {id} 失败：{e}")));
-                                }
+                                Err(e) => { let _ = inbound_tx.send(Err(format!("解析包 {id} 失败：{e}"))); }
                             }
                         }
                     }
-                    Err(e) => {
-                        let _ = inbound_tx.send(Err(format!("读包失败：{e}")));
-                        break;
-                    }
+                    Err(e) => { let _ = inbound_tx.send(Err(format!("读包失败：{e}"))); break; }
                 }
             }
         });
@@ -81,29 +170,39 @@ impl NetClient {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Screen {
-    Login,
-    Select,
-    Game,
-}
+enum Screen { Login, Select, Game }
 
 #[derive(Default)]
 struct GameState {
     map_title: String,
     map_file: String,
-    grid: Option<MapGrid>,
+    grid: Option<Arc<MapGrid>>,
     x: i32,
     y: i32,
     direction: u8,
+    /// 自己角色的职业/性别/发型（C# `MirClass` / `MirGender` / `Hair`，来自 `UserInformation`）。
+    class_id: u8,
+    gender: u8,
+    hair: u8,
+    /// 自己当前动作（走/跑/攻击/受击）；`None` 视为站立。
+    self_anim: Option<AnimState>,
     object_id: u32,
     name: String,
     level: u16,
     hp: i32,
     mp: i32,
+    max_hp: i32,
+    max_mp: i32,
     others: HashMap<u32, OtherPlayer>,
     monsters: HashMap<u32, MonsterView>,
     npcs: HashMap<u32, NpcView>,
+    /// 正在播放 / 已播完死亡动画的尸体（服务端 `ObjectDied` 后紧跟着 `ObjectRemove`）。
+    corpses: Vec<CorpseView>,
     effects: Vec<DamageEffect>,
     exp: i64,
     gold: u32,
@@ -122,62 +221,105 @@ struct GameState {
 }
 
 #[derive(Clone, Debug)]
-struct NpcDialog {
-    object_id: u32,
-    lines: Vec<String>,
-}
+struct NpcDialog { object_id: u32, lines: Vec<String> }
 
 #[derive(Clone, Debug)]
-struct DialogPart {
-    text: String,
-    key: Option<String>,
-}
+struct DialogPart { text: String, key: Option<String> }
 
 #[derive(Clone)]
 struct MonsterView {
-    name: String,
-    x: i32,
-    y: i32,
-    hp: i32,
-    max_hp: i32,
-    buffs: Vec<u8>,
+    name: String, x: i32, y: i32, hp: i32, max_hp: i32, buffs: Vec<u8>,
+    /// C# `BaseImage`：怪物外观号（决定 `Data/Monster/*.Lib` 或 Gate/Siege/Pet/Dragon 图库）。
+    image: u16,
+    direction: u8,
+    dead: bool,
+    /// 当前动作（C# `MirAction`）与开始时间：攻击/受击/行走播完自动回到 Standing。
+    action: u8,
+    action_at: Instant,
+    /// 行走/奔跑插值的起点格（收到 `ObjectWalk`/`ObjectRun` 前的位置）。
+    move_from: (i32, i32),
 }
 
 #[derive(Clone)]
-struct NpcView {
-    name: String,
-    x: i32,
-    y: i32,
+struct NpcView { name: String, x: i32, y: i32, image: u16, direction: u8 }
+
+/// 怪物死亡后的尸体：播完 Die 帧后停在最后一帧 / Dead 帧，超时移除。
+#[derive(Clone)]
+struct CorpseView { image: u16, x: i32, y: i32, direction: u8, died_at: Instant }
+
+struct DamageEffect { x: i32, y: i32, text: String, at: Instant }
+
+/// 玩家的一次性动作状态：动作类型、开始时间、动作起始格（行走/奔跑从该格滑到当前格）。
+#[derive(Clone, Copy, Debug)]
+struct AnimState { action: u8, at: Instant, from: (i32, i32) }
+
+/// 玩家纸娃娃外观：职业/性别/发型 + 衣服/武器 Shape 与特效（C# `PlayerObject` 的
+/// `Class/Gender/Hair/Armour/Weapon/WeaponEffect/WingEffect`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlayerLooks {
+    class_id: u8,
+    gender: u8,
+    hair: u8,
+    weapon: i16,
+    weapon_effect: i16,
+    armour: i16,
+    wing_effect: u8,
 }
 
-struct DamageEffect {
-    x: i32,
-    y: i32,
-    text: String,
-    at: Instant,
+impl Default for PlayerLooks {
+    fn default() -> Self {
+        Self {
+            class_id: 0, gender: 0, hair: 0,
+            weapon: -1, weapon_effect: 0, armour: 0, wing_effect: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct OtherPlayer {
-    name: String,
-    x: i32,
-    y: i32,
-    direction: u8,
+    name: String, x: i32, y: i32, direction: u8,
+    looks: PlayerLooks,
+    action: u8, action_at: Instant, move_from: (i32, i32), dead: bool,
 }
 
 impl Default for OtherPlayer {
     fn default() -> Self {
-        Self { name: String::new(), x: 0, y: 0, direction: 0 }
+        Self {
+            name: String::new(), x: 0, y: 0, direction: 0, looks: PlayerLooks::default(),
+            action: ACT_STANDING, action_at: Instant::now(), move_from: (0, 0), dead: false,
+        }
     }
 }
 
-struct ClientApp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputFocus {
+    LoginAccount, LoginPassword, RegAccount, RegPassword, RegConfirm, NewName, Chat, None,
+}
+
+struct Button {
+    x: i32, y: i32, w: i32, h: i32, label: String,
+}
+
+impl Button {
+    fn new(x: i32, y: i32, w: i32, h: i32, label: &str) -> Self {
+        Self { x, y, w, h, label: label.to_string() }
+    }
+    fn hit(&self, px: f32, py: f32) -> bool {
+        px >= self.x as f32 && px <= (self.x + self.w) as f32
+            && py >= self.y as f32 && py <= (self.y + self.h) as f32
+    }
+}
+
+struct App {
     host: String,
     port: u16,
     maps_dir: PathBuf,
     account: String,
     password: String,
     nonce: String,
+    reg_account: String,
+    reg_password: String,
+    reg_confirm: String,
     status: String,
     screen: Screen,
     characters: Vec<SelectInfo>,
@@ -187,42 +329,59 @@ struct ClientApp {
     class_id: u8,
     chat_input: String,
     show_bag: bool,
+    show_skills: bool,
     game: GameState,
     net: Option<NetClient>,
+    gfx: Resources,
+    focus: InputFocus,
+    mouse: (f32, f32),
+    mouse_down: bool,
+    quit_requested: bool,
+    login_frame: usize,
+    login_frame_at: Instant,
+    /// 登录成功后播放 ChrSel 0~18 的 19 帧开门动画，播完再切入选人界面。
+    door_opening: bool,
+    select_frame: usize,
+    select_frame_at: Instant,
+    /// 地图动画帧计数（每 100ms +1，对应 C# `MapControl.AnimationCount`）。
+    map_anim: u32,
+    map_anim_at: Instant,
+    register_open: bool,
+    create_open: bool,
+    registering: bool,
 }
 
-impl ClientApp {
-    fn new(host: String, port: u16, maps_dir: PathBuf) -> Self {
+impl App {
+    fn new(host: String, port: u16, resource_dir: PathBuf, maps_dir: PathBuf) -> Self {
+        let mut gfx = Resources::new(resource_dir);
+        let status = match gfx.load_font() {
+            Ok(()) => format!("RustCrystal SDL3 客户端 · 服务端 {host}:{port}"),
+            Err(e) => format!("字体加载失败：{e}"),
+        };
         Self {
-            host,
-            port,
-            maps_dir,
-            account: String::new(),
-            password: String::new(),
-            nonce: String::new(),
-            status: "填写账号密码后连接服务端".into(),
-            screen: Screen::Login,
-            characters: Vec::new(),
-            selected: None,
-            new_name: String::new(),
-            gender: 0,
-            class_id: 0,
-            chat_input: String::new(),
-            show_bag: false,
-            game: GameState::default(),
-            net: None,
+            host, port, maps_dir,
+            account: String::new(), password: String::new(), nonce: String::new(),
+            reg_account: String::new(), reg_password: String::new(), reg_confirm: String::new(),
+            status, screen: Screen::Login, characters: Vec::new(), selected: None,
+            new_name: String::new(), gender: 0, class_id: 0, chat_input: String::new(),
+            show_bag: false, show_skills: false, game: GameState::default(), net: None, gfx,
+            focus: InputFocus::LoginAccount, mouse: (0.0, 0.0), mouse_down: false,
+            quit_requested: false,
+            login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
+            select_frame: 0, select_frame_at: Instant::now(),
+            map_anim: 0, map_anim_at: Instant::now(),
+            register_open: false, create_open: false, registering: false,
         }
     }
 
     fn send(&self, message: ClientMessage) {
-        if let Some(net) = &self.net {
-            net.send(message);
-        }
+        if let Some(net) = &self.net { net.send(message); }
     }
 
     fn apply_map_info(&mut self, info: &MapInfoPacket, x: i32, y: i32, direction: u8) {
         self.game.monsters.clear();
         self.game.npcs.clear();
+        self.game.corpses.clear();
         self.game.ground_items.clear();
         self.game.ground_gold.clear();
         self.game.effects.clear();
@@ -234,21 +393,17 @@ impl ClientApp {
         self.game.x = x;
         self.game.y = y;
         self.game.direction = direction;
-        self.game.grid = match rustcrystal_common::data::load_map_grid(&self.maps_dir, &info.file_name) {
-            Ok(grid) => Some(grid),
-            Err(e) => {
-                self.status = format!("地图 {} 加载失败：{e}", info.file_name);
-                None
-            }
-        };
+        self.game.grid = rustcrystal_common::data::load_map_grid(&self.maps_dir, &info.file_name).ok().map(Arc::new);
         self.status = format!("已进入地图「{}」", self.game.map_title);
     }
 
     fn login(&mut self) {
+        if self.door_opening { return; }
         if self.account.trim().is_empty() || self.password.is_empty() {
             self.status = "请输入账号和密码".into();
             return;
         }
+        self.registering = false;
         match NetClient::connect(&self.host, self.port) {
             Ok(net) => {
                 self.net = Some(net);
@@ -258,31 +413,50 @@ impl ClientApp {
         }
     }
 
+    fn register(&mut self) {
+        if self.door_opening { return; }
+        if self.reg_account.trim().is_empty() || self.reg_password.is_empty() {
+            self.status = "请填写账号和密码".into();
+            return;
+        }
+        if self.reg_password != self.reg_confirm {
+            self.status = "两次输入的密码不一致".into();
+            return;
+        }
+        if self.net.is_none() {
+            match NetClient::connect(&self.host, self.port) {
+                Ok(net) => self.net = Some(net),
+                Err(e) => { self.status = e; return; }
+            }
+        }
+        self.registering = true;
+        self.send(ClientMessage::NewAccount {
+            account: self.reg_account.clone(),
+            password: self.reg_password.clone(),
+            user_name: String::new(),
+        });
+        self.status = "正在注册…".into();
+    }
+
     fn handle_event(&mut self, event: Result<ServerMessage, String>) {
         let message = match event {
             Ok(message) => message,
-            Err(e) => {
-                self.status = e;
-                self.net = None;
-                return;
-            }
+            Err(e) => { self.status = e; self.net = None; return; }
         };
         match message {
             ServerMessage::Connected { nonce } => {
                 self.nonce = nonce;
-                // 原客户端会发自身 exe 的 MD5；Rust 服务端不做版本校验，
-                // 这里发送固定长度的握手值即可完成同样的流程。
                 self.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
                 self.status = "已连接，正在握手".into();
             }
             ServerMessage::ClientVersion { result } => {
                 if result == 1 {
-                    self.send(ClientMessage::Login {
-                        account: self.account.clone(),
-                        password: self.password.clone(),
-                        nonce: self.nonce.clone(),
-                    });
-                    self.status = "握手完成，正在登录".into();
+                    let (account, password) = if self.registering {
+                        (self.reg_account.clone(), self.reg_password.clone())
+                    } else {
+                        (self.account.clone(), self.password.clone())
+                    };
+                    self.send(ClientMessage::Login { account, password, nonce: self.nonce.clone() });
                 } else {
                     self.status = "客户端版本不被接受".into();
                 }
@@ -297,16 +471,35 @@ impl ClientApp {
                     other => format!("登录失败（结果码 {other}）"),
                 };
             }
+            ServerMessage::NewAccount { result } => {
+                if result == 8 || result == 1 {
+                    self.status = "注册成功，正在登录".into();
+                    self.account = self.reg_account.clone();
+                    self.password = self.reg_password.clone();
+                    self.register_open = false;
+                    self.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+                } else {
+                    self.status = format!("注册失败（结果码 {result}）");
+                }
+            }
             ServerMessage::LoginSuccess { characters } => {
+                // 原版登录成功先销毁登录框，再播放 19 帧开门动画，播完才进选人界面。
                 self.characters = characters;
                 self.selected = self.characters.first().map(|c| c.index);
-                self.screen = Screen::Select;
-                self.status = format!("登录成功，共 {} 个角色", self.characters.len());
+                self.register_open = false;
+                self.focus = InputFocus::None;
+                self.login_frame = 0;
+                self.login_frame_at = Instant::now();
+                self.door_opening = true;
+                self.status = format!("登录成功，共 {} 个角色，正在进入…", self.characters.len());
             }
             ServerMessage::NewCharacterSuccess { info } => {
                 self.characters.push(info.clone());
                 self.selected = Some(info.index);
                 self.new_name.clear();
+                self.create_open = false;
+                self.focus = InputFocus::None;
+                self.reset_select_anim();
                 self.status = format!("角色 {} 创建成功", info.name);
             }
             ServerMessage::NewCharacter { result } => {
@@ -315,6 +508,7 @@ impl ClientApp {
             ServerMessage::DeleteCharacterSuccess { index } => {
                 self.characters.retain(|c| c.index != index);
                 self.selected = self.characters.first().map(|c| c.index);
+                self.reset_select_anim();
                 self.status = "角色已删除".into();
             }
             ServerMessage::StartGame { result, .. } => {
@@ -337,38 +531,91 @@ impl ClientApp {
                 self.game.object_id = info.object_id;
                 self.game.name = info.name;
                 self.game.level = info.level;
+                self.game.class_id = info.class_id;
+                self.game.gender = info.gender;
+                self.game.hair = info.hair;
                 self.game.hp = info.hp;
                 self.game.mp = info.mp;
+                self.game.exp = info.experience;
                 self.game.x = info.x;
                 self.game.y = info.y;
                 self.game.direction = info.direction;
                 self.game.gold = info.gold;
+                self.game.self_anim = None;
             }
             ServerMessage::UserLocation { x, y, direction } => {
-                self.game.x = x;
-                self.game.y = y;
-                self.game.direction = direction;
+                let (ox, oy) = (self.game.x, self.game.y);
+                if (ox, oy) != (x, y) {
+                    let dist = (x - ox).abs().max((y - oy).abs());
+                    // 单步=行走、两格=奔跑（服务端 Run 一次走两格）；更远视为传送/复活归位不播走路。
+                    self.game.self_anim = match dist {
+                        1 => Some(AnimState { action: ACT_WALKING, at: Instant::now(), from: (ox, oy) }),
+                        2 => Some(AnimState { action: ACT_RUNNING, at: Instant::now(), from: (ox, oy) }),
+                        _ => None,
+                    };
+                }
+                self.game.x = x; self.game.y = y; self.game.direction = direction;
             }
-            ServerMessage::ObjectPlayer(info) => {
-                self.game.others.insert(info.object_id, OtherPlayer {
-                    name: info.name,
-                    x: info.x,
-                    y: info.y,
-                    direction: info.direction,
+            ServerMessage::ObjectPlayer(p) => {
+                self.game.others.insert(p.object_id, OtherPlayer {
+                    name: p.name, x: p.x, y: p.y, direction: p.direction,
+                    looks: PlayerLooks {
+                        class_id: p.class_id, gender: p.gender, hair: p.hair,
+                        weapon: p.weapon, weapon_effect: p.weapon_effect,
+                        armour: p.armour, wing_effect: p.wing_effect,
+                    },
+                    action: ACT_STANDING, action_at: Instant::now(),
+                    move_from: (p.x, p.y), dead: false,
                 });
             }
-            ServerMessage::ObjectWalk { object_id, x, y, direction }
-            | ServerMessage::ObjectRun { object_id, x, y, direction } => {
-                if let Some(other) = self.game.others.get_mut(&object_id) {
-                    other.x = x;
-                    other.y = y;
-                    other.direction = direction;
+            ServerMessage::PlayerUpdate { object_id, weapon, weapon_effect, armour, wing_effect } => {
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.looks.weapon = weapon;
+                    p.looks.weapon_effect = weapon_effect;
+                    p.looks.armour = armour;
+                    p.looks.wing_effect = wing_effect;
+                }
+            }
+            ServerMessage::ObjectWalk { object_id, x, y, direction } => {
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    if (p.x, p.y) != (x, y) {
+                        p.move_from = (p.x, p.y);
+                        p.action = ACT_WALKING;
+                        p.action_at = Instant::now();
+                    }
+                    p.x = x; p.y = y; p.direction = direction;
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    // 位置真的变了才播行走动画：从旧格线性滑到新格（C# 步行 OffSetMove 的插值）。
+                    if (m.x, m.y) != (x, y) {
+                        m.move_from = (m.x, m.y);
+                        m.action = ACT_WALKING;
+                        m.action_at = Instant::now();
+                    }
+                    m.x = x; m.y = y; m.direction = direction;
+                }
+            }
+            ServerMessage::ObjectRun { object_id, x, y, direction } => {
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    if (p.x, p.y) != (x, y) {
+                        p.move_from = (p.x, p.y);
+                        p.action = ACT_RUNNING;
+                        p.action_at = Instant::now();
+                    }
+                    p.x = x; p.y = y; p.direction = direction;
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    if (m.x, m.y) != (x, y) {
+                        m.move_from = (m.x, m.y);
+                        m.action = ACT_RUNNING;
+                        m.action_at = Instant::now();
+                    }
+                    m.x = x; m.y = y; m.direction = direction;
                 }
             }
             ServerMessage::ObjectTurn { object_id, direction } => {
-                if let Some(other) = self.game.others.get_mut(&object_id) {
-                    other.direction = direction;
-                }
+                if let Some(p) = self.game.others.get_mut(&object_id) { p.direction = direction; }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) { m.direction = direction; }
             }
             ServerMessage::ObjectRemove { object_id } => {
                 self.game.others.remove(&object_id);
@@ -376,41 +623,83 @@ impl ClientApp {
                 self.game.npcs.remove(&object_id);
                 self.game.ground_items.remove(&object_id);
                 self.game.ground_gold.remove(&object_id);
-                if self.game.target == Some(object_id) {
-                    self.game.target = None;
-                }
+                if self.game.target == Some(object_id) { self.game.target = None; }
             }
             ServerMessage::Chat { message, .. } => {
                 self.game.chat.push(message);
-                if self.game.chat.len() > 100 {
-                    self.game.chat.remove(0);
+                if self.game.chat.len() > 100 { self.game.chat.remove(0); }
+            }
+            ServerMessage::ObjectMonster(m) => {
+                let now = Instant::now();
+                let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
+                    name: m.name.clone(), x: m.x, y: m.y, hp: 1, max_hp: 1, buffs: Vec::new(),
+                    image: m.image, direction: m.direction, dead: m.dead,
+                    action: if m.dead { ACT_DEAD } else { ACT_STANDING },
+                    action_at: now, move_from: (m.x, m.y),
+                });
+                // 同一 object_id 从死亡状态重生：恢复站立动作，清掉旧的动作计时。
+                if entry.dead && !m.dead {
+                    entry.action = ACT_STANDING;
+                    entry.action_at = now;
+                }
+                entry.name = m.name; entry.x = m.x; entry.y = m.y;
+                entry.image = m.image;
+                entry.direction = m.direction;
+                entry.dead = m.dead;
+                entry.buffs = m.buffs;
+                if !m.dead { entry.max_hp = entry.max_hp.max(1); }
+            }
+            ServerMessage::ObjectNpc(n) => {
+                self.game.npcs.insert(n.object_id, NpcView {
+                    name: n.name, x: n.x, y: n.y, image: n.image, direction: n.direction,
+                });
+            }
+            ServerMessage::ObjectAttack { object_id, x, y, direction, .. } => {
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.x = x; m.y = y; m.direction = direction;
+                    m.move_from = (x, y);
+                    if !m.dead {
+                        m.action = ACT_ATTACK1;
+                        m.action_at = Instant::now();
+                    }
+                } else if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.x = x; p.y = y; p.direction = direction;
+                    p.move_from = (x, y);
+                    if !p.dead {
+                        p.action = ACT_ATTACK1;
+                        p.action_at = Instant::now();
+                    }
+                }
+                if object_id == self.game.object_id {
+                    self.game.direction = direction;
+                    self.game.self_anim = Some(AnimState {
+                        action: ACT_ATTACK1, at: Instant::now(), from: (self.game.x, self.game.y),
+                    });
                 }
             }
-            ServerMessage::ObjectMonster(info) => {
-                let entry = self.game.monsters.entry(info.object_id).or_insert_with(|| MonsterView {
-                    name: info.name.clone(),
-                    x: info.x,
-                    y: info.y,
-                    hp: 1,
-                    max_hp: 1,
-                    buffs: Vec::new(),
-                });
-                entry.name = info.name;
-                entry.x = info.x;
-                entry.y = info.y;
-                entry.buffs = info.buffs;
-                if !info.dead {
-                    entry.max_hp = entry.max_hp.max(1);
+            ServerMessage::ObjectStruck { object_id, x, y, direction, .. } => {
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.x = x; m.y = y; m.direction = direction;
+                    m.move_from = (x, y);
+                    if !m.dead {
+                        m.action = ACT_STRUCK;
+                        m.action_at = Instant::now();
+                    }
+                } else if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.x = x; p.y = y; p.direction = direction;
+                    p.move_from = (x, y);
+                    if !p.dead {
+                        p.action = ACT_STRUCK;
+                        p.action_at = Instant::now();
+                    }
+                }
+                if object_id == self.game.object_id {
+                    self.game.self_anim = Some(AnimState {
+                        action: ACT_STRUCK, at: Instant::now(), from: (self.game.x, self.game.y),
+                    });
                 }
             }
-            ServerMessage::ObjectNpc(info) => {
-                self.game.npcs.insert(info.object_id, NpcView {
-                    name: info.name, x: info.x, y: info.y,
-                });
-            }
-            ServerMessage::ObjectAttack { .. } => {}
             ServerMessage::Struck { .. } => {}
-            ServerMessage::ObjectStruck { .. } => {}
             ServerMessage::DamageIndicator { damage, kind, object_id } => {
                 let label = if kind == 1 { "MISS".to_string() } else { format!("-{damage}") };
                 if let Some(monster) = self.game.monsters.get_mut(&object_id) {
@@ -424,23 +713,20 @@ impl ClientApp {
                         x: self.game.x, y: self.game.y, text: label, at: Instant::now(),
                     });
                 }
-                if self.game.effects.len() > 40 {
-                    self.game.effects.remove(0);
+                if self.game.effects.len() > 40 { self.game.effects.remove(0); }
+            }
+            ServerMessage::HealthChanged { hp, mp } => { self.game.hp = hp; self.game.mp = mp; }
+            ServerMessage::Death => { self.game.chat.push("你阵亡了，已在出生点复活".into()); }
+            ServerMessage::ObjectDied { object_id, x, y, direction, .. } => {
+                // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
+                if let Some(m) = self.game.monsters.remove(&object_id) {
+                    self.game.corpses.push(CorpseView {
+                        image: m.image, x, y, direction, died_at: Instant::now(),
+                    });
                 }
-            }
-            ServerMessage::HealthChanged { hp, mp } => {
-                self.game.hp = hp;
-                self.game.mp = mp;
-            }
-            ServerMessage::Death => {
-                self.game.chat.push("你阵亡了，已在出生点复活".into());
-            }
-            ServerMessage::ObjectDied { object_id, .. } => {
-                self.game.monsters.remove(&object_id);
                 self.game.npcs.remove(&object_id);
-                if self.game.target == Some(object_id) {
-                    self.game.target = None;
-                }
+                self.game.others.remove(&object_id);
+                if self.game.target == Some(object_id) { self.game.target = None; }
             }
             ServerMessage::GainExperience { amount } => {
                 self.game.exp += amount as i64;
@@ -452,14 +738,15 @@ impl ClientApp {
                 } else {
                     let object_id = self.game.last_npc_object_id.unwrap_or(0);
                     self.game.npc_dialog = Some(NpcDialog { object_id, lines: lines.clone() });
-                    for line in lines {
-                        self.game.chat.push(line);
-                    }
+                    for line in lines { self.game.chat.push(line); }
                 }
             }
             ServerMessage::NewItemInfo(_) => {}
+            ServerMessage::EquippedItem { slot, item } => {
+                while self.game.equipment.len() <= slot as usize { self.game.equipment.push(None); }
+                self.game.equipment[slot as usize] = Some((slot, item));
+            }
             ServerMessage::GainedItem(item) => {
-                // 堆叠则累加数量，否则新增一格。
                 if let Some(slot) = self.game.inventory.iter_mut()
                     .find(|v| v.item_index == item.item_index && item.count > 1)
                 {
@@ -473,26 +760,18 @@ impl ClientApp {
                     slot.count = slot.count.saturating_sub(count);
                 }
                 self.game.inventory.retain(|v| v.count > 0);
-                if self.game.selected_item == Some(unique_id) {
-                    self.game.selected_item = None;
-                }
+                if self.game.selected_item == Some(unique_id) { self.game.selected_item = None; }
             }
             ServerMessage::EquipResult { unique_id, slot, success } => {
                 if success {
                     if let Some(pos) = self.game.inventory.iter().position(|v| v.unique_id == unique_id) {
                         let item = self.game.inventory.remove(pos);
-                        while self.game.equipment.len() <= slot as usize {
-                            self.game.equipment.push(None);
-                        }
+                        while self.game.equipment.len() <= slot as usize { self.game.equipment.push(None); }
                         self.game.equipment[slot as usize] = Some((slot, item));
                         self.game.selected_item = None;
                     }
-                } else {
-                    if let Some(slot_entry) = self.game.equipment.get_mut(slot as usize) {
-                        if let Some((_, item)) = slot_entry.take() {
-                            self.game.inventory.push(item);
-                        }
-                    }
+                } else if let Some(slot_entry) = self.game.equipment.get_mut(slot as usize) {
+                    if let Some((_, item)) = slot_entry.take() { self.game.inventory.push(item); }
                 }
             }
             ServerMessage::NewMagic(magic) => {
@@ -500,9 +779,7 @@ impl ClientApp {
                     self.game.magics.push(magic);
                 }
             }
-            ServerMessage::ObjectItem(item) => {
-                self.game.ground_items.insert(item.object_id, item);
-            }
+            ServerMessage::ObjectItem(item) => { self.game.ground_items.insert(item.object_id, item); }
             ServerMessage::ObjectGold { object_id, amount, x, y } => {
                 self.game.ground_gold.insert(object_id, (amount, x, y));
             }
@@ -512,6 +789,8 @@ impl ClientApp {
             }
             ServerMessage::CharacterStats(stats) => {
                 self.game.gold = stats.gold;
+                self.game.max_hp = stats.max_hp;
+                self.game.max_mp = stats.max_mp;
                 self.game.stats = Some(stats);
             }
             ServerMessage::StatusEffect { target_id, effect, duration_secs, value } => {
@@ -536,16 +815,11 @@ impl ClientApp {
                     y: if target_id == self.game.object_id { self.game.y } else {
                         self.game.monsters.get(&target_id).map(|m| m.y).unwrap_or(self.game.y)
                     },
-                    text: label,
-                    at: Instant::now(),
+                    text: label, at: Instant::now(),
                 });
             }
-            ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. } => {
-                // 特效由 DamageIndicator 统一呈现。
-            }
-            ServerMessage::KeepAlive { time } => {
-                self.send(ClientMessage::KeepAlive { time });
-            }
+            ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. } => {}
+            ServerMessage::KeepAlive { time } => { self.send(ClientMessage::KeepAlive { time }); }
             ServerMessage::Disconnect { reason } => {
                 self.status = format!("服务端断开连接（原因码 {reason}）");
                 self.net = None;
@@ -554,13 +828,11 @@ impl ClientApp {
             _ => {}
         }
     }
-}
 
-impl eframe::App for ClientApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn pump_network(&mut self) {
         let mut events = Vec::new();
         if let Some(net) = &self.net {
-            for _ in 0..64 {
+            for _ in 0..128 {
                 match net.inbound.try_recv() {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
@@ -571,540 +843,1656 @@ impl eframe::App for ClientApp {
                 }
             }
         }
-        for event in events {
-            self.handle_event(event);
+        for event in events { self.handle_event(event); }
+    }
+
+    fn reset_select_anim(&mut self) {
+        self.select_frame = 0;
+        self.select_frame_at = Instant::now();
+    }
+
+    fn tick_animation(&mut self) {
+        self.tick_animation_at(Instant::now());
+    }
+
+    fn tick_animation_at(&mut self, now: Instant) {
+        // 登录界面平时停在 ChrSel 第 0 帧；只有登录成功后才按 100ms/帧播放开门动画。
+        if self.door_opening && now.duration_since(self.login_frame_at) >= Duration::from_millis(100) {
+            self.login_frame_at = now;
+            if self.login_frame + 1 >= 19 {
+                self.login_frame = 18;
+                self.door_opening = false;
+                self.screen = Screen::Select;
+                self.select_frame = 0;
+                self.select_frame_at = now;
+                self.status = "请选择角色".into();
+            } else {
+                self.login_frame += 1;
+            }
         }
-
-        egui::TopBottomPanel::top("client_toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("RustCrystal 客户端");
-                ui.separator();
-                ui.label(format!("服务端 {}:{}", self.host, self.port));
-                ui.label(&self.status);
-                if self.net.is_some() && ui.button("断开").clicked() {
-                    self.net = None;
-                    self.screen = Screen::Login;
-                    self.status = "已断开".into();
-                }
-            });
+        if self.screen == Screen::Select
+            && now.duration_since(self.select_frame_at) >= Duration::from_millis(250)
+        {
+            self.select_frame = (self.select_frame + 1) % 16;
+            self.select_frame_at = now;
+        }
+        if self.screen == Screen::Game && now.duration_since(self.map_anim_at) >= Duration::from_millis(100) {
+            self.map_anim = self.map_anim.wrapping_add(1);
+            self.map_anim_at = now;
+        }
+        self.game.effects.retain(|e| e.at.elapsed() < Duration::from_millis(900));
+        self.game.buffs.retain(|(_, until)| *until > now);
+        // 尸体：Die 动画 + 停留时间结束后清理（`tick_animation_at` 的 `now` 可注入，便于测试）。
+        self.game.corpses.retain(|c| {
+            now.saturating_duration_since(c.died_at) < Duration::from_millis(CORPSE_EXTRA_MS + 1200)
         });
+    }
 
+    fn focused_text(&mut self) -> Option<&mut String> {
+        match self.focus {
+            InputFocus::LoginAccount => Some(&mut self.account),
+            InputFocus::LoginPassword => Some(&mut self.password),
+            InputFocus::RegAccount => Some(&mut self.reg_account),
+            InputFocus::RegPassword => Some(&mut self.reg_password),
+            InputFocus::RegConfirm => Some(&mut self.reg_confirm),
+            InputFocus::NewName => Some(&mut self.new_name),
+            InputFocus::Chat => Some(&mut self.chat_input),
+            InputFocus::None => None,
+        }
+    }
+
+    fn on_text(&mut self, text: &str) {
+        if let Some(field) = self.focused_text() { field.push_str(text); }
+    }
+
+    fn on_key(&mut self, code: Keycode) {
+        if self.door_opening { return; }
+        match code {
+            Keycode::Backspace => { if let Some(field) = self.focused_text() { field.pop(); } }
+            Keycode::Return => {
+                match self.screen {
+                    Screen::Login if self.door_opening => {}
+                    Screen::Login if self.register_open => self.register(),
+                    Screen::Login => self.login(),
+                    Screen::Select if self.create_open && !self.new_name.is_empty() => self.create_character(),
+                    Screen::Select if self.create_open => self.focus = InputFocus::NewName,
+                    Screen::Select => self.start_game(),
+                    Screen::Game if !self.chat_input.is_empty() => {
+                        let message = std::mem::take(&mut self.chat_input);
+                        self.send(ClientMessage::Chat { message });
+                    }
+                    _ => {}
+                }
+            }
+            Keycode::Up | Keycode::W => self.move_player(0),
+            Keycode::Right | Keycode::D => self.move_player(2),
+            Keycode::Down | Keycode::S => self.move_player(4),
+            Keycode::Left | Keycode::A => self.move_player(6),
+            // 空格/B/N 只在游戏画面生效，避免在输入框里打空格触发攻击或误开面板。
+            Keycode::Space if self.screen == Screen::Game => {
+                self.send(ClientMessage::Attack { direction: self.game.direction, spell: 0 });
+            }
+            Keycode::B if self.screen == Screen::Game => { self.show_bag = !self.show_bag; }
+            Keycode::N if self.screen == Screen::Game => { self.show_skills = !self.show_skills; }
+            Keycode::_1 => self.cast_slot(0),
+            Keycode::_2 => self.cast_slot(1),
+            Keycode::_3 => self.cast_slot(2),
+            Keycode::_4 => self.cast_slot(3),
+            Keycode::_5 => self.cast_slot(4),
+            Keycode::_6 => self.cast_slot(5),
+            Keycode::_7 => self.cast_slot(6),
+            Keycode::_8 => self.cast_slot(7),
+            _ => {}
+        }
+    }
+
+    fn move_player(&mut self, direction: u8) {
+        if self.screen != Screen::Game { return; }
+        self.game.direction = direction;
+        self.send(ClientMessage::Walk { direction });
+    }
+
+    fn cast_slot(&mut self, slot: usize) {
+        if self.screen != Screen::Game { return; }
+        if let Some(magic) = self.game.magics.get(slot).cloned() {
+            self.send(ClientMessage::Magic {
+                spell: magic.spell, direction: self.game.direction,
+                target_id: self.game.target.unwrap_or(0),
+            });
+        }
+    }
+
+    fn create_character(&mut self) {
+        if self.new_name.trim().is_empty() {
+            self.status = "请输入角色名".into();
+            return;
+        }
+        self.send(ClientMessage::NewCharacter {
+            name: self.new_name.trim().to_string(), gender: self.gender, class_id: self.class_id,
+        });
+    }
+
+    fn start_game(&mut self) {
+        if let Some(index) = self.selected {
+            self.send(ClientMessage::StartGame { index });
+        } else {
+            self.status = "请先选择或创建角色".into();
+        }
+    }
+
+    fn on_click(&mut self, x: f32, y: f32) {
         match self.screen {
-            Screen::Login => self.login_ui(ctx),
-            Screen::Select => self.select_ui(ctx),
-            Screen::Game => self.game_ui(ctx),
+            Screen::Login => self.login_click(x, y),
+            Screen::Select => self.select_click(x, y),
+            Screen::Game => self.game_click(x, y),
         }
     }
 }
 
-impl ClientApp {
-    fn login_ui(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(90.0);
-                ui.heading("登录游戏");
-                ui.add_space(18.0);
-            });
-            ui.vertical_centered(|ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(32, 24))
-                    .fill(egui::Color32::from_gray(28))
-                    .corner_radius(8.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("login_grid").show(ui, |ui| {
-                            ui.label("账号");
-                            ui.add(egui::TextEdit::singleline(&mut self.account).desired_width(220.0));
-                            ui.end_row();
-                            ui.label("密码");
-                            ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(220.0));
-                            ui.end_row();
-                        });
-                        ui.add_space(12.0);
-                        if ui.button("连接并登录").clicked() {
-                            self.login();
-                        }
-                        ui.add_space(8.0);
-                        ui.small("首次登录会自动创建演示账号（仅用于本地联调）");
-                    });
-            });
-        });
+// ---------------------------------------------------------------------------
+// 绘制辅助
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn draw_image(&mut self, canvas: &mut Canvas<Window>, lib: &str, index: usize, x: i32, y: i32, offset: bool) {
+        if let Some(texture) = self.gfx.image(lib, index) {
+            let (ox, oy) = if offset { self.gfx.image_offset(lib, index) } else { (0, 0) };
+            let query = texture.query();
+            let _ = canvas.copy(texture.as_ref(), None, Rect::new(
+                x + ox as i32, y + oy as i32, query.width, query.height,
+            ));
+        }
     }
 
-    fn select_ui(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.heading("选择角色");
-                ui.add_space(10.0);
-            });
-            ui.horizontal(|ui| {
-                ui.label("角色名");
-                ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(180.0));
-                ui.label("性别");
-                ui.add(egui::DragValue::new(&mut self.gender).range(0..=1));
-                ui.label("职业");
-                ui.add(egui::DragValue::new(&mut self.class_id).range(0..=4));
-                if ui.button("创建角色").clicked() {
-                    if !self.new_name.trim().is_empty() {
-                        self.send(ClientMessage::NewCharacter {
-                            name: self.new_name.trim().to_string(),
-                            gender: self.gender,
-                            class_id: self.class_id,
-                        });
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            egui::Grid::new("chars_grid").striped(true).show(ui, |ui| {
-                ui.strong(""); ui.strong("名称"); ui.strong("等级"); ui.strong("职业"); ui.strong("性别"); ui.end_row();
-                for character in &self.characters {
-                    ui.radio_value(&mut self.selected, Some(character.index), "");
-                    ui.label(&character.name);
-                    ui.label(character.level.to_string());
-                    ui.label(class_name(character.class_id));
-                    ui.label(if character.gender == 0 { "男" } else { "女" });
-                    ui.end_row();
-                }
-            });
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui.button("进入游戏").clicked() {
-                    if let Some(index) = self.selected {
-                        self.send(ClientMessage::StartGame { index });
-                    } else {
-                        self.status = "请先选择或创建角色".into();
-                    }
-                }
-                if ui.button("返回登录").clicked() {
-                    self.net = None;
-                    self.screen = Screen::Login;
-                }
-            });
-        });
+    /// 以 Add 混合叠加（对应 C# 的 DrawBlend），用于法师光效等发光图层。
+    fn draw_image_add(&mut self, canvas: &mut Canvas<Window>, lib: &str, index: usize,
+                      x: i32, y: i32, offset: bool) {
+        if let Some(texture) = self.gfx.image_add(lib, index) {
+            let (ox, oy) = if offset { self.gfx.image_offset(lib, index) } else { (0, 0) };
+            let query = texture.query();
+            let _ = canvas.copy(texture.as_ref(), None, Rect::new(
+                x + ox as i32, y + oy as i32, query.width, query.height,
+            ));
+        }
     }
 
-    fn game_ui(&mut self, ctx: &egui::Context) {
+    fn draw_text(&mut self, canvas: &mut Canvas<Window>, text: &str, x: i32, y: i32, size: u16, color: Color) {
+        if let Some((texture, w, h)) = self.gfx.text(text, size, color) {
+            let _ = canvas.copy(texture.as_ref(), None, Rect::new(x, y, w, h));
+        }
+    }
+
+    fn draw_button(&mut self, canvas: &mut Canvas<Window>, b: &Button, enabled: bool) {
+        let hover = b.hit(self.mouse.0, self.mouse.1);
+        let (fill, border) = if !enabled {
+            (Color::RGB(48, 48, 48), Color::RGB(80, 80, 80))
+        } else if hover {
+            (Color::RGB(84, 62, 30), Color::RGB(214, 172, 92))
+        } else {
+            (Color::RGB(48, 40, 28), Color::RGB(150, 118, 64))
+        };
+        canvas.set_draw_color(fill);
+        let _ = canvas.fill_rect(Rect::new(b.x, b.y, b.w as u32, b.h as u32));
+        canvas.set_draw_color(border);
+        let _ = canvas.draw_rect(Rect::new(b.x, b.y, b.w as u32, b.h as u32));
+        let tw = b.label.chars().count() as i32 * 11;
+        self.draw_text(canvas, &b.label, b.x + (b.w - tw).max(4) / 2, b.y + 5, 16, Color::RGB(240, 224, 184));
+    }
+
+    fn draw_input(&mut self, canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32,
+                  text: &str, password: bool, focused: bool) {
+        canvas.set_draw_color(if focused { Color::RGB(220, 190, 110) } else { Color::RGB(96, 90, 76) });
+        let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
+        canvas.set_draw_color(Color::RGB(24, 22, 20));
+        let _ = canvas.fill_rect(Rect::new(x + 1, y + 1, (w - 2) as u32, (h - 2) as u32));
+        let shown = if password { "*".repeat(text.chars().count()) } else { text.to_string() };
+        self.draw_text(canvas, &shown, x + 4, y + 3, 16, Color::RGB(226, 222, 204));
+    }
+
+    /// 用原版图库帧绘制按钮，帧号顺序为 normal / hover / pressed。
+    fn draw_lib_button(&mut self, canvas: &mut Canvas<Window>, lib: &str,
+                       normal: usize, hover: usize, pressed: usize,
+                       x: i32, y: i32, w: i32, h: i32, enabled: bool) {
+        let hit = Rect::new(x, y, w as u32, h as u32)
+            .contains((self.mouse.0 as i32, self.mouse.1 as i32));
+        let index = if !enabled { normal }
+            else if self.mouse_down && hit { pressed }
+            else if hit { hover }
+            else { normal };
+        self.draw_image(canvas, lib, index, x, y, false);
+    }
+
+    /// 可选中按钮（职业/性别）：选中态使用与悬停相同的原版高亮帧，而不是叠加半透明色块。
+    fn draw_lib_toggle(&mut self, canvas: &mut Canvas<Window>, lib: &str,
+                       normal: usize, hover: usize, pressed: usize,
+                       x: i32, y: i32, w: i32, h: i32, enabled: bool, selected: bool) {
+        let hit = Rect::new(x, y, w as u32, h as u32)
+            .contains((self.mouse.0 as i32, self.mouse.1 as i32));
+        let index = if !enabled { normal }
+            else if self.mouse_down && hit { pressed }
+            else if hit || selected { hover }
+            else { normal };
+        self.draw_image(canvas, lib, index, x, y, false);
+    }
+
+    fn draw_bar(canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32, ratio: f32, color: Color) {
+        canvas.set_draw_color(Color::RGB(18, 20, 22));
+        let _ = canvas.fill_rect(Rect::new(x, y, w as u32, h as u32));
+        let filled = ((w as f32) * ratio.clamp(0.0, 1.0)) as u32;
+        if filled > 0 {
+            canvas.set_draw_color(color);
+            let _ = canvas.fill_rect(Rect::new(x + 1, y + 1, filled.saturating_sub(2), (h - 2) as u32));
+        }
+        canvas.set_draw_color(Color::RGB(126, 104, 64));
+        let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
+    }
+
+    fn draw_panel(canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32) {
+        canvas.set_draw_color(Color::RGBA(24, 22, 20, 236));
+        let _ = canvas.fill_rect(Rect::new(x, y, w as u32, h as u32));
+        canvas.set_draw_color(Color::RGB(172, 138, 78));
+        let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
+    }
+
+    fn draw_login(&mut self, canvas: &mut Canvas<Window>) {
+        // 登录界面静止在 ChrSel 第 0 帧背景；登录成功后单独播放 0~18 帧开门动画。
+        let frame = if self.door_opening { self.login_frame } else { 0 };
+        self.draw_image(canvas, "ChrSel", frame, 0, 0, false);
+        if self.door_opening {
+            canvas.present();
+            return;
+        }
+
+        if !self.register_open {
+            let (px, py) = LOGIN_PANEL;
+            self.draw_image(canvas, "Prguse", 1084, px, py, false);
+            self.draw_image(canvas, "Title", 30, px + 98, py + 12, false);
+            self.draw_image(canvas, "Title", 31, px + 52, py + 83, false);
+            self.draw_image(canvas, "Title", 32, px + 43, py + 105, false);
+
+            self.draw_input(canvas, px + 85, py + 85, 136, 18, &self.account.clone(), false,
+                self.focus == InputFocus::LoginAccount);
+            self.draw_input(canvas, px + 85, py + 108, 136, 18, &self.password.clone(), true,
+                self.focus == InputFocus::LoginPassword);
+
+            let ready = !self.account.trim().is_empty() && !self.password.is_empty();
+            self.draw_lib_button(canvas, "Title", 320, 321, 322,
+                px + 227, py + 81, 48, 45, ready);
+            self.draw_lib_button(canvas, "Title", 323, 324, 325,
+                px + 60, py + 163, 100, 25, true);
+            self.draw_lib_button(canvas, "Title", 326, 327, 328,
+                px + 166, py + 163, 100, 25, true);
+            self.draw_lib_button(canvas, "Title", 332, 333, 334,
+                px + 60, py + 189, 100, 25, true);
+            self.draw_lib_button(canvas, "Title", 329, 330, 331,
+                px + 166, py + 189, 100, 25, true);
+        } else {
+            let (dx, dy) = REGISTER_DIALOG;
+            self.draw_image(canvas, "Prguse", 63, dx, dy, false);
+            // 面板自带 ACCOUNT (ID) / PASSWORD / CONFIRM 标签，这里不再叠画中文标签以免压字。
+            self.draw_input(canvas, dx + 226, dy + 103, 136, 18, &self.reg_account.clone(), false,
+                self.focus == InputFocus::RegAccount);
+            self.draw_input(canvas, dx + 226, dy + 129, 136, 18, &self.reg_password.clone(), true,
+                self.focus == InputFocus::RegPassword);
+            self.draw_input(canvas, dx + 226, dy + 155, 136, 18, &self.reg_confirm.clone(), true,
+                self.focus == InputFocus::RegConfirm);
+            self.draw_lib_button(canvas, "Title", 200, 201, 202,
+                dx + 135, dy + 425, 76, 25, true);
+            self.draw_lib_button(canvas, "Title", 203, 204, 205,
+                dx + 409, dy + 425, 76, 25, true);
+        }
+
+        let bar_y = SCREEN_H as i32 - 28;
+        Self::draw_panel(canvas, 0, bar_y, SCREEN_W as i32, 28);
+        self.draw_text(canvas, &self.status.clone(), 12, bar_y + 6, 15, Color::RGB(240, 206, 128));
+        self.draw_text(canvas, "RustCrystal SDL3 · 1.0", SCREEN_W as i32 - 190, bar_y + 6, 13,
+            Color::RGB(150, 142, 122));
+        canvas.present();
+    }
+
+    fn draw_select(&mut self, canvas: &mut Canvas<Window>) {
+        self.draw_image(canvas, "Prguse", 65, 0, 0, false);
+        self.draw_image(canvas, "Title", 40, 468, 20, false);
+        // 服务器名标签（原版 ServerLabel，水平居中于 155x17 区域）。
+        self.draw_text(canvas, "热血传奇", 485, 62, 17, Color::RGB(232, 210, 160));
+
+        let entries: Vec<_> = self.characters.iter().take(4).cloned().collect();
+        for (i, info) in entries.iter().enumerate() {
+            let y = 194 + i as i32 * 104;
+            let selected = self.selected == Some(info.index);
+            let frame = 660 + info.class_id as usize + if selected { 5 } else { 0 };
+            self.draw_image(canvas, "Title", frame, 637, y, false);
+            self.draw_text(canvas, &info.name, 744, y + 9, 14, Color::RGB(244, 230, 200));
+            self.draw_text(canvas, &info.level.to_string(), 744, y + 28, 13,
+                Color::RGB(214, 200, 168));
+            self.draw_text(canvas, class_name(info.class_id), 815, y + 28, 13,
+                Color::RGB(214, 200, 168));
+        }
+
+        // 空角色槽位显示 Prguse 44 占位底板（与原版 CharacterButton.Update(null) 一致）。
+        for i in entries.len()..4 {
+            self.draw_image(canvas, "Prguse", 44, 637, 194 + i as i32 * 104, false);
+        }
+
+        if let Some(info) = entries.iter().find(|c| Some(c.index) == self.selected) {
+            let base = select_anim_index(info.class_id, info.gender);
+            let frame = base + self.select_frame;
+            self.draw_image(canvas, "ChrSel", frame, 260, 420, true);
+            self.draw_image_add(canvas, "ChrSel", frame + 560, 260, 420, true);
+            let last = if info.last_access > 0 { "已记录" } else { "从未登录" };
+            self.draw_text(canvas, "上次登录", 200, 609, 14, Color::RGB(204, 190, 160));
+            self.draw_text(canvas, last, 265, 609, 14, Color::RGB(232, 216, 184));
+        }
+
+        let xpoints = (SCREEN_W as i32 - 200) / 5;
+        let bx = |p: i32| 100 + xpoints * p - xpoints / 2 - 50;
+        let by = SCREEN_H as i32 - 32;
+        let has_char = self.selected.is_some();
+        self.draw_lib_button(canvas, "Title", 340, 341, 342, bx(1), by, 100, 25, has_char);
+        self.draw_lib_button(canvas, "Title", 343, 344, 345, bx(2), by, 100, 25,
+            self.characters.len() < 4);
+        self.draw_lib_button(canvas, "Title", 346, 347, 348, bx(3), by, 100, 25, has_char);
+        self.draw_lib_button(canvas, "Title", 349, 350, 351, bx(4), by, 100, 25, true);
+        self.draw_lib_button(canvas, "Title", 352, 353, 354, bx(5), by, 100, 25, true);
+
+        if self.create_open {
+            let (dx, dy) = CREATE_DIALOG;
+            self.draw_image(canvas, "Prguse", 73, dx, dy, false);
+            self.draw_image(canvas, "Title", 20, dx + 206, dy + 11, false);
+            let base = select_anim_index(self.class_id, self.gender);
+            let frame = base + self.select_frame;
+            self.draw_image(canvas, "ChrSel", frame, dx + 120, dy + 250, true);
+            if self.class_id == 1 {
+                // 法师双手带黄色光效，原版在创建对话里只给法师叠 DrawBlend(Index+560)。
+                self.draw_image_add(canvas, "ChrSel", frame + 560, dx + 120, dy + 250, true);
+            }
+
+            self.draw_input(canvas, dx + 325, dy + 268, 240, 20, &self.new_name.clone(), false,
+                self.focus == InputFocus::NewName);
+
+            let class_normals = [2426usize, 2429, 2432, 2435, 2438];
+            for (i, normal) in class_normals.iter().enumerate() {
+                let active = self.class_id as usize == i;
+                let x = dx + 323 + i as i32 * 50;
+                self.draw_lib_toggle(canvas, "Prguse", *normal, normal + 1, normal + 2,
+                    x, dy + 296, 44, 42, true, active);
+            }
+            let gender_normals = [2420usize, 2423];
+            for (i, normal) in gender_normals.iter().enumerate() {
+                let active = self.gender as usize == i;
+                let x = dx + 323 + i as i32 * 50;
+                self.draw_lib_toggle(canvas, "Prguse", *normal, normal + 1, normal + 2,
+                    x, dy + 343, 44, 42, true, active);
+            }
+            // 职业说明位于右上说明框内（原版 MirLabel 位置 279,70，尺寸 278x170）。
+            self.draw_text(canvas, class_description(self.class_id), dx + 280, dy + 76, 14,
+                Color::RGB(206, 194, 166));
+
+            self.draw_lib_button(canvas, "Title", 360, 361, 362,
+                dx + 160, dy + 425, 60, 25, !self.new_name.trim().is_empty());
+            self.draw_lib_button(canvas, "Title", 280, 281, 282,
+                dx + 425, dy + 425, 60, 25, true);
+        }
+
+        let bar_y = SCREEN_H as i32 - 28;
+        Self::draw_panel(canvas, 0, bar_y, SCREEN_W as i32, 28);
+        self.draw_text(canvas, &self.status.clone(), 12, bar_y + 6, 15, Color::RGB(240, 206, 128));
+        canvas.present();
+    }
+
+    /// 世界格 → 屏幕上该格地面层左上角（与 C# `MapControl` 的 DrawFloor/DrawObjects 坐标一致）。
+    fn world_to_screen(&self, x: i32, y: i32) -> (i32, i32) {
+        cell_floor_pos(self.game.x, self.game.y, x, y)
+    }
+
+    /// 世界格 → 实体锚点（C# `MapObject.DrawLocation`）：比地面层坐标少 `- offX`，因为实体帧自带锚点偏移。
+    fn world_to_object_screen(&self, x: i32, y: i32) -> (i32, i32) {
+        let (fx, fy) = self.world_to_screen(x, y);
+        (fx + cell_view_offset().0, fy)
+    }
+
+    fn draw_minimap(&self, canvas: &mut Canvas<Window>, x: i32, y: i32, size: i32) {
+        let Some(grid) = self.game.grid.as_ref() else { return };
+        let cells = 32;
+        let cell = (size / cells).max(1);
+        Self::draw_panel(canvas, x, y, size, size);
+        for dy in -(cells / 2)..(cells / 2) {
+            for dx in -(cells / 2)..(cells / 2) {
+                let wx = self.game.x + dx;
+                let wy = self.game.y + dy;
+                if !grid.in_bounds(wx, wy) { continue; }
+                canvas.set_draw_color(if grid.is_walkable(wx, wy) {
+                    Color::RGB(72, 84, 72)
+                } else {
+                    Color::RGB(38, 36, 32)
+                });
+                let _ = canvas.fill_rect(Rect::new(
+                    x + 1 + (dx + cells / 2) * cell,
+                    y + 1 + (dy + cells / 2) * cell,
+                    cell as u32, cell as u32,
+                ));
+            }
+        }
+        for npc in self.game.npcs.values() {
+            let dx = npc.x - self.game.x;
+            let dy = npc.y - self.game.y;
+            if dx.abs() < cells / 2 && dy.abs() < cells / 2 {
+                canvas.set_draw_color(Color::RGB(80, 220, 210));
+                let _ = canvas.fill_rect(Rect::new(
+                    x + 1 + (dx + cells / 2) * cell,
+                    y + 1 + (dy + cells / 2) * cell, cell as u32, cell as u32));
+            }
+        }
+        for monster in self.game.monsters.values() {
+            let dx = monster.x - self.game.x;
+            let dy = monster.y - self.game.y;
+            if dx.abs() < cells / 2 && dy.abs() < cells / 2 {
+                canvas.set_draw_color(Color::RGB(220, 96, 72));
+                let _ = canvas.fill_rect(Rect::new(
+                    x + 1 + (dx + cells / 2) * cell,
+                    y + 1 + (dy + cells / 2) * cell, cell as u32, cell as u32));
+            }
+        }
+        canvas.set_draw_color(Color::RGB(255, 226, 110));
+        let _ = canvas.fill_rect(Rect::new(x + size / 2, y + size / 2, cell as u32, cell as u32));
+    }
+
+    fn draw_hud(&mut self, canvas: &mut Canvas<Window>) {
+        Self::draw_panel(canvas, 0, 0, SCREEN_W as i32, 28);
+        let name = format!("{}  Lv{}", self.game.name, self.game.level);
+        let map = format!("{} ({}, {})", self.game.map_title, self.game.x, self.game.y);
+        let gold = format!("金币 {}", self.game.gold);
+        self.draw_text(canvas, &name, 10, 6, 14, Color::RGB(240, 222, 182));
+        self.draw_text(canvas, &map, 210, 6, 14, Color::RGB(198, 188, 164));
+        self.draw_text(canvas, &gold, 820, 6, 14, Color::RGB(240, 208, 112));
+        Self::draw_bar(canvas, 10, 30, 180, 12,
+            self.game.hp as f32 / self.game.max_hp.max(1) as f32, Color::RGB(210, 70, 62));
+        Self::draw_bar(canvas, 10, 44, 180, 12,
+            self.game.mp as f32 / self.game.max_mp.max(1) as f32, Color::RGB(70, 130, 220));
+        let hp_text = format!("{} / {}", self.game.hp, self.game.max_hp.max(1));
+        let mp_text = format!("{} / {}", self.game.mp, self.game.max_mp.max(1));
+        self.draw_text(canvas, &hp_text, 196, 28, 12, Color::RGB(238, 190, 176));
+        self.draw_text(canvas, &mp_text, 196, 42, 12, Color::RGB(178, 204, 240));
+    }
+
+    fn draw_equipment_panel(&mut self, canvas: &mut Canvas<Window>) {
+        let names: Vec<String> = (0..14).map(|slot| {
+            self.game.equipment.get(slot)
+                .and_then(|entry| entry.as_ref())
+                .map(|(_, item)| item.name.clone())
+                .unwrap_or_default()
+        }).collect();
+        let slots = ["武器", "盔甲", "头盔", "项链", "戒指1", "戒指2", "手镯1",
+                     "手镯2", "鞋子", "腰带", "勋章", "宝石", "护符", "副手"];
+        let (x, y) = (848, 32);
+        Self::draw_panel(canvas, x, y, 168, 240);
+        self.draw_text(canvas, "装备", x + 12, y + 8, 15, Color::RGB(240, 212, 150));
+        for (i, label) in slots.iter().enumerate() {
+            let sy = y + 30 + i as i32 * 14;
+            let text = if names[i].is_empty() { label.to_string() } else { names[i].clone() };
+            let color = if names[i].is_empty() { Color::RGB(122, 116, 100) } else { Color::RGB(226, 210, 168) };
+            self.draw_text(canvas, &text, x + 12, sy, 12, color);
+        }
+    }
+
+    fn draw_hotkey_bar(&mut self, canvas: &mut Canvas<Window>) {
+        let magics: Vec<_> = self.game.magics.iter().take(8).cloned().collect();
+        let (x, y) = (8, SCREEN_H as i32 - 180);
+        Self::draw_panel(canvas, x, y, 8 * 78 + 4, 30);
+        for i in 0..8 {
+            let bx = x + 2 + i as i32 * 78;
+            canvas.set_draw_color(if i < magics.len() { Color::RGB(58, 50, 36) } else { Color::RGB(34, 32, 30) });
+            let _ = canvas.fill_rect(Rect::new(bx, y + 2, 74, 26));
+            canvas.set_draw_color(Color::RGB(126, 104, 64));
+            let _ = canvas.draw_rect(Rect::new(bx, y + 2, 74, 26));
+            self.draw_text(canvas, &format!("{}", i + 1), bx + 4, y + 7, 12, Color::RGB(228, 196, 120));
+            if let Some(magic) = magics.get(i) {
+                self.draw_text(canvas, &magic.name, bx + 20, y + 7, 12, Color::RGB(226, 216, 190));
+            }
+        }
+    }
+
+    /// 自己的纸娃娃外观：职业/性别/发型 + 装备栏武器/衣服的 Shape/Effect
+    /// （C# `UserObject.RefreshEquipmentStats`；持久归零的装备不参与外观）。
+    fn self_looks(&self) -> PlayerLooks {
+        let equipped = |slot: usize| -> Option<&UserItemView> {
+            self.game.equipment.get(slot).and_then(|e| e.as_ref()).map(|(_, item)| item)
+                .filter(|item| item.current_dura > 0 || item.max_dura == 0)
+        };
+        let weapon = equipped(0);
+        let armour = equipped(1);
+        PlayerLooks {
+            class_id: self.game.class_id,
+            gender: self.game.gender,
+            hair: self.game.hair,
+            weapon: weapon.map(|i| i.shape as i16).unwrap_or(-1),
+            weapon_effect: weapon.map(|i| i.effect as i16).unwrap_or(0),
+            armour: armour.map(|i| i.shape as i16).unwrap_or(0),
+            wing_effect: armour.map(|i| i.effect.min(255) as u8).unwrap_or(0),
+        }
+    }
+
+    /// 取当前视野内所有需要绘制的实体快照，按行（y）排序，供对象层逐行穿插绘制。
+    fn snapshot_world_entities(&mut self) -> Vec<WorldEntity> {
         let now = Instant::now();
-        self.game.buffs.retain(|(_, until)| *until > now);
-        // 键盘移动：方向键与 WASD 都可以；空格攻击当前朝向。
-        let mut move_dir = None;
-        let mut attack_dir = None;
-        let mut skill_slot = None;
-        let facing = self.game.direction;
-        ctx.input_mut(|input| {
-            let keys = [
-                (egui::Key::ArrowUp, 0u8), (egui::Key::W, 0u8),
-                (egui::Key::ArrowRight, 2), (egui::Key::D, 2),
-                (egui::Key::ArrowDown, 4), (egui::Key::S, 4),
-                (egui::Key::ArrowLeft, 6), (egui::Key::A, 6),
-            ];
-            for (key, direction) in keys {
-                if input.consume_key(egui::Modifiers::NONE, key) {
-                    move_dir = Some(direction);
-                    break;
-                }
-            }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-                attack_dir = Some(facing);
-            }
-            for (i, key) in [
-                egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4,
-                egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8,
-            ].iter().enumerate() {
-                if input.consume_key(egui::Modifiers::NONE, *key) {
-                    skill_slot = Some(i);
-                    break;
-                }
-            }
+        let mut ents = Vec::new();
+        for (_, g) in self.game.ground_gold.iter() {
+            ents.push(WorldEntity { x: g.1, y: g.2, order: 0,
+                marker: WorldMarker::GroundGold { amount: g.0, frame: gfx::gold_item_frame(g.0) } });
+        }
+        for (_, item) in self.game.ground_items.iter() {
+            ents.push(WorldEntity { x: item.x, y: item.y, order: 1,
+                marker: WorldMarker::GroundItem { name: item.name.clone(), image: item.image } });
+        }
+        for (_, npc) in self.game.npcs.iter() {
+            ents.push(WorldEntity { x: npc.x, y: npc.y, order: 2,
+                marker: WorldMarker::Npc { name: npc.name.clone(), image: npc.image, dir: npc.direction } });
+        }
+        let target = self.game.target;
+        for (&id, m) in self.game.monsters.iter() {
+            let (action, elapsed_ms, offset) = monster_anim_state(&mut self.gfx, m, now);
+            ents.push(WorldEntity { x: m.x, y: m.y, order: 3,
+                marker: WorldMarker::Monster {
+                    name: m.name.clone(), hp: m.hp, max_hp: m.max_hp,
+                    buffs: m.buffs.clone(), targeted: target == Some(id),
+                    image: m.image, dir: m.direction, action, elapsed_ms, offset,
+                } });
+        }
+        for c in self.game.corpses.iter() {
+            ents.push(WorldEntity { x: c.x, y: c.y, order: 3,
+                marker: WorldMarker::Corpse {
+                    image: c.image, dir: c.direction,
+                    elapsed_ms: now.saturating_duration_since(c.died_at).as_millis() as u64,
+                } });
+        }
+        for p in self.game.others.values() {
+            let (action, elapsed_ms, offset) =
+                player_anim_state(p.action, p.action_at, p.move_from, (p.x, p.y), p.dead, now);
+            ents.push(WorldEntity { x: p.x, y: p.y, order: 4,
+                marker: WorldMarker::Player {
+                    name: Some(p.name.clone()), looks: p.looks, dir: p.direction,
+                    action, elapsed_ms, offset,
+                } });
+        }
+        let self_anim = self.game.self_anim.unwrap_or(AnimState {
+            action: ACT_STANDING, at: now, from: (self.game.x, self.game.y),
         });
-        if let Some(direction) = move_dir {
-            self.game.direction = direction;
-            self.send(ClientMessage::Walk { direction });
+        let (action, elapsed_ms, offset) = player_anim_state(self_anim.action, self_anim.at,
+            self_anim.from, (self.game.x, self.game.y), false, now);
+        ents.push(WorldEntity { x: self.game.x, y: self.game.y, order: 5,
+            marker: WorldMarker::Player {
+                name: None, looks: self.self_looks(), dir: self.game.direction,
+                action, elapsed_ms, offset,
+            } });
+        for e in self.game.effects.iter() {
+            ents.push(WorldEntity { x: e.x, y: e.y, order: 6,
+                marker: WorldMarker::Effect { text: e.text.clone() } });
         }
-        if let Some(direction) = attack_dir {
-            self.send(ClientMessage::Attack { direction, spell: 0 });
+        ents.sort_by_key(|e| (e.y, e.x, e.order));
+        ents
+    }
+
+    fn draw_world(&mut self, canvas: &mut Canvas<Window>) {
+        let Some(grid) = self.game.grid.clone() else { return };
+        let ents = self.snapshot_world_entities();
+        self.draw_map_floor(canvas, &grid);
+        self.draw_map_objects(canvas, &grid, &ents);
+    }
+
+    /// 地面层（对应 C# `GameScene.DrawFloor`）：偶数格 Back 图、整格大小的 Middle/Front 图。
+    fn draw_map_floor(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid) {
+        let (ref_x, ref_y) = (self.game.x, self.game.y);
+        let (off_x, off_y) = cell_view_offset();
+        let view_x = off_x + 6;
+        let view_y = off_y + 6;
+        let end_y = ref_y + view_y;
+        let last_y = end_y + 5;
+        let start_x = ref_x - view_x;
+        let end_x = ref_x + view_x;
+        for y in (ref_y - view_y)..=last_y {
+            if y <= 0 { continue; }
+            if y >= grid.height as i32 { break; }
+            let draw_y = (y - ref_y + off_y) * CELL_H;
+            for x in start_x..=end_x {
+                if x < 0 { continue; }
+                if x >= grid.width as i32 { break; }
+                let Some(cell) = grid.cell(x, y) else { continue };
+                let cell = *cell;
+                let draw_x = (x - ref_x + off_x) * CELL_W - off_x;
+
+                // Back：每 2x2 格一张 96x64 地面块，只画在偶数格上。
+                if y % 2 == 0 && x % 2 == 0 && y <= end_y && cell.back_image != 0 && cell.back_index >= 0 {
+                    let index = (cell.back_image & 0x1FFF_FFFF) - 1;
+                    if index >= 0 {
+                        self.draw_map_tile(canvas, cell.back_index, index as usize, draw_x, draw_y, false);
+                    }
+                }
+                // Middle：只有 48x32 / 96x64 的整格图块铺在地面层，其余归对象层。
+                let mid = cell.middle_image as i32 - 1;
+                if mid >= 0 && cell.middle_index >= 0 {
+                    let (w, h) = self.gfx.map_size(cell.middle_index, mid as usize);
+                    if (w == CELL_W && h == CELL_H) || (w == CELL_W * 2 && h == CELL_H * 2) {
+                        self.draw_map_tile(canvas, cell.middle_index, mid as usize, draw_x, draw_y, false);
+                    }
+                }
+                // Front：整格大小的前景（墙沿、地面装饰）随地面层铺。
+                let front = (cell.front_image as u16 & 0x7FFF) as i32 - 1;
+                if front >= 0 {
+                    let fi = cell.front_index;
+                    if fi >= 0 && fi != 200 {
+                        let (w, h) = self.gfx.map_size(fi, front as usize);
+                        if (w == CELL_W && h == CELL_H) || (w == CELL_W * 2 && h == CELL_H * 2) {
+                            self.draw_map_tile(canvas, fi, front as usize, draw_x, draw_y, false);
+                        }
+                    }
+                }
+            }
         }
-        if let Some(slot) = skill_slot {
-            if let Some(magic) = self.game.magics.get(slot).cloned() {
-                let target = self.game.target.unwrap_or(0);
-                self.send(ClientMessage::Magic { spell: magic.spell, direction: facing, target_id: target });
+    }
+
+    /// 对象层（对应 C# `GameScene.DrawObjects`）：动画地表、大号 Middle 图、前景物件，以及本行实体。
+    fn draw_map_objects(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid, ents: &[WorldEntity]) {
+        let (ref_x, ref_y) = (self.game.x, self.game.y);
+        let (off_x, off_y) = cell_view_offset();
+        let view_x = off_x + 6;
+        let view_y = off_y + 6;
+        let anim_count = self.map_anim as i32;
+        let start_x = ref_x - view_x;
+        let end_x = ref_x + view_x;
+        let mut ent_idx = 0usize;
+        for y in (ref_y - view_y)..=(ref_y + view_y + 25) {
+            let draw_y_obj = (y - ref_y + off_y + 1) * CELL_H;
+            for x in start_x..=end_x {
+                let Some(cell) = grid.cell(x, y) else { continue };
+                let cell = *cell;
+                let draw_x = (x - ref_x + off_x) * CELL_W - off_x;
+
+                // 动画地表层（Shanda/Mir3 的 TileAnimation，槽位 190）。
+                let tai = cell.tile_anim_image as i32;
+                let taf = cell.tile_anim_frames as i32;
+                if tai > 0 && taf > 0 {
+                    let anim_offset = (cell.tile_anim_offset as i32) ^ 0x2000;
+                    let index = tai - 1 + anim_offset * (anim_count % taf);
+                    if index >= 0 {
+                        let (_, h) = self.gfx.map_size(190, index as usize);
+                        if h > 0 {
+                            self.draw_map_tile(canvas, 190, index as usize, draw_x, draw_y_obj - h, false);
+                        }
+                    }
+                }
+
+                // 中层大物件与动画层（C# DrawObjects 的 Mir3 middle layer 段）。
+                let mi = cell.middle_index;
+                let mut mid_index = cell.middle_image as i32 - 1;
+                if mi >= 0 && mid_index > 0 {
+                    let maf = cell.middle_anim_frame as i32;
+                    let mut blend = false;
+                    let mut anim = maf;
+                    if maf > 0 && maf < 255 {
+                        if maf & 0x0F > 0 {
+                            blend = true;
+                            anim = maf & 0x0F;
+                        }
+                        if anim > 0 {
+                            let tick = cell.middle_anim_tick as i32;
+                            mid_index += (anim_count % (anim + anim * tick)) / (1 + tick);
+                            let (_, h) = self.gfx.map_size(mi, mid_index as usize);
+                            if h > 0 {
+                                let add = blend && (anim == 10 || anim == 8);
+                                self.draw_map_tile(canvas, mi, mid_index as usize, draw_x, draw_y_obj - h, add);
+                            }
+                        }
+                    }
+                    let (w, h) = self.gfx.map_size(mi, mid_index as usize);
+                    let cell_sized = (w == CELL_W && h == CELL_H)
+                        || (w == CELL_W * 2 && h == CELL_H * 2);
+                    if !cell_sized && !blend && h > 0 {
+                        self.draw_map_tile(canvas, mi, mid_index as usize, draw_x, draw_y_obj - h, false);
+                    }
+                }
+
+                // 前景大物件（树、墙、屋顶等）：底部对齐当前格下沿。
+                let front = (cell.front_image as u16 & 0x7FFF) as i32 - 1;
+                if front >= 0 {
+                    let fi = cell.front_index;
+                    if fi >= 0 && fi != 200 {
+                        let raw_anim = cell.front_anim_frame;
+                        let blend = raw_anim & 0x80 != 0;
+                        let anim = raw_anim & 0x7F;
+                        let mut index = front;
+                        if anim > 0 {
+                            let tick = cell.front_anim_tick as i32;
+                            let anim = anim as i32;
+                            index += (anim_count % (anim + anim * tick)) / (1 + tick);
+                        }
+                        let (w, h) = self.gfx.map_size(fi, index as usize);
+                        if w > 0 && h > 0 {
+                            let cell_sized = (w == CELL_W && h == CELL_H)
+                                || (w == CELL_W * 2 && h == CELL_H * 2);
+                            if !(cell_sized && anim == 0) {
+                                if blend {
+                                    if fi == 14 || fi == 27 || (fi > 99 && fi < 199) {
+                                        self.draw_map_tile(canvas, fi, index as usize,
+                                            draw_x, draw_y_obj - 3 * CELL_H, true);
+                                    } else {
+                                        self.draw_map_tile(canvas, fi, index as usize,
+                                            draw_x, draw_y_obj - h, true);
+                                    }
+                                } else if fi == 28 {
+                                    let (ox, oy) = self.gfx.map_offset(fi, index as usize);
+                                    if ox != 0 || oy != 0 {
+                                        self.draw_map_tile(canvas, fi, index as usize,
+                                            draw_x + ox, draw_y_obj - CELL_H + oy, false);
+                                    } else {
+                                        self.draw_map_tile(canvas, fi, index as usize,
+                                            draw_x, draw_y_obj - h, false);
+                                    }
+                                } else {
+                                    self.draw_map_tile(canvas, fi, index as usize,
+                                        draw_x, draw_y_obj - h, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 本行实体（C# 在每行 M2CellInfo.DrawObjects 里按格内顺序绘制）。
+            while ent_idx < ents.len() && ents[ent_idx].y < y {
+                ent_idx += 1;
+            }
+            let mut k = ent_idx;
+            while k < ents.len() && ents[k].y == y {
+                self.draw_world_entity(canvas, &ents[k]);
+                k += 1;
+            }
+            ent_idx = k;
+        }
+    }
+
+    fn draw_map_tile(&mut self, canvas: &mut Canvas<Window>, slot: i16, index: usize,
+                     x: i32, y: i32, blend: bool) {
+        let texture = if blend {
+            self.gfx.map_image_add(slot, index)
+        } else {
+            self.gfx.map_image(slot, index)
+        };
+        let Some(texture) = texture else { return };
+        let q = texture.query();
+        let (tw, th) = (q.width as i32, q.height as i32);
+        if x >= SCREEN_W as i32 || y >= SCREEN_H as i32 || x + tw <= 0 || y + th <= 0 {
+            return;
+        }
+        let _ = canvas.copy(texture.as_ref(), None, Rect::new(x, y, q.width, q.height));
+    }
+
+    /// 按实体库帧表画一帧：`cell` 为格子左上角屏幕坐标（C# `DrawLocation`），帧自身锚点
+    /// 偏移 `(X, Y)` 由库给出；返回实际绘制矩形左上角（无图/完全在屏外返回 `None`）。
+    fn draw_entity_frame(&mut self, canvas: &mut Canvas<Window>, lib: &str, index: i32,
+                         cell: (i32, i32), additive: bool) -> Option<(i32, i32)> {
+        if index < 0 {
+            return None;
+        }
+        let texture = if additive {
+            self.gfx.image_add(lib, index as usize)
+        } else {
+            self.gfx.image(lib, index as usize)
+        }?;
+        let (ox, oy) = self.gfx.image_offset(lib, index as usize);
+        let (x, y) = (cell.0 + ox as i32, cell.1 + oy as i32);
+        let q = texture.query();
+        let (w, h) = (q.width as i32, q.height as i32);
+        if x >= SCREEN_W as i32 || y >= SCREEN_H as i32 || x + w <= 0 || y + h <= 0 {
+            return None;
+        }
+        let _ = canvas.copy(texture.as_ref(), None, Rect::new(x, y, q.width, q.height));
+        Some((x, y))
+    }
+
+    /// 地面物品：`DNItems` 帧按非透明包围盒在 48x32 格内居中（C# `ItemObject.Process`）。
+    fn draw_ground_item(&mut self, canvas: &mut Canvas<Window>, frame: i32,
+                        cell: (i32, i32)) -> Option<(i32, i32)> {
+        if frame < 0 {
+            return None;
+        }
+        let (w, h) = self.gfx.true_size(FLOOR_ITEMS_LIB, frame as usize);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let px = cell.0 + (CELL_W - w) / 2;
+        let py = cell.1 + (CELL_H - h) / 2;
+        let texture = self.gfx.image(FLOOR_ITEMS_LIB, frame as usize)?;
+        let q = texture.query();
+        if px >= SCREEN_W as i32 || py >= SCREEN_H as i32
+            || px + q.width as i32 <= 0 || py + q.height as i32 <= 0
+        {
+            return None;
+        }
+        let _ = canvas.copy(texture.as_ref(), None, Rect::new(px, py, q.width, q.height));
+        Some((px, py))
+    }
+
+    /// 按怪物外观号画当前动作帧（含特殊怪物固定帧表）；画不出返回 `None`。
+    fn draw_monster_sprite(&mut self, canvas: &mut Canvas<Window>, image: u16, dir: u8,
+                           action: u8, elapsed_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
+        let lib = gfx::monster_lib_name(image)?;
+        let dir = (dir as i32).clamp(0, 7);
+        let def = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, action)?;
+        let index = def.start + def.offset() * dir + frame_index(&def, action, elapsed_ms);
+        if let Some(pos) = self.draw_entity_frame(canvas, &lib, index, cell, def.blend) {
+            return Some(pos);
+        }
+        // 帧号越界/缺帧时退回站立帧，避免整只怪物消失。
+        let stand = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_STANDING)?;
+        let s_index = stand.start + stand.offset() * dir
+            + frame_index(&stand, ACT_STANDING, elapsed_ms);
+        self.draw_entity_frame(canvas, &lib, s_index, cell, stand.blend)
+    }
+
+    /// NPC 站立循环动画（相位取全局地图动画时钟，100ms 粒度）。
+    fn draw_npc_sprite(&mut self, canvas: &mut Canvas<Window>, image: u16, dir: u8,
+                       anim_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
+        let lib = gfx::npc_lib_name(image)?;
+        let dir = (dir as i32).clamp(0, 7);
+        let def = resolve_frame_def(&mut self.gfx, &lib, image, true, dir as u8, ACT_STANDING)?;
+        let index = def.start + def.offset() * dir
+            + frame_index(&def, ACT_STANDING, anim_ms);
+        self.draw_entity_frame(canvas, &lib, index, cell, def.blend)
+    }
+
+    /// 尸体：先播 Die 帧，播完后停在 Dead 帧（库没有 Dead 帧时停 Die 最后一帧）。
+    fn draw_corpse_sprite(&mut self, canvas: &mut Canvas<Window>, image: u16, dir: u8,
+                          elapsed_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
+        let lib = gfx::monster_lib_name(image)?;
+        let dir = (dir as i32).clamp(0, 7);
+        let die = exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_DIE)?;
+        let die_ms = die.count.max(1) as u64 * die.interval.max(1) as u64;
+        let (def, idx) = if elapsed_ms < die_ms {
+            (die, frame_index(&die, ACT_DIE, elapsed_ms))
+        } else {
+            match exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_DEAD) {
+                Some(dead) => (dead, 0),
+                None => (die, die.count.max(1) - 1),
+            }
+        };
+        let index = def.start + def.offset() * dir + idx;
+        self.draw_entity_frame(canvas, &lib, index, cell, def.blend)
+    }
+
+    /// 玩家纸娃娃（C# `PlayerObject.Draw`）：按朝向决定武器在身后/身前与头/翼先后，
+    /// 依次叠画 `CArmour`（衣服）、`CHair`（头发）、`CWeapon`（武器 + 发光特效）与 `CHumEffect`（翅膀）；
+    /// 刺客/弓手 `altAnim` 时改用 `AArmour/ARArmour`、`AWeapon/ARWeapon` 等专属图库。
+    /// 返回身体帧左上角（用于名字标签定位）；身体层缺图时返回 `None`。
+    fn draw_player_sprite(&mut self, canvas: &mut Canvas<Window>, looks: &PlayerLooks, dir: u8,
+                          action: u8, elapsed_ms: u64, cell: (i32, i32), is_self: bool)
+                          -> Option<(i32, i32)> {
+        let dir = dir.min(7);
+        let def = player_frame_def(action).or_else(|| player_frame_def(ACT_STANDING))?;
+        let frame = def.start + def.offset() * dir as i32 + frame_index(&def, action, elapsed_ms);
+        let alt = player_alt_anim(looks.class_id, looks.weapon, action);
+        let (body_off, weapon_off, wing_off) =
+            gfx::player_layer_offsets(looks.class_id, looks.gender, alt);
+        let (weapon1, weapon2) =
+            gfx::player_weapon_libs(looks.class_id, looks.weapon, alt);
+        // C#：朝上/左上/左下/左 时武器在身后先画（WeaponLibrary1），其余朝右/下后画（WeaponLibrary2）。
+        let left_facing = matches!(dir, 0 | 5 | 6 | 7);
+
+        if left_facing {
+            self.draw_player_weapon(canvas, weapon1.as_deref(), looks.weapon_effect,
+                frame + weapon_off, cell);
+        } else if let Some(lib) = weapon2.as_deref() {
+            self.draw_entity_frame(canvas, lib, frame + weapon_off, cell, false);
+        }
+
+        // 身体：职业专属图库目录可能缺文件，失败时退回 CArmour 与普通偏移。
+        let mut body = gfx::player_body_lib(looks.class_id, looks.armour, alt)
+            .and_then(|lib| self.draw_entity_frame(canvas, &lib, frame + body_off, cell, false));
+        if body.is_none() && alt {
+            let (fallback_off, _, _) = gfx::player_layer_offsets(looks.class_id, looks.gender, false);
+            body = gfx::player_body_lib(looks.class_id, looks.armour, false)
+                .and_then(|lib| self.draw_entity_frame(canvas, &lib, frame + fallback_off, cell, false));
+        }
+
+        // 头发与翅膀顺序（C# Draw）：朝上/左上/右上/右/左时先头后翼，其余先翼后头；自己不带翅膀。
+        let hair_lib = gfx::player_hair_lib(looks.class_id, looks.hair, alt);
+        let wing_lib = if is_self { None } else { gfx::player_wing_lib(looks.wing_effect) };
+        let head_first = matches!(dir, 0 | 1 | 2 | 6 | 7);
+        if head_first {
+            if let Some(lib) = hair_lib.as_deref() {
+                self.draw_entity_frame(canvas, lib, frame + body_off, cell, false);
+            }
+            if let Some(lib) = wing_lib.as_deref() {
+                self.draw_entity_frame(canvas, lib, frame + wing_off, cell, true);
+            }
+        } else {
+            if let Some(lib) = wing_lib.as_deref() {
+                self.draw_entity_frame(canvas, lib, frame + wing_off, cell, true);
+            }
+            if let Some(lib) = hair_lib.as_deref() {
+                self.draw_entity_frame(canvas, lib, frame + body_off, cell, false);
             }
         }
 
-        egui::SidePanel::left("game_side").default_width(260.0).show(ctx, |ui| {
-            ui.heading(&self.game.name);
-            ui.label(format!("地图：{}（{}）", self.game.map_title, self.game.map_file));
-            ui.label(format!("坐标：{}, {}", self.game.x, self.game.y));
-            ui.label(format!("等级：{}  HP：{}  MP：{}  经验：{}",
-                self.game.level, self.game.hp, self.game.mp, self.game.exp));
-            ui.label(format!("金币：{}  背包：{} 格  技能：{} 个",
-                self.game.gold, self.game.inventory.len(), self.game.magics.len()));
-            if let Some(stats) = &self.game.stats {
-                ui.label(format!("生命上限 {}  魔法上限 {}  攻击 {}-{}  魔法 {}-{}",
-                    stats.max_hp, stats.max_mp, stats.min_dc, stats.max_dc,
-                    stats.min_mc, stats.max_mc));
-                ui.label(format!("防御 {}-{}  幸运 {}  暴击 {}%  吸血 {}%",
-                    stats.min_ac, stats.max_ac, stats.luck, stats.crit, stats.lifesteal));
+        if !left_facing {
+            self.draw_player_weapon(canvas, weapon1.as_deref(), looks.weapon_effect,
+                frame + weapon_off, cell);
+        } else if let Some(lib) = weapon2.as_deref() {
+            self.draw_entity_frame(canvas, lib, frame + weapon_off, cell, false);
+        }
+        // 弓手职业武器无论朝向都要额外画一次 WeaponLibrary2（C# `Class == Archer && HasClassWeapon`）。
+        if looks.class_id == gfx::CLASS_ARCHER
+            && gfx::has_class_weapon(looks.class_id, looks.weapon)
+        {
+            if let Some(lib) = weapon2.as_deref() {
+                self.draw_entity_frame(canvas, lib, frame + weapon_off, cell, false);
             }
-            if !self.game.buffs.is_empty() {
-                ui.label(format!("状态：{}", self.game.buffs.iter()
-                    .map(|(label, _)| label.as_str()).collect::<Vec<_>>().join("、")));
-            }
-            ui.label(format!("附近玩家 {} / 怪物 {} / NPC {} / 地面物品 {}",
-                self.game.others.len(), self.game.monsters.len(), self.game.npcs.len(),
-                self.game.ground_items.len()));
-            if let Some(target) = self.game.target {
-                if let Some(monster) = self.game.monsters.get(&target) {
-                    ui.label(format!("目标：{}  HP {}", monster.name, monster.hp));
-                }
-            }
-            for other in self.game.others.values() {
-                ui.small(format!("· {} ({}, {})", other.name, other.x, other.y));
-            }
-            ui.separator();
-            ui.heading("聊天");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for line in &self.game.chat {
-                    ui.label(line);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.chat_input).desired_width(170.0));
-                if ui.button("发送").clicked() && !self.chat_input.is_empty() {
-                    self.send(ClientMessage::Chat { message: self.chat_input.clone() });
-                    self.chat_input.clear();
-                }
-            });
-            ui.separator();
-            ui.toggle_value(&mut self.show_bag, "背包 / 技能 (B)");
-            if ui.button("返回登录").clicked() {
-                self.net = None;
-                self.screen = Screen::Login;
-            }
-        });
+        }
+        body
+    }
 
-        // B 键切换背包窗口。
-        if ctx.input(|i| i.key_pressed(egui::Key::B)) {
-            self.show_bag = !self.show_bag;
+    /// 画主武器层（`WeaponLibrary1`）及其发光层（`WeaponEffectLibrary1`，Add 混合）。
+    fn draw_player_weapon(&mut self, canvas: &mut Canvas<Window>, lib1: Option<&str>,
+                          weapon_effect: i16, index: i32, cell: (i32, i32)) {
+        let Some(lib) = lib1 else { return };
+        self.draw_entity_frame(canvas, lib, index, cell, false);
+        if let Some(effect_lib) = gfx::player_weapon_effect_lib(weapon_effect) {
+            self.draw_entity_frame(canvas, &effect_lib, index, cell, true);
+        }
+    }
+
+    /// 实体绘制：NPC / 怪物 / 尸体 / 地面物品与金币走原版图库帧；
+    /// 其他玩家与自己是原版纸娃娃（CArmour/CHair/CWeapon 等分层）。
+    fn draw_world_entity(&mut self, canvas: &mut Canvas<Window>, ent: &WorldEntity) {
+        let cell = self.world_to_object_screen(ent.x, ent.y);
+        let offset = match &ent.marker {
+            WorldMarker::Monster { offset, .. } | WorldMarker::Player { offset, .. } => *offset,
+            _ => (0, 0),
+        };
+        let (sx, sy) = (cell.0 + offset.0, cell.1 + offset.1);
+        let cx = sx + CELL_W / 2;
+        let feet = sy + CELL_H;
+        let centered = |text: &str, size: u16| -> i32 {
+            cx - (text.chars().count() as i32 * size as i32) / 2
+        };
+        match &ent.marker {
+            WorldMarker::GroundGold { amount, frame } => {
+                let label = format!("金币×{amount}");
+                let sprite = self.draw_ground_item(canvas, *frame as i32, (sx, sy));
+                if sprite.is_none() {
+                    canvas.set_draw_color(Color::RGB(255, 208, 64));
+                    let _ = canvas.fill_rect(Rect::new(cx - 6, feet - 16, 12, 12));
+                }
+                let top = sprite.map(|(_, y)| y).unwrap_or(feet - 16);
+                self.draw_text(canvas, &label, centered(&label, 11), top - 16, 11,
+                    Color::RGB(255, 226, 110));
+            }
+            WorldMarker::GroundItem { name, image } => {
+                let sprite = self.draw_ground_item(canvas, *image as i32, (sx, sy));
+                if sprite.is_none() {
+                    canvas.set_draw_color(Color::RGB(224, 196, 88));
+                    let _ = canvas.fill_rect(Rect::new(cx - 6, feet - 15, 12, 12));
+                }
+                let top = sprite.map(|(_, y)| y).unwrap_or(feet - 15);
+                self.draw_text(canvas, name, centered(name, 11), top - 16, 11,
+                    Color::RGB(232, 210, 152));
+            }
+            WorldMarker::Npc { name, image, dir } => {
+                let anim_ms = self.map_anim as u64 * 100;
+                let sprite = self.draw_npc_sprite(canvas, *image, *dir, anim_ms, (sx, sy));
+                let label_y = match sprite {
+                    Some((_, top)) => (top - 16).min(sy - 4),
+                    None => {
+                        canvas.set_draw_color(Color::RGB(60, 190, 180));
+                        let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
+                        feet - 46
+                    }
+                };
+                self.draw_text(canvas, name, centered(name, 12), label_y, 12,
+                    Color::RGB(180, 240, 230));
+            }
+            WorldMarker::Monster { name, hp, max_hp, buffs, targeted,
+                                   image, dir, action, elapsed_ms, .. } => {
+                let sprite = self.draw_monster_sprite(
+                    canvas, *image, *dir, *action, *elapsed_ms, (sx, sy));
+                let label_y = match sprite {
+                    Some((_, top)) => top - 16,
+                    None => {
+                        canvas.set_draw_color(if *targeted {
+                            Color::RGB(255, 130, 90)
+                        } else {
+                            Color::RGB(200, 100, 60)
+                        });
+                        let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 27, 21, 25));
+                        feet - 42
+                    }
+                };
+                if *max_hp > 0 {
+                    canvas.set_draw_color(Color::RGB(110, 230, 100));
+                    let ratio = ((*hp).max(0) as f32 / (*max_hp).max(1) as f32).clamp(0.0, 1.0);
+                    let _ = canvas.fill_rect(Rect::new(cx - 12, label_y + 12, (24.0 * ratio) as u32, 3));
+                }
+                if !buffs.is_empty() {
+                    let icons: String = buffs.iter()
+                        .map(|b| match b { 1 => "毒", 2 => "麻", 3 => "冰", _ => "?" })
+                        .collect();
+                    self.draw_text(canvas, &icons, centered(&icons, 11), label_y - 16, 11,
+                        Color::RGB(180, 240, 180));
+                }
+                let label = format!("{} {}", name, hp);
+                self.draw_text(canvas, &label, centered(&label, 11), label_y, 11,
+                    if *targeted { Color::RGB(255, 150, 120) } else { Color::RGB(255, 210, 170) });
+            }
+            WorldMarker::Corpse { image, dir, elapsed_ms } => {
+                let _ = self.draw_corpse_sprite(canvas, *image, *dir, *elapsed_ms, (sx, sy));
+            }
+            WorldMarker::Player { name, looks, dir, action, elapsed_ms, .. } => {
+                let sprite = self.draw_player_sprite(
+                    canvas, looks, *dir, *action, *elapsed_ms, (sx, sy), name.is_none());
+                let label_y = match sprite {
+                    Some((_, top)) => top - 16,
+                    None => {
+                        // 图库缺失时回退色块占位（自己红、他人蓝）。
+                        canvas.set_draw_color(if name.is_none() {
+                            Color::RGB(240, 80, 70)
+                        } else {
+                            Color::RGB(90, 150, 230)
+                        });
+                        let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 26));
+                        feet - 45
+                    }
+                };
+                if let Some(name) = name {
+                    self.draw_text(canvas, name, centered(name, 11), label_y, 11,
+                        Color::RGB(180, 210, 255));
+                }
+            }
+            WorldMarker::Effect { text } => {
+                self.draw_text(canvas, text, centered(text, 16), sy - 8, 16,
+                    Color::RGB(255, 200, 90));
+            }
+        }
+    }
+
+    fn draw_game(&mut self, canvas: &mut Canvas<Window>) {
+        self.draw_game_frame(canvas);
+        canvas.present();
+    }
+
+    /// 只绘制不提交（离屏截图测试用；正常主循环走 `draw_game`）。
+    fn draw_game_frame(&mut self, canvas: &mut Canvas<Window>) {
+        canvas.set_draw_color(Color::RGB(8, 10, 12));
+        canvas.clear();
+        self.draw_world(canvas);
+
+        self.draw_hud(canvas);
+        self.draw_minimap(canvas, 8, 58, 160);
+        self.draw_equipment_panel(canvas);
+        self.draw_hotkey_bar(canvas);
+
+        if let Some(stats) = self.game.stats.clone() {
+            let line = format!("DC {}-{}  MC {}-{}  AC {}-{}  幸运 {}  暴击 {}%  吸血 {}%  经验 {}",
+                stats.min_dc, stats.max_dc, stats.min_mc, stats.max_mc, stats.min_ac, stats.max_ac,
+                stats.luck, stats.crit, stats.lifesteal, self.game.exp);
+            self.draw_text(canvas, &line, 200, 58, 13, Color::RGB(184, 218, 182));
+        }
+        let buffs: Vec<String> = self.game.buffs.iter().map(|(label, _)| label.clone()).collect();
+        if !buffs.is_empty() {
+            self.draw_text(canvas, &format!("状态：{}", buffs.join(" / ")), 200, 76, 13,
+                Color::RGB(180, 230, 200));
+        }
+
+        let chat_y = SCREEN_H as i32 - 148;
+        Self::draw_panel(canvas, 0, chat_y, SCREEN_W as i32, 148);
+        let start = self.game.chat.len().saturating_sub(6);
+        let chat: Vec<String> = self.game.chat[start..].to_vec();
+        for (i, line) in chat.iter().enumerate() {
+            self.draw_text(canvas, line, 8, chat_y + 8 + i as i32 * 18, 14, Color::RGB(216, 210, 196));
+        }
+        self.draw_input(canvas, 8, SCREEN_H as i32 - 28, 620, 22, &self.chat_input.clone(), false,
+            self.focus == InputFocus::Chat);
+        self.draw_text(canvas, "Enter发送 B背包 N技能 1-8施放 空格攻击 WASD移动 ESC关闭窗口",
+            640, SCREEN_H as i32 - 26, 13, Color::RGB(176, 168, 148));
+
+        if self.show_bag { self.draw_bag(canvas); }
+        if self.show_skills { self.draw_skills(canvas); }
+        if let Some(dialog) = self.game.npc_dialog.clone() { self.draw_npc_dialog(canvas, &dialog); }
+    }
+
+    fn draw_bag(&mut self, canvas: &mut Canvas<Window>) {
+        let (x, y): (i32, i32) = (120, 90);
+        canvas.set_draw_color(Color::RGBA(28, 26, 24, 240));
+        let _ = canvas.fill_rect(Rect::new(x, y, 440, 400));
+        canvas.set_draw_color(Color::RGB(170, 138, 80));
+        let _ = canvas.draw_rect(Rect::new(x, y, 440, 400));
+        self.draw_text(canvas, "背包", x + 12, y + 8, 18, Color::RGB(240, 210, 150));
+        let items: Vec<_> = self.game.inventory.iter().take(15).cloned().collect();
+        for (i, item) in items.iter().enumerate() {
+            let ix = x + 12 + (i as i32 % 5) * 84;
+            let iy = y + 40 + (i as i32 / 5) * 54;
+            canvas.set_draw_color(if self.game.selected_item == Some(item.unique_id) {
+                Color::RGB(90, 72, 40)
+            } else { Color::RGB(48, 44, 38) });
+            let _ = canvas.fill_rect(Rect::new(ix, iy, 78, 48));
+            self.draw_text(canvas, &format!("{} x{}", item.name, item.count), ix + 4, iy + 6, 12, Color::RGB(228, 216, 186));
+        }
+        let use_b = Button::new(x + 12, y + 360, 90, 28, "使用");
+        let equip_b = Button::new(x + 112, y + 360, 90, 28, "装备");
+        let drop_b = Button::new(x + 212, y + 360, 90, 28, "丢弃");
+        let close_b = Button::new(x + 330, y + 360, 90, 28, "关闭");
+        for b in [&use_b, &equip_b, &drop_b, &close_b] { self.draw_button(canvas, b, true); }
+    }
+
+    fn draw_skills(&mut self, canvas: &mut Canvas<Window>) {
+        let (x, y): (i32, i32) = (600, 90);
+        canvas.set_draw_color(Color::RGBA(28, 26, 24, 240));
+        let _ = canvas.fill_rect(Rect::new(x, y, 300, 330));
+        canvas.set_draw_color(Color::RGB(170, 138, 80));
+        let _ = canvas.draw_rect(Rect::new(x, y, 300, 330));
+        self.draw_text(canvas, "技能（1-8 施放）", x + 10, y + 8, 18, Color::RGB(240, 210, 150));
+        let magics: Vec<_> = self.game.magics.iter().take(8).cloned().collect();
+        for (i, magic) in magics.iter().enumerate() {
+            let label = format!("{} [{}] Lv{} 耗蓝{}", magic.name, i + 1, magic.level, magic.base_cost);
+            self.draw_text(canvas, &label, x + 12, y + 40 + i as i32 * 30, 14, Color::RGB(224, 214, 190));
+        }
+        let close = Button::new(x + 100, y + 292, 100, 28, "关闭");
+        self.draw_button(canvas, &close, true);
+    }
+
+    fn draw_npc_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog) {
+        let (x, y) = (260, 110);
+        canvas.set_draw_color(Color::RGBA(26, 24, 22, 242));
+        let _ = canvas.fill_rect(Rect::new(x, y, 500, 320));
+        canvas.set_draw_color(Color::RGB(180, 148, 88));
+        let _ = canvas.draw_rect(Rect::new(x, y, 500, 320));
+        let mut iy = y + 12;
+        for line in &dialog.lines {
+            for part in parse_dialog_parts(line) {
+                let color = if part.key.is_some() { Color::RGB(255, 224, 128) } else { Color::RGB(228, 216, 188) };
+                self.draw_text(canvas, &part.text, x + 12, iy, 15, color);
+                iy += 22;
+            }
+        }
+        let close = Button::new(x + 200, y + 282, 100, 28, "关闭");
+        self.draw_button(canvas, &close, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 点击分发
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn login_click(&mut self, x: f32, y: f32) {
+        if self.door_opening { return; }
+        let (ix, iy) = (x as i32, y as i32);
+        if !self.register_open {
+            let (px, py) = LOGIN_PANEL;
+            if Rect::new(px + 227, py + 81, 48, 45).contains((ix, iy)) {
+                self.login();
+            } else if Rect::new(px + 60, py + 163, 100, 25).contains((ix, iy)) {
+                self.register_open = true;
+                self.focus = InputFocus::RegAccount;
+                self.status = "请填写注册信息".into();
+            } else if Rect::new(px + 166, py + 163, 100, 25).contains((ix, iy)) {
+                self.status = "修改密码功能暂未开放".into();
+            } else if Rect::new(px + 60, py + 189, 100, 25).contains((ix, iy)) {
+                self.status = "按键设置暂未开放，使用 WASD / 方向键移动".into();
+            } else if Rect::new(px + 166, py + 189, 100, 25).contains((ix, iy)) {
+                self.quit_requested = true;
+            } else if Rect::new(px + 85, py + 85, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::LoginAccount;
+            } else if Rect::new(px + 85, py + 108, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::LoginPassword;
+            }
+        } else {
+            let (dx, dy) = REGISTER_DIALOG;
+            if Rect::new(dx + 226, dy + 103, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegAccount;
+            } else if Rect::new(dx + 226, dy + 129, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegPassword;
+            } else if Rect::new(dx + 226, dy + 155, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegConfirm;
+            } else if Rect::new(dx + 135, dy + 425, 76, 25).contains((ix, iy)) {
+                self.register();
+            } else if Rect::new(dx + 409, dy + 425, 76, 25).contains((ix, iy)) {
+                self.register_open = false;
+                self.focus = InputFocus::LoginAccount;
+                self.status = "已返回登录".into();
+            }
+        }
+    }
+
+    fn select_click(&mut self, x: f32, y: f32) {
+        let (ix, iy) = (x as i32, y as i32);
+        if self.create_open {
+            let (dx, dy) = CREATE_DIALOG;
+            for i in 0..5 {
+                if Rect::new(dx + 323 + i as i32 * 50, dy + 296, 44, 42).contains((ix, iy)) {
+                    if self.class_id != i as u8 {
+                        self.class_id = i as u8;
+                        self.reset_select_anim();
+                    }
+                    self.status = format!("已选择职业：{}", class_name(self.class_id));
+                }
+            }
+            for i in 0..2 {
+                if Rect::new(dx + 323 + i as i32 * 50, dy + 343, 44, 42).contains((ix, iy)) {
+                    if self.gender != i as u8 {
+                        self.gender = i as u8;
+                        self.reset_select_anim();
+                    }
+                }
+            }
+            if Rect::new(dx + 325, dy + 268, 240, 20).contains((ix, iy)) {
+                self.focus = InputFocus::NewName;
+            } else if Rect::new(dx + 160, dy + 425, 60, 25).contains((ix, iy)) {
+                if !self.new_name.trim().is_empty() {
+                    self.create_character();
+                } else {
+                    self.focus = InputFocus::NewName;
+                    self.status = "请输入角色名".into();
+                }
+            } else if Rect::new(dx + 425, dy + 425, 60, 25).contains((ix, iy)) {
+                self.create_open = false;
+                self.focus = InputFocus::None;
+            }
+            return;
+        }
+
+        for i in 0..4.min(self.characters.len()) {
+            let top = 194 + i as i32 * 104;
+            if Rect::new(637, top, 288, 56).contains((ix, iy)) {
+                let info = self.characters.get(i).cloned();
+                if let Some(info) = info {
+                    if self.selected != Some(info.index) {
+                        self.selected = Some(info.index);
+                        self.reset_select_anim();
+                    }
+                    self.status = format!("已选择角色：{}", info.name);
+                }
+            }
+        }
+
+        let xpoints = (SCREEN_W as i32 - 200) / 5;
+        let bx = |p: i32| 100 + xpoints * p - xpoints / 2 - 50;
+        let by = SCREEN_H as i32 - 32;
+        if Rect::new(bx(1), by, 100, 25).contains((ix, iy)) {
+            if self.selected.is_some() { self.start_game(); }
+        } else if Rect::new(bx(2), by, 100, 25).contains((ix, iy)) {
+            if self.characters.len() < 4 {
+                // 打开创建人物对话框时重置为默认的战士/男（原版 NewCharacterDialog.Show）。
+                self.create_open = true;
+                self.class_id = 0;
+                self.gender = 0;
+                self.new_name.clear();
+                self.focus = InputFocus::NewName;
+                self.reset_select_anim();
+                self.status = "请输入角色名并选择职业".into();
+            }
+        } else if Rect::new(bx(3), by, 100, 25).contains((ix, iy)) {
+            if let Some(index) = self.selected {
+                self.send(ClientMessage::DeleteCharacter { index });
+            }
+        } else if Rect::new(bx(4), by, 100, 25).contains((ix, iy)) {
+            self.status = "制作群信息暂未开放".into();
+        } else if Rect::new(bx(5), by, 100, 25).contains((ix, iy)) {
+            self.quit_requested = true;
+        }
+    }
+
+    fn game_click(&mut self, x: f32, y: f32) {
+        let (ix, iy) = (x as i32, y as i32);
+        let hotkey_y = SCREEN_H as i32 - 180;
+        for i in 0..8 {
+            if Rect::new(10 + i as i32 * 78, hotkey_y + 2, 74, 26).contains((ix, iy)) {
+                self.cast_slot(i);
+                return;
+            }
+        }
+        if Rect::new(8, SCREEN_H as i32 - 28, 620, 22).contains((ix, iy)) {
+            self.focus = InputFocus::Chat;
+            return;
         }
         if self.show_bag {
-            egui::Window::new("背包与技能")
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    ui.heading("背包");
-                    egui::Grid::new("inventory_grid").num_columns(5).spacing([4.0, 4.0]).show(ui, |ui| {
-                        for item in &self.game.inventory {
-                            let selected = self.game.selected_item == Some(item.unique_id);
-                            let label = if item.count > 1 {
-                                format!("{}\n×{}", item.name, item.count)
-                            } else {
-                                item.name.clone()
-                            };
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.game.selected_item = Some(item.unique_id);
-                            }
-                        }
-                    });
-                    if let Some(uid) = self.game.selected_item {
-                        if let Some(item) = self.game.inventory.iter().find(|v| v.unique_id == uid).cloned() {
-                            ui.separator();
-                            ui.label(format!("选中：{}（图标 {}）", item.name, item.image));
-                            ui.horizontal(|ui| {
-                                if ui.button("使用").clicked() {
-                                    self.send(ClientMessage::UseItem { unique_id: uid });
-                                }
-                                if ui.button("装备").clicked() {
-                                    let slot = item_slot_hint(&item.name);
-                                    self.send(ClientMessage::EquipItem { unique_id: uid, slot });
-                                }
-                                if ui.button("丢弃").clicked() {
-                                    self.send(ClientMessage::DropItem { unique_id: uid, count: item.count });
-                                }
-                            });
-                        }
-                    }
-                    ui.separator();
-                    ui.heading("装备栏");
-                    let slot_names = ["武器", "衣服", "头盔", "火把", "项链", "手镯L", "手镯R", "戒指L", "戒指R", "护符", "腰带", "鞋子", "宝石", "坐骑"];
-                    egui::Grid::new("equipment_grid").num_columns(2).show(ui, |ui| {
-                        for (i, name) in slot_names.iter().enumerate() {
-                            let text = self.game.equipment.get(i).and_then(|v| v.as_ref())
-                                .map(|(_, item)| item.name.clone())
-                                .unwrap_or_else(|| "—".into());
-                            ui.label(format!("{name}：{text}"));
-                            if i % 2 == 1 { ui.end_row(); }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let slot = self.game.selected_item.and_then(|uid| {
-                            self.game.equipment.iter().position(|v| v.as_ref().map(|(_, i)| i.unique_id) == Some(uid))
-                        });
-                        if let Some(s) = slot {
-                            if ui.button("卸下选中装备").clicked() {
-                                self.send(ClientMessage::RemoveItem { slot: s as u8 });
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.heading("技能（数字键 1-8 施放）");
-                    egui::Grid::new("magic_grid").num_columns(4).show(ui, |ui| {
-                        for (i, magic) in self.game.magics.iter().enumerate() {
-                            let idx = i + 1;
-                            let effect = magic_effect_label(magic.spell);
-                            if ui.button(format!("{} [{}] Lv{}\n{} · {}", magic.name, idx,
-                                magic.level, magic.base_cost, effect)).clicked() {
-                                let target = self.game.target.unwrap_or(0);
-                                self.send(ClientMessage::Magic {
-                                    spell: magic.spell, direction: self.game.direction, target_id: target,
-                                });
-                            }
-                            if i % 4 == 3 { ui.end_row(); }
-                        }
-                    });
-                });
-        }
-
-        let dialog = self.game.npc_dialog.clone();
-        if let Some(dialog) = dialog {
-            egui::Window::new("NPC 对话")
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    let mut clicked_keys = Vec::new();
-                    for line in &dialog.lines {
-                        for part in dialog_parts(line) {
-                            match part.key {
-                                Some(key) => {
-                                    if ui.button(part.text).clicked() {
-                                        clicked_keys.push(key);
-                                    }
-                                }
-                                None => {
-                                    if !part.text.is_empty() {
-                                        ui.label(part.text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("关闭").clicked() {
-                        clicked_keys.push("@exit".into());
-                    }
-                    for key in clicked_keys {
-                        if key.eq_ignore_ascii_case("@exit") {
-                            self.game.npc_dialog = None;
-                        }
-                        self.send(ClientMessage::CallNpc {
-                            object_id: dialog.object_id,
-                            key,
-                        });
-                    }
-                });
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(format!("「{}」— WASD/方向键移动，空格或点击怪物攻击，点击 NPC 对话", self.game.map_title));
-            ui.add_space(6.0);
-            let width = ui.available_width().min(920.0);
-            let height = ui.available_height().min(640.0);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, egui::Color32::from_gray(18));
-
-            let Some(grid) = &self.game.grid else {
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER,
-                    "地图数据尚未加载", egui::FontId::proportional(20.0), egui::Color32::LIGHT_GRAY);
+            if Rect::new(132, 450, 90, 28).contains((ix, iy)) {
+                if let Some(id) = self.game.selected_item { self.send(ClientMessage::UseItem { unique_id: id }); }
                 return;
-            };
-
-            let cell = 22.0f32;
-            let cols = (width / cell).floor() as i32;
-            let rows = (height / cell).floor() as i32;
-            let half_x = cols / 2;
-            let half_y = rows / 2;
-            for dy in -half_y..=half_y {
-                for dx in -half_x..=half_x {
-                    let x = self.game.x + dx;
-                    let y = self.game.y + dy;
-                    if !grid.in_bounds(x, y) {
-                        continue;
+            }
+            if Rect::new(232, 450, 90, 28).contains((ix, iy)) {
+                if let Some(id) = self.game.selected_item {
+                    let slot = self.game.inventory.iter().find(|v| v.unique_id == id)
+                        .map(|v| item_slot_hint(&v.name)).unwrap_or(0);
+                    self.send(ClientMessage::EquipItem { unique_id: id, slot });
+                }
+                return;
+            }
+            if Rect::new(332, 450, 90, 28).contains((ix, iy)) {
+                if let Some(id) = self.game.selected_item {
+                    self.send(ClientMessage::DropItem { unique_id: id, count: 1 });
+                }
+                return;
+            }
+            if Rect::new(450, 450, 90, 28).contains((ix, iy)) { self.show_bag = false; return; }
+            for (i, item) in self.game.inventory.iter().take(15).enumerate() {
+                let rx = 132 + (i as i32 % 5) * 84;
+                let ry = 130 + (i as i32 / 5) * 54;
+                if Rect::new(rx, ry, 78, 48).contains((ix, iy)) { self.game.selected_item = Some(item.unique_id); }
+            }
+            return;
+        }
+        if self.show_skills {
+            if Rect::new(700, 382, 100, 28).contains((ix, iy)) { self.show_skills = false; return; }
+            for (i, magic) in self.game.magics.iter().take(8).enumerate() {
+                if Rect::new(612, 130 + i as i32 * 30, 280, 26).contains((ix, iy)) {
+                    self.send(ClientMessage::Magic {
+                        spell: magic.spell, direction: self.game.direction,
+                        target_id: self.game.target.unwrap_or(0),
+                    });
+                    return;
+                }
+            }
+            return;
+        }
+        if let Some(dialog) = self.game.npc_dialog.clone() {
+            if Rect::new(460, 392, 100, 28).contains((ix, iy)) {
+                self.game.npc_dialog = None;
+                return;
+            }
+            let mut iy_line = 122;
+            for line in &dialog.lines {
+                for part in parse_dialog_parts(line) {
+                    if part.key.is_some() && iy_line <= iy && iy <= iy_line + 20 && ix >= 272 && ix <= 748 {
+                        self.game.last_npc_object_id = Some(dialog.object_id);
+                        self.send(ClientMessage::CallNpc { object_id: dialog.object_id, key: part.key.unwrap() });
+                        return;
                     }
-                    let px = rect.left() + (dx + half_x) as f32 * cell;
-                    let py = rect.top() + (dy + half_y) as f32 * cell;
-                    let tile = egui::Rect::from_min_size(egui::pos2(px, py), egui::vec2(cell - 1.0, cell - 1.0));
-                    let color = if grid.is_walkable(x, y) {
-                        egui::Color32::from_rgb(52, 74, 62)
-                    } else {
-                        egui::Color32::from_rgb(96, 86, 74)
-                    };
-                    painter.rect_filled(tile, 0.0, color);
+                    iy_line += 22;
                 }
             }
+            return;
+        }
 
-            for other in self.game.others.values() {
-                if (other.x - self.game.x).abs() > half_x || (other.y - self.game.y).abs() > half_y {
-                    continue;
-                }
-                let px = rect.left() + (other.x - self.game.x + half_x) as f32 * cell;
-                let py = rect.top() + (other.y - self.game.y + half_y) as f32 * cell;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(px + 3.0, py + 2.0), egui::vec2(cell - 7.0, cell - 5.0)),
-                    3.0, egui::Color32::from_rgb(90, 150, 230));
-            }
-
-            let (camera_x, camera_y) = (self.game.x, self.game.y);
-            let visible = |x: i32, y: i32| {
-                (x - camera_x).abs() <= half_x && (y - camera_y).abs() <= half_y
-            };
-            let screen_pos = |x: i32, y: i32| -> egui::Pos2 {
-                rect.left_top() + egui::vec2(
-                    (x - camera_x + half_x) as f32 * cell,
-                    (y - camera_y + half_y) as f32 * cell,
-                )
-            };
-
-            for npc in self.game.npcs.values() {
-                if !visible(npc.x, npc.y) { continue; }
-                let pos = screen_pos(npc.x, npc.y);
-                painter.rect_filled(
-                    egui::Rect::from_min_size(pos + egui::vec2(2.0, 2.0), egui::vec2(cell - 5.0, cell - 5.0)),
-                    3.0, egui::Color32::from_rgb(60, 190, 180),
-                );
-                painter.text(pos + egui::vec2(0.0, -14.0), egui::Align2::LEFT_TOP,
-                    npc.name.clone(), egui::FontId::proportional(11.0), egui::Color32::from_rgb(180, 240, 230));
-            }
-
-            for monster in self.game.monsters.values() {
-                if !visible(monster.x, monster.y) { continue; }
-                let pos = screen_pos(monster.x, monster.y);
-                painter.rect_filled(
-                    egui::Rect::from_min_size(pos + egui::vec2(2.0, 2.0), egui::vec2(cell - 5.0, cell - 5.0)),
-                    2.0, egui::Color32::from_rgb(200, 100, 60),
-                );
-                let ratio = if monster.max_hp > 0 {
-                    (monster.hp.max(0) as f32 / monster.max_hp as f32).min(1.0)
-                } else { 0.0 };
-                painter.rect_filled(
-                    egui::Rect::from_min_size(pos + egui::vec2(2.0, cell - 3.0), egui::vec2((cell - 5.0) * ratio, 3.0)),
-                    0.0, egui::Color32::from_rgb(110, 230, 100),
-                );
-                let buff_text = if monster.buffs.is_empty() { String::new() } else {
-                    format!(" [{}]", monster.buffs.iter().map(|b| match b {
-                        1 => "毒", 2 => "麻", 3 => "冰", _ => "?",
-                    }).collect::<String>())
-                };
-                painter.text(pos + egui::vec2(0.0, -13.0), egui::Align2::LEFT_TOP,
-                    format!("{} {}{}", monster.name, monster.hp, buff_text),
-                    egui::FontId::proportional(10.0), egui::Color32::from_rgb(255, 210, 170));
-            }
-
-            // 地面金币：亮金色钱堆，点击拾取。
-            for (amount, gx, gy) in self.game.ground_gold.values() {
-                if !visible(*gx, *gy) { continue; }
-                let pos = screen_pos(*gx, *gy) + egui::vec2(cell * 0.5, cell * 0.5);
-                painter.circle_filled(pos, cell * 0.24, egui::Color32::from_rgb(255, 215, 60));
-                painter.text(pos + egui::vec2(0.0, -cell * 0.55), egui::Align2::CENTER_BOTTOM,
-                    format!("金币×{amount}"), egui::FontId::proportional(10.0),
-                    egui::Color32::from_rgb(255, 225, 100));
-            }
-
-            // 地面掉落物：金色菱形 + 名称，点击查看即拾取。
-            for item in self.game.ground_items.values() {
-                if !visible(item.x, item.y) { continue; }
-                let pos = screen_pos(item.x, item.y) + egui::vec2(cell * 0.5, cell * 0.5);
-                let color = if item.from_monster {
-                    egui::Color32::from_rgb(255, 200, 60)
-                } else {
-                    egui::Color32::from_rgb(180, 200, 230)
-                };
-                painter.rect_filled(
-                    egui::Rect::from_center_size(pos, egui::vec2(cell * 0.45, cell * 0.45)),
-                    2.0, color,
-                );
-                painter.text(pos + egui::vec2(0.0, -cell * 0.55), egui::Align2::CENTER_BOTTOM,
-                    item.name.clone(), egui::FontId::proportional(10.0), color);
-            }
-
-            self.game.effects.retain(|effect| effect.at.elapsed() < Duration::from_millis(900));
-            for effect in &self.game.effects {
-                if !visible(effect.x, effect.y) { continue; }
-                let pos = screen_pos(effect.x, effect.y);
-                let age = effect.at.elapsed().as_secs_f32().min(0.9);
-                painter.text(pos + egui::vec2(0.0, -age * 28.0), egui::Align2::LEFT_TOP,
-                    effect.text.clone(), egui::FontId::proportional(14.0),
-                    egui::Color32::from_rgb(255, 230, 90));
-            }
-
-            if response.clicked() {
-                if let Some(point) = response.interact_pointer_pos() {
-                    let local = point - rect.left_top();
-                    let tx = self.game.x + (local.x / cell) as i32 - half_x;
-                    let ty = self.game.y + (local.y / cell) as i32 - half_y;
-                    let npc_id = self.game.npcs.iter()
-                        .find(|(_, n)| n.x == tx && n.y == ty)
-                        .map(|(id, _)| *id);
-                    if let Some(id) = npc_id {
-                        self.game.last_npc_object_id = Some(id);
-                        self.send(ClientMessage::CallNpc { object_id: id, key: "@main".into() });
-                    } else {
-                        let gold = self.game.ground_gold.iter()
-                            .find(|(_, (_, gx, gy))| *gx == tx && *gy == ty)
-                            .map(|(id, _)| *id);
-                        if let Some(id) = gold {
-                            self.send(ClientMessage::PickUp { object_id: id });
-                            return;
-                        }
-                        let ground = self.game.ground_items.iter()
-                            .find(|(_, item)| item.x == tx && item.y == ty)
-                            .map(|(id, _)| *id);
-                        if let Some(id) = ground {
-                            self.send(ClientMessage::PickUp { object_id: id });
-                            return;
-                        }
-                        let target = self.game.monsters.iter()
-                            .filter(|(_, m)| (m.x - tx).abs() <= 2 && (m.y - ty).abs() <= 2)
-                            .min_by_key(|(_, m)| (m.x - tx).abs() + (m.y - ty).abs())
-                            .map(|(id, m)| (*id, m.x, m.y));
-                        if let Some((id, mx, my)) = target {
-                            let dx = mx - self.game.x;
-                            let dy = my - self.game.y;
-                            let direction = if dx.abs() >= dy.abs() {
-                                if dx >= 0 { 2 } else { 6 }
-                            } else if dy >= 0 { 4 } else { 0 };
-                            self.game.direction = direction;
-                            self.game.target = Some(id);
-                            self.send(ClientMessage::Attack { direction, spell: 0 });
-                        }
-                    }
-                }
-            }
-
-            let center = rect.left_center() + egui::vec2(half_x as f32 * cell + cell / 2.0, 0.0)
-                + egui::vec2(0.0, half_y as f32 * cell - cell / 2.0);
-            painter.circle_filled(center, cell * 0.38, egui::Color32::from_rgb(240, 80, 70));
-            painter.text(
-                rect.left_top() + egui::vec2(12.0, 12.0),
-                egui::Align2::LEFT_TOP,
-                format!("{}  ({}, {})", self.game.name, self.game.x, self.game.y),
-                egui::FontId::proportional(16.0),
-                egui::Color32::WHITE,
-            );
-        });
+        let (wx, wy) = screen_to_cell_pos(self.game.x, self.game.y, ix, iy);
+        for (&id, g) in self.game.ground_gold.iter() {
+            if (g.1, g.2) == (wx, wy) { self.send(ClientMessage::PickUp { object_id: id }); return; }
+        }
+        for (&id, item) in self.game.ground_items.iter() {
+            if (item.x, item.y) == (wx, wy) { self.send(ClientMessage::PickUp { object_id: id }); return; }
+        }
+        let npc_id = self.game.npcs.iter().find(|(_, n)| (n.x - wx).abs() <= 1 && (n.y - wy).abs() <= 1)
+            .map(|(id, _)| *id);
+        if let Some(id) = npc_id {
+            self.game.last_npc_object_id = Some(id);
+            self.send(ClientMessage::CallNpc { object_id: id, key: "@main".into() });
+            return;
+        }
+        let target = self.game.monsters.iter()
+            .filter(|(_, m)| (m.x - wx).abs() <= 2 && (m.y - wy).abs() <= 2)
+            .min_by_key(|(_, m)| (m.x - wx).abs() + (m.y - wy).abs())
+            .map(|(id, m)| (*id, m.x, m.y));
+        if let Some((id, mx, my)) = target {
+            let dx = mx - self.game.x;
+            let dy = my - self.game.y;
+            let direction = if dx.abs() >= dy.abs() { if dx >= 0 { 2 } else { 6 } }
+                else if dy >= 0 { 4 } else { 0 };
+            self.game.direction = direction;
+            self.game.target = Some(id);
+            self.send(ClientMessage::Attack { direction, spell: 0 });
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 原版地图坐标换算（48x32 格）
+// ---------------------------------------------------------------------------
+
+/// 视野偏移：C# 的 `OffSetX = width / 2 / CellWidth`、`OffSetY = height / 2 / CellHeight - 1`。
+fn cell_view_offset() -> (i32, i32) {
+    (SCREEN_W as i32 / 2 / CELL_W, SCREEN_H as i32 / 2 / CELL_H - 1)
+}
+
+/// 世界格 → 该格地面层左上角屏幕坐标（C# `DrawFloor`：`(x - refX + offX) * 48 - offX`）。
+fn cell_floor_pos(ref_x: i32, ref_y: i32, x: i32, y: i32) -> (i32, i32) {
+    let (off_x, off_y) = cell_view_offset();
+    ((x - ref_x + off_x) * CELL_W - off_x, (y - ref_y + off_y) * CELL_H)
+}
+
+/// 屏幕坐标 → 世界格（`cell_floor_pos` 的逆运算，供鼠标点选地图对象使用）。
+fn screen_to_cell_pos(ref_x: i32, ref_y: i32, px: i32, py: i32) -> (i32, i32) {
+    let (off_x, off_y) = cell_view_offset();
+    ((px + off_x).div_euclid(CELL_W) - off_x + ref_x, py.div_euclid(CELL_H) - off_y + ref_y)
+}
+
+// ---------------------------------------------------------------------------
+// 实体帧动画（NPC / 怪物 / 尸体 / 地面物品）
+// ---------------------------------------------------------------------------
+
+/// 在帧表里按动作取定义。
+fn frame_in_set(set: &[(u8, LibFrame)], action: u8) -> Option<LibFrame> {
+    set.iter().find(|(a, _)| *a == action).map(|(_, f)| *f)
+}
+
+/// 特殊怪物的固定帧表（对应 C# `MonsterObject.GetMonsterFrameSet` 里的几个硬编码 `FrameSet`）。
+fn special_monster_frame(image: u16, dir: u8, action: u8) -> Option<LibFrame> {
+    match image {
+        // DragonStatue：FrameSet.DragonStatue[Direction]，单帧 1000ms。
+        902 => {
+            const STARTS: [i32; 6] = [300, 301, 302, 320, 321, 322];
+            let start = STARTS[(dir as usize).min(STARTS.len() - 1)];
+            Some(LibFrame::simple(start, 1, -1, 1000))
+        }
+        // CaveStatue：FrameSet.CaveStatue[Direction]。
+        321 => match action {
+            ACT_STANDING | ACT_STRUCK => Some(LibFrame::simple(0, 1, -1, 100)),
+            ACT_DIE => Some(LibFrame::simple(2, 8, -8, 100)),
+            ACT_DEAD => Some(LibFrame::simple(9, 1, -1, 100)),
+            _ => None,
+        },
+        // HellBomb1..3：FrameSet.HellBomb[image - 903]，Blend=true。
+        903..=905 => {
+            let start = 52 + 18 * (image as i32 - 903);
+            let stand = LibFrame { blend: true, ..LibFrame::simple(start, 9, -9, 100) };
+            match action {
+                ACT_STANDING | ACT_STRUCK => Some(stand),
+                ACT_ATTACK1 => Some(LibFrame { blend: true, ..LibFrame::simple(999, 1, -1, 120) }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 只按「特殊固定帧表 → 库内嵌帧表 → 默认帧表」取指定动作，缺失时不兜底别的动作。
+fn exact_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool, dir: u8, action: u8) -> Option<LibFrame> {
+    if !npc {
+        if let Some(def) = special_monster_frame(image, dir, action) {
+            return Some(def);
+        }
+    }
+    if gfx.has_frame_table(lib) {
+        return gfx.frame_def(lib, action);
+    }
+    let defaults = if npc { DEFAULT_NPC_FRAMES } else { DEFAULT_MONSTER_FRAMES };
+    frame_in_set(defaults, action)
+}
+
+/// 选帧（C# `Frames.TryGetValue(CurrentAction, out Frame)` 语义）：动作缺失时退回 Standing。
+fn resolve_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool, dir: u8, action: u8) -> Option<LibFrame> {
+    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, action) {
+        return Some(def);
+    }
+    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, ACT_STANDING) {
+        return Some(def);
+    }
+    // 库自带帧表却连 Standing 都没有（异常数据）：退回默认帧表。
+    let defaults = if npc { DEFAULT_NPC_FRAMES } else { DEFAULT_MONSTER_FRAMES };
+    frame_in_set(defaults, action).or_else(|| frame_in_set(defaults, ACT_STANDING))
+}
+
+/// 循环动作（站立/行走/奔跑/尸体）帧序号取模；一次性动作（攻击/受击/死亡）播完停在最后一帧。
+fn is_looping_action(action: u8) -> bool {
+    matches!(action, ACT_STANDING | ACT_WALKING | ACT_RUNNING | ACT_DEAD)
+}
+
+/// 当前动作已播放 `elapsed_ms` 时应显示的帧下标（0..count）。
+fn frame_index(def: &LibFrame, action: u8, elapsed_ms: u64) -> i32 {
+    let count = def.count.max(1);
+    if count <= 1 {
+        return 0;
+    }
+    let step = (elapsed_ms / def.interval.max(1) as u64) as i32;
+    if is_looping_action(action) {
+        step.rem_euclid(count)
+    } else {
+        step.clamp(0, count - 1)
+    }
+}
+
+/// 行走/奔跑插值：返回相对目标格锚点的像素偏移（从起点格线性滑向终点格，同 C# 步行 `OffSetMove`）。
+fn move_offset_px(from: (i32, i32), to: (i32, i32), elapsed_ms: u64, duration_ms: u64) -> (i32, i32) {
+    if from == to || duration_ms == 0 {
+        return (0, 0);
+    }
+    let remain = 1.0 - (elapsed_ms.min(duration_ms) as f32 / duration_ms as f32);
+    (
+        ((from.0 - to.0) as f32 * CELL_W as f32 * remain).round() as i32,
+        ((from.1 - to.1) as f32 * CELL_H as f32 * remain).round() as i32,
+    )
+}
+
+/// 怪物当前应显示的动作、动作内已播放毫秒数与行走插值像素偏移。
+/// 行走/奔跑播完回到 Standing；攻击/受击等一次性动作播完也回到 Standing（死亡则停在 Dead）。
+fn monster_anim_state(gfx: &mut Resources, m: &MonsterView, now: Instant) -> (u8, u64, (i32, i32)) {
+    let elapsed = now.saturating_duration_since(m.action_at).as_millis() as u64;
+    let mut action = m.action;
+    if m.dead && action == ACT_STANDING {
+        action = ACT_DEAD;
+    }
+    let mut elapsed_ms = elapsed;
+    let mut offset = (0, 0);
+    match action {
+        ACT_STANDING | ACT_DEAD => {}
+        ACT_WALKING | ACT_RUNNING => {
+            let duration = gfx::monster_lib_name(m.image)
+                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, action))
+                .map(|def| def.count.max(1) as u64 * def.interval.max(1) as u64)
+                .unwrap_or(600);
+            if elapsed >= duration {
+                action = if m.dead { ACT_DEAD } else { ACT_STANDING };
+                elapsed_ms = 0;
+            } else {
+                offset = move_offset_px(m.move_from, (m.x, m.y), elapsed, duration);
+            }
+        }
+        _ => {
+            let duration = gfx::monster_lib_name(m.image)
+                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, action))
+                .map(|def| def.count.max(1) as u64 * def.interval.max(1) as u64)
+                .unwrap_or(0);
+            if duration > 0 && elapsed >= duration {
+                action = if m.dead { ACT_DEAD } else { ACT_STANDING };
+                elapsed_ms = 0;
+            }
+        }
+    }
+    (action, elapsed_ms, offset)
+}
+
+// ---------------------------------------------------------------------------
+// 玩家纸娃娃（C# `PlayerObject`：FrameSet.Player + CArmour/CHair/CWeapon 分层）
+// ---------------------------------------------------------------------------
+
+/// 玩家帧表按动作取定义（C# `FrameSet.Player`）。
+fn player_frame_def(action: u8) -> Option<LibFrame> {
+    frame_in_set(PLAYER_FRAMES, action)
+}
+
+/// 是否改用职业专属动画/图库（C# `SetLibraries` 的 `altAnim`）：
+/// - 弓手：持职业武器（200..299）时行走/奔跑；
+/// - 刺客：持职业武器（100..199）或空手时，站立/行走/奔跑/攻击/受击/死亡等动作用 `AArmour` 系列。
+fn player_alt_anim(class_id: u8, weapon: i16, action: u8) -> bool {
+    match class_id {
+        gfx::CLASS_ARCHER => {
+            gfx::has_class_weapon(class_id, weapon)
+                && matches!(action, ACT_WALKING | ACT_RUNNING)
+        }
+        gfx::CLASS_ASSASSIN => {
+            (gfx::has_class_weapon(class_id, weapon) || weapon < 0)
+                && matches!(action,
+                    ACT_STANDING | ACT_STANCE | ACT_WALKING | ACT_RUNNING | ACT_DIE
+                    | ACT_STRUCK | ACT_ATTACK1 | ACT_ATTACK2 | ACT_ATTACK3 | ACT_ATTACK4
+                    | ACT_SNEAK | ACT_SPELL | ACT_DASH_ATTACK)
+        }
+        _ => false,
+    }
+}
+
+/// 玩家当前动作 → `(action, 动作内毫秒数, 行走/奔跑插值偏移)`：
+/// 行走/奔跑 6 帧×100ms 播完回到 Standing；攻击/施法/受击等一次性动作播完也回到 Standing。
+fn player_anim_state(action: u8, at: Instant, from: (i32, i32), to: (i32, i32),
+                     dead: bool, now: Instant) -> (u8, u64, (i32, i32)) {
+    let elapsed = now.saturating_duration_since(at).as_millis() as u64;
+    let mut action = if dead { ACT_DEAD } else { action };
+    let mut elapsed_ms = elapsed;
+    let mut offset = (0, 0);
+    match action {
+        ACT_STANDING | ACT_DEAD => {}
+        ACT_WALKING | ACT_RUNNING => {
+            let duration = player_frame_def(action)
+                .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
+                .unwrap_or(600);
+            if elapsed >= duration {
+                action = if dead { ACT_DEAD } else { ACT_STANDING };
+                elapsed_ms = 0;
+            } else {
+                offset = move_offset_px(from, to, elapsed, duration);
+            }
+        }
+        _ => {
+            let duration = player_frame_def(action)
+                .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
+                .unwrap_or(0);
+            if duration > 0 && elapsed >= duration {
+                action = if dead { ACT_DEAD } else { ACT_STANDING };
+                elapsed_ms = 0;
+            }
+        }
+    }
+    (action, elapsed_ms, offset)
+}
+
+enum WorldMarker {
+    GroundGold { amount: u32, frame: usize },
+    GroundItem { name: String, image: u16 },
+    Npc { name: String, image: u16, dir: u8 },
+    Monster {
+        name: String, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool,
+        image: u16, dir: u8, action: u8, elapsed_ms: u64, offset: (i32, i32),
+    },
+    Corpse { image: u16, dir: u8, elapsed_ms: u64 },
+    Player {
+        name: Option<String>, looks: PlayerLooks, dir: u8, action: u8, elapsed_ms: u64,
+        offset: (i32, i32),
+    },
+    Effect { text: String },
+}
+
+/// 对象层每一行要画的实体（地面物、NPC、怪物、其他玩家、自己、伤害数字）。
+struct WorldEntity {
+    x: i32,
+    y: i32,
+    order: u8,
+    marker: WorldMarker,
 }
 
 /// 把 Crystal 的 `<显示文字/@KEY>` 拆成可点击按钮和普通文本。
-fn dialog_parts(line: &str) -> Vec<DialogPart> {
+fn parse_dialog_parts(line: &str) -> Vec<DialogPart> {
     let mut parts = Vec::new();
     let mut rest = line;
     while let Some(start) = rest.find('<') {
         let before = rest[..start].trim_end_matches('\\').trim();
-        if !before.is_empty() {
-            parts.push(DialogPart { text: before.to_string(), key: None });
-        }
+        if !before.is_empty() { parts.push(DialogPart { text: before.to_string(), key: None }); }
         let after = &rest[start + 1..];
-        let Some(end) = after.find('>') else {
-            break;
-        };
+        let Some(end) = after.find('>') else { break };
         let inner = &after[..end];
         let (text, key) = if let Some(pos) = inner.find("/@") {
             let label = inner[..pos].trim().to_string();
@@ -1113,15 +2501,11 @@ fn dialog_parts(line: &str) -> Vec<DialogPart> {
         } else {
             (inner.trim().to_string(), None)
         };
-        if !text.is_empty() {
-            parts.push(DialogPart { text, key });
-        }
+        if !text.is_empty() { parts.push(DialogPart { text, key }); }
         rest = &after[end + 1..];
     }
     let tail = rest.trim_end_matches('\\').trim();
-    if !tail.is_empty() {
-        parts.push(DialogPart { text: tail.to_string(), key: None });
-    }
+    if !tail.is_empty() { parts.push(DialogPart { text: tail.to_string(), key: None }); }
     parts
 }
 
@@ -1134,68 +2518,514 @@ fn item_slot_hint(name: &str) -> u8 {
     else if name.contains("腰带") { 10 }
     else if name.contains("鞋") { 11 }
     else if name.contains("宝石") { 12 }
-    else { 0 } // 默认当作武器
-}
-
-/// 技能栏上标注专属效果，方便玩家区分治疗/召唤/控制/范围。
-fn magic_effect_label(spell: u8) -> &'static str {
-    match spell {
-        61 => "治疗", 75 | 86 => "群疗",
-        65 | 78 | 80 | 132 | 134 | 137 => "召唤",
-        37 | 54 | 55 | 127 | 151 | 152 => "传送",
-        12 | 43 | 51 | 77 | 84 | 93 | 95 | 129 | 131 | 139 | 141 => "增益",
-        63 | 81 | 82 | 83 | 99 | 103 | 104 | 135 | 136 | 140 => "减益",
-        34 | 38 | 42 | 46 | 49 | 50 | 52 | 53 | 97 | 98 | 106 | 124 | 138 | 154 | 155 => "范围",
-        _ => "伤害",
-    }
+    else { 0 }
 }
 
 fn class_name(class_id: u8) -> &'static str {
     match class_id {
-        0 => "战士",
-        1 => "法师",
-        2 => "道士",
-        3 => "刺客",
-        4 => "弓手",
-        _ => "未知",
+        0 => "战士", 1 => "法师", 2 => "道士", 3 => "刺客", 4 => "弓手", _ => "未知",
     }
 }
 
-fn parse_args() -> (String, u16, PathBuf) {
+fn class_description(class_id: u8) -> &'static str {
+    match class_id {
+        0 => "战士：高生命与物理攻击，近身作战",
+        1 => "法师：高魔法输出，群体伤害见长",
+        2 => "道士：治疗与增益兼备，可召唤助手",
+        3 => "刺客：身法灵活，暴击与爆发突出",
+        4 => "弓手：远程物理输出，走位压制",
+        _ => "请选择职业",
+    }
+}
+
+/// 选人动画 ChrSel 帧索引，与原版 SelectScene.UpdateInterface 一致。
+fn select_anim_index(class_id: u8, gender: u8) -> usize {
+    match (class_id, gender) {
+        (0, 0) => 20, (0, _) => 300,
+        (1, 0) => 40, (1, _) => 320,
+        (2, 0) => 60, (2, _) => 340,
+        (3, 0) => 80, (3, _) => 360,
+        (4, 0) => 100, (4, _) => 140,
+        _ => 20,
+    }
+}
+
+fn parse_args() -> (String, u16, PathBuf, PathBuf) {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
     let mut host = "127.0.0.1".to_string();
     let mut port = 7000u16;
-    let mut maps = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-        .join("Crystal").join("Build").join("Server").join("Release").join("Maps");
+    let mut resources = base.clone();
+    let mut maps = base.join("Map");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
-            "--port" if i + 1 < args.len() => {
-                port = args[i + 1].parse().unwrap_or(7000);
-                i += 2;
-            }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
+            "--resources" if i + 1 < args.len() => { resources = PathBuf::from(&args[i + 1]); i += 2; }
             "--maps" if i + 1 < args.len() => { maps = PathBuf::from(&args[i + 1]); i += 2; }
             _ => i += 1,
         }
     }
-    (host, port, maps)
+    (host, port, resources, maps)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (host, port, maps) = parse_args();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 780.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "RustCrystal 客户端",
-        options,
-        Box::new(move |cc| {
-            install_chinese_font(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(ClientApp::new(host.clone(), port, maps.clone())))
-        }),
-    )?;
+    let (host, port, resources, maps) = parse_args();
+    let sdl = sdl3::init()?;
+    let video = sdl.video()?;
+    let window = video
+        .window("RustCrystal 客户端", SCREEN_W, SCREEN_H)
+        .position_centered()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut canvas: Canvas<Window> = window.into_canvas();
+    let creator = canvas.texture_creator();
+
+    let mut app = App::new(host, port, resources, maps);
+    app.gfx.set_creator(creator);
+
+    let mut event_pump = sdl.event_pump()?;
+    let mut text_input_on = false;
+    'running: loop {
+        for event in event_pump.poll_iter() {
+            match event {
+                Event::Quit { .. } => break 'running,
+                Event::KeyDown { keycode: Some(Keycode::Escape), .. } => {
+                    if app.door_opening {
+                        // 开门动画期间忽略 ESC，避免打断登录过场。
+                    } else if app.screen == Screen::Game {
+                        app.show_bag = false;
+                        app.show_skills = false;
+                        app.game.npc_dialog = None;
+                        app.focus = InputFocus::None;
+                    } else if app.register_open {
+                        app.register_open = false;
+                    } else if app.create_open {
+                        app.create_open = false;
+                    } else {
+                        break 'running;
+                    }
+                }
+                Event::KeyDown { keycode: Some(code), repeat: false, .. } => app.on_key(code),
+                Event::TextInput { text, .. } => app.on_text(&text),
+                Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => {
+                    app.mouse = (x, y);
+                    app.mouse_down = true;
+                    app.on_click(x, y);
+                }
+                Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } => app.mouse_down = false,
+                Event::MouseMotion { x, y, .. } => app.mouse = (x, y),
+                _ => {}
+            }
+        }
+        if app.quit_requested { break 'running; }
+        let want_input = app.focus != InputFocus::None && app.screen != Screen::Game
+            || app.focus == InputFocus::Chat;
+        if want_input != text_input_on {
+            text_input_on = want_input;
+            if want_input { video.text_input().start(canvas.window()); }
+            else { video.text_input().stop(canvas.window()); }
+        }
+
+        app.pump_network();
+        app.tick_animation();
+        match app.screen {
+            Screen::Login => app.draw_login(&mut canvas),
+            Screen::Select => app.draw_select(&mut canvas),
+            Screen::Game => app.draw_game(&mut canvas),
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."))
+    }
+
+    #[test]
+    fn login_background_stays_static_until_door_animation() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.screen = Screen::Login;
+        app.login_frame = 0;
+        app.login_frame_at = t0;
+        app.tick_animation_at(t0 + Duration::from_secs(5));
+        assert_eq!(app.screen, Screen::Login);
+        assert_eq!(app.login_frame, 0, "未登录时登录背景应停在第 0 帧");
+        assert!(!app.door_opening);
+    }
+
+    #[test]
+    fn door_animation_plays_19_frames_then_enters_select() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.screen = Screen::Login;
+        app.login_frame = 0;
+        app.login_frame_at = t0;
+        app.door_opening = true;
+        // 第 0 帧由 draw_login 立即绘出，随后每 100ms 前进一帧至第 18 帧。
+        for i in 1..=18u64 {
+            app.tick_animation_at(t0 + Duration::from_millis(100 * i));
+            assert_eq!(app.screen, Screen::Login, "第 {i} 帧时仍在登录场景");
+            assert_eq!(app.login_frame, i as usize);
+            assert!(app.door_opening);
+        }
+        app.tick_animation_at(t0 + Duration::from_millis(1900));
+        assert!(!app.door_opening, "19 帧播完后结束开门动画");
+        assert_eq!(app.screen, Screen::Select);
+        assert_eq!(app.select_frame, 0);
+    }
+
+    #[test]
+    fn select_animation_frames_and_wizard_overlay_indices() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.screen = Screen::Select;
+        app.select_frame = 0;
+        app.select_frame_at = t0;
+        for i in 1..=16u64 {
+            app.tick_animation_at(t0 + Duration::from_millis(250 * i));
+            assert_eq!(app.select_frame, (i as usize) % 16);
+        }
+        assert_eq!(select_anim_index(0, 0), 20);
+        assert_eq!(select_anim_index(0, 1), 300);
+        assert_eq!(select_anim_index(1, 0), 40);
+        assert_eq!(select_anim_index(1, 1), 320);
+        assert_eq!(select_anim_index(2, 0), 60);
+        assert_eq!(select_anim_index(3, 1), 360);
+        assert_eq!(select_anim_index(4, 0), 100);
+        assert_eq!(select_anim_index(4, 1), 140);
+        // 法师光效叠加帧 = 动作帧 + 560（与 C# CharacterDisplay.Index + 560 一致）。
+        assert_eq!(select_anim_index(1, 0) + 560, 600);
+        assert_eq!(select_anim_index(1, 1) + 560, 880);
+    }
+
+    #[test]
+    fn map_cell_coordinates_match_crystal_layout() {
+        let app = test_app();
+        let (off_x, off_y) = cell_view_offset();
+        assert_eq!((off_x, off_y), (10, 11), "1024x768 下的视野偏移应与 C# 一致");
+        // 参考格的地面左上角 = OffSetX * 48 - OffSetX, OffSetY * 32。
+        assert_eq!(cell_floor_pos(100, 100, 100, 100), (off_x * CELL_W - off_x, off_y * CELL_H));
+        assert_eq!(app.world_to_screen(10, 11), cell_floor_pos(0, 0, 10, 11));
+        // 实体锚点（C# MapObject.DrawLocation）= 地面坐标 + offX。
+        assert_eq!(app.world_to_object_screen(10, 11),
+            ((10 + off_x) * CELL_W, (11 + off_y) * CELL_H));
+        // 屏幕 → 世界格应为地面坐标的逆运算（含参考格左/上方区域）。
+        for &(rx, ry) in &[(0, 0), (330, 270), (500, 400)] {
+            for &(x, y) in &[(rx, ry), (rx - 16, ry - 17), (rx + 15, ry + 20), (rx + 3, ry - 4)] {
+                let (sx, sy) = cell_floor_pos(rx, ry, x, y);
+                assert_eq!(screen_to_cell_pos(rx, ry, sx + 1, sy + 1), (x, y),
+                    "坐标往返失败 ref=({rx},{ry}) cell=({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn map_animation_counter_ticks_every_100ms_in_game() {
+        let mut app = test_app();
+        let t0 = Instant::now();
+        app.screen = Screen::Game;
+        app.map_anim = 0;
+        app.map_anim_at = t0;
+        app.tick_animation_at(t0 + Duration::from_millis(100));
+        assert_eq!(app.map_anim, 1);
+        app.tick_animation_at(t0 + Duration::from_millis(199));
+        assert_eq!(app.map_anim, 1, "不足 100ms 不应推进地图动画");
+        app.tick_animation_at(t0 + Duration::from_millis(200));
+        assert_eq!(app.map_anim, 2);
+        // 离开游戏画面后地图动画不再推进。
+        app.screen = Screen::Select;
+        app.tick_animation_at(t0 + Duration::from_secs(5));
+        assert_eq!(app.map_anim, 2);
+    }
+
+    #[test]
+    fn entity_frame_selection_and_animation_helpers() {
+        // 默认怪物帧表：攻击 6 帧 / 100ms，缺奔跑动作。
+        assert_eq!(frame_in_set(DEFAULT_MONSTER_FRAMES, ACT_ATTACK1).map(|f| (f.start, f.count)), Some((80, 6)));
+        assert!(frame_in_set(DEFAULT_MONSTER_FRAMES, ACT_RUNNING).is_none());
+        assert_eq!(frame_in_set(DEFAULT_NPC_FRAMES, ACT_STANDING).map(|f| (f.count, f.interval)), Some((4, 450)));
+
+        // 循环动作取模，一次性动作停在最后一帧。
+        let stand = LibFrame::simple(0, 4, 0, 450);
+        assert_eq!(frame_index(&stand, ACT_STANDING, 0), 0);
+        assert_eq!(frame_index(&stand, ACT_STANDING, 449), 0);
+        assert_eq!(frame_index(&stand, ACT_STANDING, 450), 1);
+        assert_eq!(frame_index(&stand, ACT_STANDING, 4 * 450), 0, "站立循环播放");
+        let die = LibFrame::simple(144, 10, 0, 100);
+        assert_eq!(frame_index(&die, ACT_DIE, 0), 0);
+        assert_eq!(frame_index(&die, ACT_DIE, 350), 3);
+        assert_eq!(frame_index(&die, ACT_DIE, 10_000), 9, "死亡动画播完停在最后一帧");
+        assert_eq!(frame_index(&LibFrame::simple(0, 1, -1, 100), ACT_STANDING, 5_000), 0);
+
+        // 特殊怪物固定帧表（C# FrameSet.DragonStatue / CaveStatue / HellBomb）。
+        assert_eq!(special_monster_frame(902, 0, ACT_STANDING).map(|f| f.start), Some(300));
+        assert_eq!(special_monster_frame(902, 3, ACT_STANDING).map(|f| f.start), Some(320));
+        assert_eq!(special_monster_frame(321, 0, ACT_DIE).map(|f| (f.start, f.count, f.skip)), Some((2, 8, -8)));
+        let bomb = special_monster_frame(905, 0, ACT_STANDING).unwrap();
+        assert_eq!((bomb.start, bomb.count, bomb.blend), (88, 9, true));
+        assert_eq!(bomb.offset(), 0, "HellBomb 用 skip=-9：每方向只有 1 个帧位");
+        assert!(special_monster_frame(9, 0, ACT_STANDING).is_none());
+
+        // 行走插值：起点偏移 -48 像素，半程 -24，终点 0。
+        assert_eq!(move_offset_px((10, 10), (11, 10), 0, 600), (-CELL_W, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 300, 600), (-CELL_W / 2, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 600, 600), (0, 0));
+        assert_eq!(move_offset_px((10, 10), (10, 11), 300, 600), (0, -(CELL_H / 2)));
+        assert_eq!(move_offset_px((10, 10), (10, 10), 100, 600), (0, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 100, 0), (0, 0));
+    }
+
+    #[test]
+    fn entity_libraries_resolve_like_crystal() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../Crystal/Build/ClientData");
+        if !data_dir.join("Data/NPC/00.Lib").exists() {
+            return;
+        }
+        let mut gfx = Resources::new(data_dir);
+        // NPC：站立 4 帧 / 450ms，每方向占 (count + skip) = 4 帧。
+        let npc = resolve_frame_def(&mut gfx, "NPC/00", 0, true, 3, ACT_STANDING).expect("NPC 站立帧");
+        assert_eq!((npc.start, npc.count, npc.offset(), npc.interval), (0, 4, 4, 450));
+        // 怪物：Monster/003 即母鸡（Hen = 3），Die 帧从 144 起 10 帧，每 100ms 一帧。
+        let die = resolve_frame_def(&mut gfx, "Monster/003", 3, false, 2, ACT_DIE).expect("Hen Die");
+        assert_eq!((die.start, die.count, die.interval), (144, 10, 100));
+        // 库自带帧表但缺动作（Monster/001 只有 Standing / Attack1）：退回该库的 Standing，不混用默认帧表。
+        let fallback = resolve_frame_def(&mut gfx, "Monster/001", 1, false, 0, ACT_WALKING).expect("fallback");
+        assert_eq!((fallback.start, fallback.count), (0, 4));
+        // 无帧表的库（DNItems）不算自带帧表，按 DefaultMonster 帧表兜底；不存在的库同样兜底。
+        assert!(!gfx.has_frame_table("DNItems"));
+        let msg_default = exact_frame_def(&mut gfx, "DNItems", 0, false, 0, ACT_DIE).expect("默认帧表");
+        assert_eq!((msg_default.start, msg_default.count), (144, 10));
+        assert!(resolve_frame_def(&mut gfx, "Monster/999", 999, false, 0, ACT_STANDING).is_some());
+        // 特殊怪物走固定帧表，不读库内帧表。
+        let stone = resolve_frame_def(&mut gfx, "Monster/321", 321, false, 1, ACT_DIE).unwrap();
+        assert_eq!((stone.start, stone.count, stone.skip), (2, 8, -8));
+        // 地面物品库能取到金币帧尺寸（非透明包围盒 > 0）。
+        let (w, h) = gfx.true_size(FLOOR_ITEMS_LIB, gfx::gold_item_frame(150));
+        assert!(w > 0 && h > 0, "金币帧 {w}x{h}");
+    }
+
+    #[test]
+    fn monster_actions_revert_and_walk_interpolates() {
+        let mut gfx = Resources::new(PathBuf::from("."));
+        let t0 = Instant::now();
+        let mut m = MonsterView {
+            name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![],
+            image: 9, direction: 2, dead: false,
+            action: ACT_WALKING, action_at: t0, move_from: (10, 10),
+        };
+        // 默认行走帧表 6 帧 × 100ms = 600ms。
+        let (action, elapsed, offset) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(300));
+        assert_eq!((action, elapsed), (ACT_WALKING, 300));
+        assert_eq!(offset, (-CELL_W / 2, 0));
+        let (action, elapsed, offset) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(600));
+        assert_eq!((action, elapsed, offset), (ACT_STANDING, 0, (0, 0)));
+
+        // 受击 2 帧 × 200ms = 400ms，播完自动回 Standing。
+        m.action = ACT_STRUCK;
+        m.action_at = t0;
+        let (action, elapsed, _) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(250));
+        assert_eq!((action, elapsed), (ACT_STRUCK, 250));
+        let (action, elapsed, _) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(450));
+        assert_eq!((action, elapsed), (ACT_STANDING, 0));
+
+        // 死亡状态直接显示 Dead 帧。
+        m.dead = true;
+        m.action = ACT_STANDING;
+        let (action, _, _) = monster_anim_state(&mut gfx, &m, t0);
+        assert_eq!(action, ACT_DEAD);
+    }
+
+    #[test]
+    fn death_packet_spawns_corpse_and_corpse_expires() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.handle_event(Ok(ServerMessage::ObjectNpc(rustcrystal_common::protocol::ObjectNpcPacket {
+            object_id: 8, name: "商人".into(), image: 5, x: 1, y: 2, direction: 4, ..Default::default()
+        })));
+        assert_eq!(app.game.npcs.get(&8).map(|n| (n.image, n.direction)), Some((5, 4)));
+
+        app.handle_event(Ok(ServerMessage::ObjectMonster(rustcrystal_common::protocol::ObjectMonsterPacket {
+            object_id: 7, name: "半兽人".into(), x: 5, y: 6, image: 9, direction: 4, ..Default::default()
+        })));
+        assert_eq!(app.game.monsters.get(&7).map(|m| (m.image, m.direction)), Some((9, 4)));
+        app.handle_event(Ok(ServerMessage::ObjectWalk { object_id: 7, x: 6, y: 6, direction: 2 }));
+        {
+            let m = app.game.monsters.get(&7).unwrap();
+            assert_eq!((m.x, m.y, m.direction, m.action, m.move_from), (6, 6, 2, ACT_WALKING, (5, 6)));
+        }
+        app.handle_event(Ok(ServerMessage::ObjectAttack {
+            object_id: 7, x: 6, y: 6, direction: 2, spell: 0, level: 1, kind: 0,
+        }));
+        assert_eq!(app.game.monsters.get(&7).map(|m| m.action), Some(ACT_ATTACK1));
+        app.handle_event(Ok(ServerMessage::ObjectStruck { object_id: 7, attacker_id: 1, x: 6, y: 6, direction: 2 }));
+        assert_eq!(app.game.monsters.get(&7).map(|m| m.action), Some(ACT_STRUCK));
+
+        // 服务端同批发送 ObjectDied + ObjectRemove：怪物离场但留下播放死亡动画的尸体。
+        app.handle_event(Ok(ServerMessage::ObjectDied { object_id: 7, x: 6, y: 6, direction: 2, kind: 0 }));
+        app.handle_event(Ok(ServerMessage::ObjectRemove { object_id: 7 }));
+        assert!(app.game.monsters.get(&7).is_none());
+        assert_eq!(app.game.corpses.len(), 1);
+        assert_eq!((app.game.corpses[0].image, app.game.corpses[0].x, app.game.corpses[0].y), (9, 6, 6));
+
+        let died_at = app.game.corpses[0].died_at;
+        app.tick_animation_at(died_at + Duration::from_millis(1000));
+        assert_eq!(app.game.corpses.len(), 1, "死亡动画期间保留尸体");
+        app.tick_animation_at(died_at + Duration::from_millis(CORPSE_EXTRA_MS + 1200));
+        assert!(app.game.corpses.is_empty(), "超时后尸体清理");
+    }
+
+    #[test]
+    fn player_frame_table_and_alt_anim_follow_player_object() {
+        // FrameSet.Player 关键行：站立 4 帧/500ms、行走/奔跑 6 帧/100ms、攻击 6 帧、死亡 4 帧、尸体 1 帧（skip 3）。
+        let f = |a| player_frame_def(a).map(|d| (d.start, d.count, d.skip, d.interval));
+        assert_eq!(f(ACT_STANDING), Some((0, 4, 0, 500)));
+        assert_eq!(f(ACT_WALKING), Some((32, 6, 0, 100)));
+        assert_eq!(f(ACT_RUNNING), Some((80, 6, 0, 100)));
+        assert_eq!(f(ACT_ATTACK1), Some((136, 6, 0, 100)));
+        assert_eq!(f(ACT_ATTACK3), Some((232, 8, 0, 100)));
+        assert_eq!(f(ACT_STRUCK), Some((360, 3, 0, 100)));
+        assert_eq!(f(ACT_DIE), Some((384, 4, 0, 100)));
+        assert_eq!(f(ACT_DEAD), Some((387, 1, 3, 1000)));
+        assert_eq!(player_frame_def(ACT_DASH_ATTACK).map(|d| d.offset()), Some(6), "DashAttack 3+3");
+
+        // altAnim：刺客持职业武器/空手时用 AArmour 系列；弓手仅在持职业武器走/跑时切换。
+        assert!(player_alt_anim(gfx::CLASS_ASSASSIN, -1, ACT_STANDING));
+        assert!(player_alt_anim(gfx::CLASS_ASSASSIN, 100, ACT_ATTACK1));
+        assert!(!player_alt_anim(gfx::CLASS_ASSASSIN, 7, ACT_ATTACK1));
+        assert!(!player_alt_anim(gfx::CLASS_ASSASSIN, -1, ACT_HARVEST), "采集不在 alt 动作列表");
+        assert!(player_alt_anim(gfx::CLASS_ARCHER, 200, ACT_WALKING));
+        assert!(!player_alt_anim(gfx::CLASS_ARCHER, 200, ACT_STANDING), "弓手站立不用 AR 图库");
+        assert!(!player_alt_anim(gfx::CLASS_ARCHER, 7, ACT_WALKING));
+        assert!(!player_alt_anim(gfx::CLASS_WARRIOR, 205, ACT_WALKING), "战士不存在 alt 图库");
+    }
+
+    #[test]
+    fn player_anim_state_walks_interpolates_and_reverts() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // 行走 6 帧 ×100ms = 600ms；从 (10,10) 走到 (11,10)：偏移相对目标格，起点在左一格。
+        let (action, elapsed, offset) = player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(0));
+        assert_eq!((action, elapsed), (ACT_WALKING, 0));
+        assert_eq!(offset, (-CELL_W, 0));
+        let (action, elapsed, offset) = player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(300));
+        assert_eq!((action, elapsed), (ACT_WALKING, 300));
+        assert_eq!(offset, (-CELL_W / 2, 0));
+        // 播完回到站立、偏移清零。
+        assert_eq!(player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(600)),
+            (ACT_STANDING, 0, (0, 0)));
+        // 奔跑同样 6 帧 ×100ms。
+        let (action, _, offset) = player_anim_state(ACT_RUNNING, t0, (10, 10), (12, 10), false, at(300));
+        assert_eq!(action, ACT_RUNNING);
+        assert_eq!(offset, (-CELL_W, 0));
+        // 攻击 6 帧 ×100ms：播完回站立；受击 3 帧 ×100ms = 300ms。
+        assert_eq!(player_anim_state(ACT_ATTACK1, t0, (0, 0), (0, 0), false, at(300)),
+            (ACT_ATTACK1, 300, (0, 0)));
+        assert_eq!(player_anim_state(ACT_ATTACK1, t0, (0, 0), (0, 0), false, at(600)),
+            (ACT_STANDING, 0, (0, 0)));
+        assert_eq!(player_anim_state(ACT_STRUCK, t0, (0, 0), (0, 0), false, at(300)),
+            (ACT_STANDING, 0, (0, 0)));
+        // 死亡状态固定显示 Dead。
+        assert_eq!(player_anim_state(ACT_STANDING, t0, (0, 0), (0, 0), true, at(0)).0, ACT_DEAD);
+    }
+
+    #[test]
+    fn player_packets_update_paperdoll_state() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.handle_event(Ok(ServerMessage::UserInformation(rustcrystal_common::protocol::UserInfoPacket {
+            object_id: 1, real_id: 1, name: "自己".into(), class_id: gfx::CLASS_WARRIOR, gender: 1,
+            level: 20, x: 100, y: 100, direction: 2, hair: 3, hp: 100, mp: 100,
+            experience: 0, max_experience: 100, gold: 0, credit: 0,
+        })));
+        assert_eq!((app.game.class_id, app.game.gender, app.game.hair), (gfx::CLASS_WARRIOR, 1, 3));
+        // 默认空手、布衣 0。
+        assert_eq!(app.self_looks(), PlayerLooks {
+            class_id: 0, gender: 1, hair: 3, weapon: -1, weapon_effect: 0, armour: 0, wing_effect: 0,
+        });
+
+        // 进图装备槽同步：武器槽 0（祈祷之刃 shape 13）+ 衣服槽 1（天龙不死圣铠 shape 10, effect 2）。
+        let item = |unique_id, item_index, name: &str, image, current_dura, grade, shape, effect| {
+            UserItemView {
+                unique_id, item_index, name: name.into(), image, count: 1,
+                current_dura, max_dura: 30, grade, shape, effect,
+            }
+        };
+        app.handle_event(Ok(ServerMessage::EquippedItem {
+            slot: 0, item: item(1, 1, "祈祷之刃", 54, 20, 2, 13, 0),
+        }));
+        app.handle_event(Ok(ServerMessage::EquippedItem {
+            slot: 1, item: item(2, 45, "天龙不死圣铠", 595, 30, 5, 10, 2),
+        }));
+        let looks = app.self_looks();
+        assert_eq!((looks.weapon, looks.weapon_effect, looks.armour, looks.wing_effect), (13, 0, 10, 2));
+
+        // 自己走一步：UserLocation 合成行走动画；两格合成奔跑；远距离传送不播走路。
+        let before = Instant::now();
+        app.handle_event(Ok(ServerMessage::UserLocation { x: 101, y: 100, direction: 2 }));
+        let anim = app.game.self_anim.expect("行走应设置动作");
+        assert_eq!((anim.action, anim.from), (ACT_WALKING, (100, 100)));
+        assert!(anim.at >= before);
+        app.handle_event(Ok(ServerMessage::UserLocation { x: 103, y: 100, direction: 2 }));
+        assert_eq!(app.game.self_anim.map(|a| (a.action, a.from)), Some((ACT_RUNNING, (101, 100))));
+        app.handle_event(Ok(ServerMessage::UserLocation { x: 288, y: 616, direction: 0 }));
+        assert!(app.game.self_anim.is_none(), "传送/复活归位不播行走");
+        assert_eq!((app.game.x, app.game.y), (288, 616));
+
+        // 其他玩家登场带外观；PlayerUpdate 换装；走/跑/攻击/受击同步动作。
+        app.handle_event(Ok(ServerMessage::ObjectPlayer(protocol::ObjectPlayerPacket {
+            object_id: 9, name: "路人".into(), class_id: gfx::CLASS_ARCHER, gender: 0, level: 30,
+            x: 110, y: 110, direction: 4, hair: 1, weapon: 203, weapon_effect: 4,
+            armour: 5, wing_effect: 1,
+        })));
+        let p = app.game.others.get(&9).unwrap();
+        assert_eq!((p.looks.class_id, p.looks.weapon, p.looks.armour, p.looks.wing_effect),
+            (gfx::CLASS_ARCHER, 203, 5, 1));
+        app.handle_event(Ok(ServerMessage::PlayerUpdate {
+            object_id: 9, weapon: 7, weapon_effect: 0, armour: 3, wing_effect: 0,
+        }));
+        assert_eq!(app.game.others[&9].looks.weapon, 7);
+        app.handle_event(Ok(ServerMessage::ObjectWalk { object_id: 9, x: 111, y: 110, direction: 2 }));
+        {
+            let p = &app.game.others[&9];
+            assert_eq!((p.x, p.y, p.direction, p.action, p.move_from),
+                (111, 110, 2, ACT_WALKING, (110, 110)));
+        }
+        app.handle_event(Ok(ServerMessage::ObjectRun { object_id: 9, x: 113, y: 110, direction: 2 }));
+        assert_eq!((app.game.others[&9].action, app.game.others[&9].move_from),
+            (ACT_RUNNING, (111, 110)));
+        app.handle_event(Ok(ServerMessage::ObjectAttack {
+            object_id: 9, x: 113, y: 110, direction: 2, spell: 0, level: 1, kind: 0,
+        }));
+        assert_eq!(app.game.others[&9].action, ACT_ATTACK1);
+        app.handle_event(Ok(ServerMessage::ObjectStruck {
+            object_id: 9, attacker_id: 1, x: 113, y: 110, direction: 2,
+        }));
+        assert_eq!(app.game.others[&9].action, ACT_STRUCK);
+
+        // 自己也响应攻击/受击广播。
+        app.handle_event(Ok(ServerMessage::ObjectAttack {
+            object_id: 1, x: 288, y: 616, direction: 6, spell: 0, level: 1, kind: 0,
+        }));
+        assert_eq!(app.game.direction, 6);
+        assert_eq!(app.game.self_anim.map(|a| a.action), Some(ACT_ATTACK1));
+        app.handle_event(Ok(ServerMessage::ObjectStruck {
+            object_id: 1, attacker_id: 7, x: 288, y: 616, direction: 2,
+        }));
+        assert_eq!(app.game.self_anim.map(|a| a.action), Some(ACT_STRUCK));
+        // 其他玩家 ObjectDied 后离场。
+        app.handle_event(Ok(ServerMessage::ObjectDied {
+            object_id: 9, x: 113, y: 110, direction: 2, kind: 0,
+        }));
+        assert!(app.game.others.get(&9).is_none());
+    }
 }

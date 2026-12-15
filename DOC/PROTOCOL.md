@@ -36,7 +36,10 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 98 | `MapChanged` | Rust 扩展：地图信息 + 坐标/朝向，换图时下发 |
 | — | `UserInformation` / `UserLocation` | 角色属性与位置 |
 | 32 / 66 / 79 | `NewItemInfo` / `GainedItem` / `DeleteItem` | 物品定义、获得、删除 |
+| 24 | `ObjectPlayer` | 玩家对象（含外观字段：性别/发型/武器/武器发光/衣服/翅膀及 C# 完整字段布局） |
 | 38 | `EquipResult` | 装备结果 |
+| 56 | `PlayerUpdate` | Rust 扩展：玩家外观变化（object_id、武器/武器发光/衣服/翅膀） |
+| 199 | `EquippedItem` | Rust 扩展：进图/切换时同步装备槽完整物品视图（含 shape/effect） |
 | 64 | `ObjectItem` | 地面掉落物 |
 | 71 / 92 | `ObjectMonster` / `ObjectNpc` | 怪物 / NPC 对象 |
 | 72 / 73 / 74 / 75 | `ObjectAttack` / `Struck` / `ObjectStruck` / `DamageIndicator` | 攻击与受击表现 |

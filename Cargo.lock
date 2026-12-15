@@ -2543,9 +2543,9 @@ dependencies = [
 name = "rustcrystal-client"
 version = "0.1.0"
 dependencies = [
- "eframe",
- "egui",
+ "ab_glyph",
  "rustcrystal-common",
+ "sdl3",
 ]
 
 [[package]]
@@ -2553,6 +2553,7 @@ name = "rustcrystal-common"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "flate2",
  "rusqlite",
 ]
 
@@ -2620,6 +2621,27 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit 0.19.2",
  "tiny-skia",
+]
+
+[[package]]
+name = "sdl3"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8c027bfc0fd205c8bde53b3f1d48d04fef9ed991c479909cc9b120d1d4f998f"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "sdl3-sys",
+]
+
+[[package]]
+name = "sdl3-sys"
+version = "0.7.4+SDL-3.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc59faf6b7d40cad5afe0c52d75a5d0b32dd147fa1dede33dc938fa34c892aec"
+dependencies = [
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]

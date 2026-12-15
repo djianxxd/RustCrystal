@@ -296,6 +296,10 @@ pub struct ItemInfo {
     pub kind: u8,
     pub grade: u8,
     pub image: u16,
+    /// `Items."外观"`：纸娃娃/图库索引（C# `ItemInfo.Shape`：衣服选 `CArmour/*`，武器选 `CWeapon/*`）。
+    pub shape: u16,
+    /// `Items."效果"`：外观特效号（C# `ItemInfo.Effect`：衣服→翅膀/光环，武器→发光）。
+    pub effect: u16,
     pub stack_size: u16,
     pub durability: u16,
     pub price: u32,
@@ -486,6 +490,24 @@ fn db_i64(row: &rusqlite::Row<'_>, index: usize) -> i64 {
         .unwrap_or(0)
 }
 
+/// 怪物「外观」列：sqlite 里存的是 `Monster` 枚举名字符串（如 `"Oma"`），
+/// 少数旧数据可能是数字；统一还原成 C# `(ushort)BaseImage` 数值。
+fn db_monster_image(row: &rusqlite::Row<'_>, index: usize) -> u16 {
+    if let Ok(v) = row.get::<_, i64>(index) {
+        return v.clamp(0, u16::MAX as i64) as u16;
+    }
+    if let Ok(text) = row.get::<_, String>(index) {
+        let text = text.trim();
+        if let Ok(v) = text.parse::<i64>() {
+            return v.clamp(0, u16::MAX as i64) as u16;
+        }
+        if let Some(v) = crate::monster::monster_image_from_name(text) {
+            return v;
+        }
+    }
+    0
+}
+
 fn db_str(row: &rusqlite::Row<'_>, index: usize) -> String {
     row.get::<_, String>(index).unwrap_or_default()
 }
@@ -511,7 +533,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     let rows = stmt.query_map([], |row| Ok(MonsterInfo {
         id: db_i64(row, 0) as i32,
         name: db_str(row, 1),
-        image: db_i64(row, 2) as u16,
+        image: db_monster_image(row, 2),
         ai: db_i64(row, 3) as u8,
         effect: db_i64(row, 4) as u8,
         level: db_i64(row, 5) as u16,
@@ -550,7 +572,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
 
     // 物品表：编号、名称、分类、品级、图像、堆叠、持久、价格、需求等级与攻防属性。
     let mut stmt = conn.prepare(
-        "SELECT \"物品编号\",\"物品名称\",\"分类\",\"品级\",\"图像编号\",\"堆叠上限\",\"持久\",\"价格\", \
+        "SELECT \"物品编号\",\"物品名称\",\"分类\",\"品级\",\"图像编号\",\"外观\",\"效果\",\"堆叠上限\",\"持久\",\"价格\", \
          \"需要条件数值\",\"属性_最小防御\",\"属性_最大防御\",\"属性_最小魔防\",\"属性_最大魔防\", \
          \"属性_最小攻击\",\"属性_最大攻击\",\"属性_最小魔法\",\"属性_最大魔法\", \
          \"属性_最小道术\",\"属性_最大道术\",\"属性_生命上限\",\"属性_魔法上限\" FROM \"Items\""
@@ -561,16 +583,18 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         kind: db_i64(row, 2) as u8,
         grade: db_i64(row, 3) as u8,
         image: db_i64(row, 4) as u16,
-        stack_size: (db_i64(row, 5).max(1)) as u16,
-        durability: db_i64(row, 6) as u16,
-        price: db_i64(row, 7).max(0) as u32,
-        required_level: db_i64(row, 8) as i32,
-        min_ac: db_i64(row, 9) as i32, max_ac: db_i64(row, 10) as i32,
-        min_mac: db_i64(row, 11) as i32, max_mac: db_i64(row, 12) as i32,
-        min_dc: db_i64(row, 13) as i32, max_dc: db_i64(row, 14) as i32,
-        min_mc: db_i64(row, 15) as i32, max_mc: db_i64(row, 16) as i32,
-        min_sc: db_i64(row, 17) as i32, max_sc: db_i64(row, 18) as i32,
-        hp: db_i64(row, 19) as i32, mp: db_i64(row, 20) as i32,
+        shape: db_i64(row, 5).max(0) as u16,
+        effect: db_i64(row, 6).max(0) as u16,
+        stack_size: (db_i64(row, 7).max(1)) as u16,
+        durability: db_i64(row, 8) as u16,
+        price: db_i64(row, 9).max(0) as u32,
+        required_level: db_i64(row, 10) as i32,
+        min_ac: db_i64(row, 11) as i32, max_ac: db_i64(row, 12) as i32,
+        min_mac: db_i64(row, 13) as i32, max_mac: db_i64(row, 14) as i32,
+        min_dc: db_i64(row, 15) as i32, max_dc: db_i64(row, 16) as i32,
+        min_mc: db_i64(row, 17) as i32, max_mc: db_i64(row, 18) as i32,
+        min_sc: db_i64(row, 19) as i32, max_sc: db_i64(row, 20) as i32,
+        hp: db_i64(row, 21) as i32, mp: db_i64(row, 22) as i32,
     })).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;
@@ -723,11 +747,35 @@ pub fn load_all(root: &Path) -> Result<LoadedData, String> {
     Ok(LoadedData { config, stats, maps })
 }
 
+/// 地图格子的渲染字段，字段名与 C# `Client.MirObjects.CellInfo` 一致。
+/// 每格都保留原始图号/图库槽位，渲染时按 C# `MapControl` 的规则解出 Back/Middle/Front 图层。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapCell {
+    pub back_index: i16,
+    pub back_image: i32,
+    pub middle_index: i16,
+    pub middle_image: i16,
+    pub front_index: i16,
+    pub front_image: i16,
+    pub door_index: u8,
+    pub door_offset: u8,
+    pub front_anim_frame: u8,
+    pub front_anim_tick: u8,
+    pub middle_anim_frame: u8,
+    pub middle_anim_tick: u8,
+    pub tile_anim_image: i16,
+    pub tile_anim_offset: i16,
+    pub tile_anim_frames: u8,
+    pub light: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct MapGrid {
     pub width: usize,
     pub height: usize,
     pub walkable: Vec<bool>,
+    /// 按 `y * width + x` 索引的格子渲染数据，与 `walkable` 同一布局。
+    pub cells: Vec<MapCell>,
 }
 
 impl MapGrid {
@@ -740,6 +788,13 @@ impl MapGrid {
             return false;
         }
         self.walkable[y as usize * self.width + x as usize]
+    }
+
+    pub fn cell(&self, x: i32, y: i32) -> Option<&MapCell> {
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        self.cells.get(y as usize * self.width + x as usize)
     }
 
     pub fn find_walkable(&self, preferred: Option<(i32, i32)>) -> Option<(i32, i32)> {
@@ -773,16 +828,14 @@ fn u16at(b: &[u8], offset: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn u32at(b: &[u8], offset: usize) -> Result<u32, String> {
-    let bytes = b.get(offset..offset + 4)
-        .ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
 fn i32at(b: &[u8], offset: usize) -> Result<i32, String> {
     let bytes = b.get(offset..offset + 4)
         .ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))?;
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn i16at(b: &[u8], offset: usize) -> Result<i16, String> {
+    Ok(u16at(b, offset)? as i16)
 }
 
 fn byte(b: &[u8], offset: usize) -> Result<u8, String> {
@@ -863,45 +916,180 @@ pub fn parse_map_bytes(b: &[u8]) -> Result<MapGrid, String> {
     }
 
     let mut walkable = vec![true; width * height];
+    let mut cells = vec![MapCell::default(); width * height];
+    let xor = if kind == 1 || kind == 4 { u16at(b, if kind == 1 { 23 } else { 33 })? } else { 0 };
     for x in 0..width {
         for y in 0..height {
             let base = offset + (x * height + y) * cell_size;
+            let mut cell = MapCell::default();
             let blocked = match kind {
-                100 => (i32at(b, base + 2)? & 0x20000000) != 0
-                    || (u16at(b, base + 12)? & 0x8000) != 0,
+                100 => {
+                    // 自定义格式 v1（0.map 等）：26 字节/格，字段顺序同 C# LoadMapType100。
+                    cell.back_index = i16at(b, base)?;
+                    cell.back_image = i32at(b, base + 2)?;
+                    cell.middle_index = i16at(b, base + 6)?;
+                    cell.middle_image = i16at(b, base + 8)?;
+                    cell.front_index = i16at(b, base + 10)?;
+                    cell.front_image = i16at(b, base + 12)?;
+                    cell.door_index = byte(b, base + 14)? & 0x7F;
+                    cell.door_offset = byte(b, base + 15)?;
+                    cell.front_anim_frame = byte(b, base + 16)?;
+                    cell.front_anim_tick = byte(b, base + 17)?;
+                    cell.middle_anim_frame = byte(b, base + 18)?;
+                    cell.middle_anim_tick = byte(b, base + 19)?;
+                    cell.tile_anim_image = i16at(b, base + 20)?;
+                    cell.tile_anim_offset = i16at(b, base + 22)?;
+                    cell.tile_anim_frames = byte(b, base + 24)?;
+                    cell.light = byte(b, base + 25)?;
+                    (cell.back_image & 0x2000_0000) != 0
+                        || (cell.front_image as u16 & 0x8000) != 0
+                }
                 1 => {
-                    let xor = u16at(b, 23)?;
-                    let value = (u32at(b, base)? ^ 0xAA38AA38) & 0x20000000;
-                    value != 0 || (u16at(b, base + 6)? ^ xor) & 0x8000 != 0
+                    // 2010 异或格式（3.map 等）：15 字节/格，同 C# LoadMapType1。
+                    cell.back_index = 0;
+                    cell.back_image = i32at(b, base)? ^ 0xAA38_AA38u32 as i32;
+                    cell.middle_index = 1;
+                    cell.middle_image = (u16at(b, base + 4)? ^ xor) as i16;
+                    cell.front_image = (u16at(b, base + 6)? ^ xor) as i16;
+                    cell.door_index = byte(b, base + 8)? & 0x7F;
+                    cell.door_offset = byte(b, base + 9)?;
+                    cell.front_anim_frame = byte(b, base + 10)?;
+                    cell.front_anim_tick = byte(b, base + 11)?;
+                    let mut fi = byte(b, base + 12)? as i16 + 2;
+                    if fi == 102 { fi = 90; }
+                    if fi >= 255 { fi = -1; }
+                    cell.front_index = fi;
+                    cell.light = byte(b, base + 13)?;
+                    (cell.back_image & 0x2000_0000) != 0
+                        || (cell.front_image as u16 & 0x8000) != 0
                 }
                 2 | 3 => {
+                    // 传奇 2 经典格式（14/36 字节）：同 C# LoadMapType2/3。
+                    let mut bi = i16at(b, base)?;
+                    if (bi as u16 & 0x8000) != 0 {
+                        bi = ((bi as u16 & 0x7FFF) | 0x2000) as i16;
+                    }
+                    cell.back_image = bi as i32;
+                    cell.middle_image = i16at(b, base + 2)?;
+                    cell.front_image = i16at(b, base + 4)?;
+                    cell.door_index = byte(b, base + 6)? & 0x7F;
+                    cell.door_offset = byte(b, base + 7)?;
+                    cell.front_anim_frame = byte(b, base + 8)?;
+                    cell.front_anim_tick = byte(b, base + 9)?;
+                    cell.front_index = byte(b, base + 10)? as i16 + 120;
+                    cell.light = byte(b, base + 11)?;
+                    cell.back_index = byte(b, base + 12)? as i16 + 100;
+                    cell.middle_index = byte(b, base + 13)? as i16 + 110;
+                    if kind == 3 {
+                        cell.tile_anim_image = i16at(b, base + 14)?;
+                        cell.tile_anim_frames = byte(b, base + 21)?;
+                        cell.tile_anim_offset = i16at(b, base + 22)?;
+                    }
+                    let _ = cell.back_index;
                     (u16at(b, base)? & 0x8000) != 0
                         || (u16at(b, base + 2)? & 0x8000) != 0
                         || (u16at(b, base + 4)? & 0x8000) != 0
                 }
                 4 => {
-                    let xor = u16at(b, 33)?;
+                    cell.back_image = (u16at(b, base)? ^ xor) as i16 as i32;
+                    cell.middle_index = 1;
+                    cell.middle_image = (u16at(b, base + 2)? ^ xor) as i16;
+                    cell.front_image = (u16at(b, base + 4)? ^ xor) as i16;
+                    cell.door_index = byte(b, base + 6)? & 0x7F;
+                    cell.door_offset = byte(b, base + 7)?;
+                    cell.front_anim_frame = byte(b, base + 8)?;
+                    cell.front_anim_tick = byte(b, base + 9)?;
+                    cell.front_index = byte(b, base + 10)? as i16 + 2;
+                    cell.light = byte(b, base + 11)?;
+                    if ((cell.back_image as u16) & 0x8000) != 0 {
+                        cell.back_image = ((cell.back_image as u16 & 0x7FFF) | 0x2000) as i16 as i32;
+                    }
                     (u16at(b, base)? & 0x8000) != 0
                         || (u16at(b, base + 2)? & 0x8000) != 0
                         || ((u16at(b, base + 4)? ^ xor) & 0x8000) != 0
                 }
                 5 | 6 => {
+                    // Mir3 地图：渲染字段同 C# LoadMapType5/6（主要供地图切换后显示）。
                     let flags = byte(b, base)?;
+                    if kind == 5 {
+                        // 格式 5 的每格数据落在 14 字节内（同 C# LoadMapType5 的 rest 段）。
+                        cell.middle_anim_frame = byte(b, base + 1)?;
+                        let faf = byte(b, base + 2)?;
+                        cell.front_anim_frame = if faf == 255 { 0 } else { faf & 0x8F };
+                        let fi = byte(b, base + 3)?;
+                        cell.front_index = if fi != 255 { fi as i16 + 200 } else { -1 };
+                        let mi = byte(b, base + 4)?;
+                        cell.middle_index = if mi != 255 { mi as i16 + 200 } else { -1 };
+                        cell.middle_image = (u16at(b, base + 5)? + 1) as i16;
+                        cell.front_image = (u16at(b, base + 7)? + 1) as i16;
+                        if cell.front_image == 1 && cell.front_index == 200 { cell.front_index = -1; }
+                        cell.light = byte(b, base + 12)? & 0x0F;
+                        if flags & 0x02 != 2 { cell.front_image = (cell.front_image as u16 | 0x8000) as i16; }
+                    } else {
+                        let bi = byte(b, base + 1)?;
+                        let mi = byte(b, base + 2)?;
+                        let fi = byte(b, base + 3)?;
+                        cell.back_index = if bi != 255 { bi as i16 + 300 } else { -1 };
+                        cell.middle_index = if mi != 255 { mi as i16 + 300 } else { -1 };
+                        cell.front_index = if fi != 255 { fi as i16 + 300 } else { -1 };
+                        cell.back_image = i16at(b, base + 4)? as i32 + 1;
+                        cell.middle_image = i16at(b, base + 6)? + 1;
+                        cell.front_image = i16at(b, base + 8)? + 1;
+                        if cell.front_image == 1 && cell.front_index == 200 { cell.front_index = -1; }
+                        cell.middle_anim_frame = byte(b, base + 10)?;
+                        let faf = byte(b, base + 11)?;
+                        cell.front_anim_frame = if faf == 255 { 0 } else if faf > 0x0F { faf & 0x0F } else { faf };
+                        cell.middle_anim_tick = 1;
+                        cell.front_anim_tick = 1;
+                        cell.light = byte(b, base + 12)? & 0x0F;
+                        if flags & 0x01 != 1 { cell.back_image |= 0x2000_0000; }
+                        if flags & 0x02 != 2 { cell.front_image = (cell.front_image as u16 | 0x8000) as i16; }
+                    }
                     flags & 0x01 != 1 || flags & 0x02 != 2
                 }
                 7 => {
+                    cell.back_index = 0;
+                    cell.back_image = i32at(b, base)?;
+                    cell.middle_index = 1;
+                    cell.middle_image = i16at(b, base + 4)?;
+                    cell.front_image = i16at(b, base + 6)?;
+                    cell.door_index = byte(b, base + 8)? & 0x7F;
+                    cell.door_offset = byte(b, base + 9)?;
+                    cell.front_anim_frame = byte(b, base + 10)?;
+                    cell.front_anim_tick = byte(b, base + 11)?;
+                    cell.front_index = byte(b, base + 12)? as i16 + 2;
+                    cell.light = byte(b, base + 13)?;
+                    if (cell.back_image & 0x8000) != 0 {
+                        cell.back_image = (cell.back_image & 0x7FFF) | 0x2000_0000;
+                    }
                     (u16at(b, base)? & 0x8000) != 0 || (u16at(b, base + 6)? & 0x8000) != 0
                 }
                 _ => {
+                    // 旧式 12 字节格式（同 C# LoadMapType0）。
+                    cell.back_index = 0;
+                    cell.back_image = i16at(b, base)? as i32;
+                    cell.middle_index = 1;
+                    cell.middle_image = i16at(b, base + 2)?;
+                    cell.front_image = i16at(b, base + 4)?;
+                    cell.door_index = byte(b, base + 6)? & 0x7F;
+                    cell.door_offset = byte(b, base + 7)?;
+                    cell.front_anim_frame = byte(b, base + 8)?;
+                    cell.front_anim_tick = byte(b, base + 9)?;
+                    cell.front_index = byte(b, base + 10)? as i16 + 2;
+                    cell.light = byte(b, base + 11)?;
+                    if ((cell.back_image as u16) & 0x8000) != 0 {
+                        cell.back_image = ((cell.back_image as u16 & 0x7FFF) | 0x2000) as i16 as i32;
+                    }
                     (u16at(b, base)? & 0x8000) != 0
                         || (u16at(b, base + 2)? & 0x8000) != 0
                         || (u16at(b, base + 4)? & 0x8000) != 0
                 }
             };
             walkable[y * width + x] = !blocked;
+            cells[y * width + x] = cell;
         }
     }
-    Ok(MapGrid { width, height, walkable })
+    Ok(MapGrid { width, height, walkable, cells })
 }
 
 pub fn load_map_grid(maps_dir: &Path, file: &str) -> Result<MapGrid, String> {
@@ -936,6 +1124,10 @@ mod tests {
         assert!(entities.monsters.len() > 500, "怪物表应读到真实数据");
         assert!(entities.npcs.len() > 300, "NPC 表应读到真实数据");
         assert!(entities.monsters.get(&29).is_some(), "比奇省刷怪应能找到怪物 29");
+        // 「外观」列是枚举名字符串，必须还原成数值（母鸡 = Hen = 3，半兽人 = Oma = 9）。
+        assert_eq!(entities.monsters.get(&29).map(|m| m.image), Some(3));
+        assert_eq!(entities.monsters.get(&48).map(|m| m.image), Some(9));
+        assert!(entities.monsters.values().any(|m| m.image > 0), "怪物外观不应全为 0");
         assert!(entities.npcs_by_map.get("0").is_some(), "比奇省应有 NPC");
         assert!(entities.scripts.len() > 100, "应读到 NPC 脚本文档");
 
@@ -953,6 +1145,12 @@ mod tests {
         assert!(entities.items.len() > 1000, "物品表应读到真实数据");
         assert!(entities.items.get(&658).map(|i| i.name.as_str()) == Some("金创药(小)"));
         assert!(entities.item_by_name.get("木剑") == Some(&221));
+        // 纸娃娃外观列：武器/衣服的 Shape（选图库索引）与 Effect（翅膀/发光特效）。
+        let sword = entities.items.get(&221).unwrap();
+        assert_eq!((sword.shape, sword.effect), (0, 0), "木剑 外观/效果");
+        assert_eq!(entities.items.get(&1).map(|i| (i.shape, i.effect)), Some((13, 0)), "祈祷之刃");
+        assert_eq!(entities.items.get(&317).map(|i| (i.shape, i.effect)), Some((1, 0)), "布衣(男)");
+        assert_eq!(entities.items.get(&45).map(|i| (i.shape, i.effect)), Some((10, 2)), "天龙不死圣铠");
         assert!(entities.magics.len() > 80, "技能表应读到真实数据");
         assert!(entities.magics.get(&31).is_some(), "火球术应映射到 Spell=31");
         assert!(entities.magics.get(&31).unwrap().base_cost > 0);
@@ -979,6 +1177,49 @@ mod tests {
             let grid = parse_map_bytes(&bytes).unwrap();
             assert!(grid.width > 100 && grid.height > 100, "{name}.map 尺寸解析错误");
             assert!(grid.walkable.iter().any(|v| *v), "{name}.map 没有可走格");
+            assert_eq!(grid.cells.len(), grid.walkable.len(), "{name}.map 格子渲染表长度不一致");
         }
+
+        // 比奇省 0.map（v100 / 26 字节格）：核对 C# LoadMapType100 的字段位置与图号分布。
+        let bytes = fs::read(root.join("0.map")).unwrap();
+        let grid = parse_map_bytes(&bytes).unwrap();
+        let cell = *grid.cell(10, 10).unwrap();
+        assert_eq!(cell.back_index, 0);
+        assert_eq!(cell.back_image & 0x1FFF_FFFF, 0x73E, "BackImage 去掉可走位后应是 Tiles 图号+1");
+        assert_ne!(cell.back_image & 0x2000_0000, 0, "该格可走标志位应保留");
+        assert_eq!(cell.middle_index, 1);
+        assert_eq!(cell.middle_image, 0);
+        assert_eq!(cell.front_index, 2);
+        assert_eq!(cell.front_image, 0);
+        let mut backed = 0usize;
+        let mut fronted = 0usize;
+        let mut tall_front = 0usize;
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let c = *grid.cell(x as i32, y as i32).unwrap();
+                if (c.back_image & 0x1FFF_FFFF) > 0 { backed += 1; }
+                let f = (c.front_image as u16 & 0x7FFF) as i32 - 1;
+                if f >= 0 && c.front_index >= 0 { fronted += 1; }
+                if c.front_index == 2 && f >= 0 && f < 9999 { tall_front += 1; }
+            }
+        }
+        assert!(backed > 200_000, "0.map 应有大量地面图块，实际 {backed}");
+        assert!(fronted > 10_000, "0.map 应有大量前景物体，实际 {fronted}");
+        assert!(tall_front > 5_000, "0.map 应有 Objects 前景，实际 {tall_front}");
+
+        // 盟重省 3.map（v1 异或格式 / 15 字节格）：BackImage 已按 0xAA38AA38 解异或。
+        let bytes = fs::read(root.join("3.map")).unwrap();
+        let grid = parse_map_bytes(&bytes).unwrap();
+        let mut xor_backed = 0usize;
+        let mut with_front = 0usize;
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let c = *grid.cell(x as i32, y as i32).unwrap();
+                if (c.back_image & 0x1FFF_FFFF) > 0 { xor_backed += 1; }
+                if ((c.front_image as u16) & 0x7FFF) > 0 { with_front += 1; }
+            }
+        }
+        assert!(xor_backed > 100_000, "3.map 地面图块数量异常：{xor_backed}");
+        assert!(with_front > 10_000, "3.map 前景物体数量异常：{with_front}");
     }
 }

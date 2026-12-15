@@ -1,0 +1,135 @@
+param(
+    [string]$CrystalRoot = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$scriptsDir = $PSScriptRoot
+$workspace = Split-Path -Parent $scriptsDir
+
+if ([string]::IsNullOrWhiteSpace($CrystalRoot)) {
+    $CrystalRoot = Join-Path (Split-Path -Parent $workspace) "Crystal\Build\Client\Release"
+}
+
+Write-Host "Building release binaries..."
+Set-Location $workspace
+& cargo build --release -p rustcrystal-server -p rustcrystal-client
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed with exit code $LASTEXITCODE"
+}
+
+$dist = Join-Path $workspace "dist"
+$clientDir = Join-Path $dist "client"
+$serverDir = Join-Path $dist "server"
+$folders = @(
+    $clientDir,
+    (Join-Path $clientDir "Data"),
+    (Join-Path $clientDir "Fonts"),
+    (Join-Path $clientDir "Map"),
+    (Join-Path $clientDir "Sound"),
+    $serverDir
+)
+foreach ($folder in $folders) {
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+}
+
+Copy-Item (Join-Path $workspace "target\release\rustcrystal-client.exe") (Join-Path $clientDir "rustcrystal-client.exe") -Force
+Copy-Item (Join-Path $workspace "target\release\rustcrystal-server.exe") (Join-Path $serverDir "rustcrystal-server.exe") -Force
+Copy-Item (Join-Path $workspace "client\native\SDL3.dll") (Join-Path $clientDir "SDL3.dll") -Force
+
+$srcData = Join-Path $CrystalRoot "Data"
+$libs = @("ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib")
+foreach ($lib in $libs) {
+    $src = Join-Path $srcData $lib
+    if (-not (Test-Path $src)) {
+        throw "Missing original library: $src"
+    }
+    Copy-Item $src (Join-Path $clientDir "Data") -Force
+}
+
+$buildDir = Split-Path -Parent (Split-Path -Parent $CrystalRoot)
+$fullDataCandidates = @(
+    (Join-Path $buildDir "ClientData\Data"),
+    (Join-Path (Split-Path -Parent $CrystalRoot) "Debug\Data"),
+    $srcData
+)
+$fullDataDir = $fullDataCandidates | Where-Object { Test-Path (Join-Path $_ "Map\WemadeMir2\Tiles.Lib") } | Select-Object -First 1
+if (-not $fullDataDir) {
+    throw "Missing complete client data directory (ClientData\Data with Map\WemadeMir2\Tiles.Lib); use -CrystalRoot pointing to a full client data directory."
+}
+
+# 实体图库（NPC / 怪物 / 尸体 / 地面物品与金币，以及特殊怪物的 Gate/Siege/Pet/Dragon）。
+$entityLibs = @("DNItems.Lib", "Dragon.Lib")
+foreach ($lib in $entityLibs) {
+    $src = Join-Path $fullDataDir $lib
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $clientDir "Data") -Force
+    } elseif ($lib -eq "DNItems.Lib") {
+        throw "Missing original library: $src"
+    }
+}
+foreach ($folder in @("Monster", "NPC", "Flag", "Gate", "Siege", "Pet")) {
+    $srcDir = Join-Path $fullDataDir $folder
+    if (-not (Test-Path $srcDir)) { continue }
+    $dstDir = Join-Path $clientDir "Data\$folder"
+    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    Copy-Item (Join-Path $srcDir "*.Lib") $dstDir -Force
+}
+Write-Host "Entity libraries copied from: $fullDataDir"
+
+# 玩家纸娃娃图库（身体 / 发型 / 武器 / 武器发光 / 翅膀）。
+# CArmour/CHair/CWeapon/CWeaponEffect/CHumEffect 为必需；刺客与弓手的专属图库（AArmour/ARArmour/
+# AHair/ARHair/AWeapon/ARWeapon）有稀疏缺号，按目录整体复制，缺失目录时跳过由客户端回退到普通图库。
+$paperdollRequired = @("CArmour", "CHair", "CWeapon", "CWeaponEffect", "CHumEffect")
+$paperdollOptional = @("AArmour", "ARArmour", "AHair", "ARHair", "AWeapon", "ARWeapon")
+foreach ($folder in ($paperdollRequired + $paperdollOptional)) {
+    $srcDir = Join-Path $fullDataDir $folder
+    if (-not (Test-Path $srcDir)) {
+        if ($paperdollRequired -contains $folder) {
+            throw "Missing paperdoll library directory: $srcDir"
+        }
+        continue
+    }
+    $dstDir = Join-Path $clientDir "Data\$folder"
+    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    Copy-Item (Join-Path $srcDir "*.Lib") $dstDir -Force
+}
+Write-Host "Paperdoll libraries copied from: $fullDataDir"
+
+# 地图图块库（Tiles / Smtiles / Objects*）：优先取仓库内完整的 ClientData 数据目录。
+# Release/Data 下的 `.Lib.partial` 是微端稀疏文件（大量帧仍是空洞），只可渲染已下载的部分，
+# 不能作为完整发布源；完整文件在 ClientData 或 Debug 数据目录中。
+$mapLibCandidates = @(
+    (Join-Path $buildDir "ClientData\Data\Map\WemadeMir2"),
+    (Join-Path (Split-Path -Parent $CrystalRoot) "Debug\Data\Map\WemadeMir2"),
+    (Join-Path $srcData "Map\WemadeMir2")
+)
+$mapLibSource = $mapLibCandidates | Where-Object { Test-Path (Join-Path $_ "Tiles.Lib") } | Select-Object -First 1
+if (-not $mapLibSource) {
+    throw "Missing complete map libraries (Tiles.Lib / Objects*.Lib); use -CrystalRoot pointing to a full client data directory."
+}
+$dstMapLib = Join-Path $clientDir "Data\Map\WemadeMir2"
+New-Item -ItemType Directory -Force -Path $dstMapLib | Out-Null
+Copy-Item (Join-Path $mapLibSource "*") $dstMapLib -Recurse -Force
+Write-Host "Map libraries copied from: $mapLibSource"
+
+$srcMap = Join-Path $CrystalRoot "Map"
+if (Test-Path $srcMap) {
+    Copy-Item (Join-Path $srcMap "*.map") (Join-Path $clientDir "Map") -Force
+}
+
+$srcSound = Join-Path $CrystalRoot "Sound"
+if (Test-Path $srcSound) {
+    Copy-Item (Join-Path $srcSound "*") (Join-Path $clientDir "Sound") -Recurse -Force
+}
+
+$font = Join-Path $env:WINDIR "Fonts\simhei.ttf"
+if (Test-Path $font) {
+    Copy-Item $font (Join-Path $clientDir "Fonts\simhei.ttf") -Force
+} else {
+    Write-Host "Warning: simhei.ttf not found; client will fall back to C:/Windows/Fonts/simhei.ttf"
+}
+
+Write-Host ""
+Write-Host "Client package: $clientDir"
+Write-Host "Server package: $serverDir"

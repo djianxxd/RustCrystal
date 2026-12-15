@@ -78,6 +78,10 @@ pub mod ids {
         pub const STATUS_EFFECT: i16 = 127;
         pub const MAP_CHANGED: i16 = 98;
         pub const EQUIP_ITEM: i16 = 38;
+        /// S.PlayerUpdate（C# 包号 56）：其他玩家外观（衣服/武器/特效）变化。
+        pub const PLAYER_UPDATE: i16 = 56;
+        /// 进图同步装备槽物品（C# 包号 199）：直接带完整 `UserItemView`。
+        pub const EQUIPPED_ITEM: i16 = 199;
     }
 }
 
@@ -160,6 +164,26 @@ pub struct ObjectPlayerPacket {
     pub x: i32,
     pub y: i32,
     pub direction: u8,
+    /// 发型（C# `ObjectPlayer.Hair`，对应 `CHair/*.Lib`；当前角色统一 0）。
+    pub hair: u8,
+    /// 武器外观 Shape（-1 = 空手；对应 `CWeapon/*` / `AWeapon/*` / `ARWeapon/*`）。
+    pub weapon: i16,
+    /// 武器发光特效号（0 = 无）。
+    pub weapon_effect: i16,
+    /// 衣服外观 Shape（0 = 布衣默认；对应 `CArmour/*` / `AArmour/*` / `ARArmour/*`）。
+    pub armour: i16,
+    /// 衣服特效（1..99 = 翅膀 `CHumEffect/*`，>=100 为特殊光效）。
+    pub wing_effect: u8,
+}
+
+impl Default for ObjectPlayerPacket {
+    fn default() -> Self {
+        Self {
+            object_id: 0, name: String::new(), class_id: 0, gender: 0, level: 0,
+            x: 0, y: 0, direction: 0, hair: 0, weapon: -1, weapon_effect: 0,
+            armour: 0, wing_effect: 0,
+        }
+    }
 }
 
 /// S.ObjectMonster：字段顺序与 Crystal ServerPackets.cs 完全一致。
@@ -212,6 +236,10 @@ pub struct UserItemView {
     pub current_dura: u16,
     pub max_dura: u16,
     pub grade: u8,
+    /// 物品外观 Shape（装备时决定纸娃娃图库索引，对应 C# `ItemInfo.Shape`）。
+    pub shape: u16,
+    /// 物品外观特效（对应 C# `ItemInfo.Effect`）。
+    pub effect: u16,
 }
 
 impl UserItemView {
@@ -225,6 +253,8 @@ impl UserItemView {
         w.u16(self.current_dura);
         w.u16(self.max_dura);
         w.u8(self.grade);
+        w.u16(self.shape);
+        w.u16(self.effect);
         w.into_inner()
     }
 
@@ -238,6 +268,8 @@ impl UserItemView {
             current_dura: r.u16()?,
             max_dura: r.u16()?,
             grade: r.u8()?,
+            shape: r.u16()?,
+            effect: r.u16()?,
         })
     }
 }
@@ -466,6 +498,16 @@ pub enum ServerMessage {
     },
     NewItemInfo(ItemInfoView),
     ObjectItem(ObjectItemPacket),
+    /// 进图时同步某个装备槽里的物品（替代只带 unique_id 的 `EquipResult`）。
+    EquippedItem { slot: u8, item: UserItemView },
+    /// 其他玩家换了装备/外观（对应 C# `S.PlayerUpdate`）。
+    PlayerUpdate {
+        object_id: u32,
+        weapon: i16,
+        weapon_effect: i16,
+        armour: i16,
+        wing_effect: u8,
+    },
     GainedItem(UserItemView),
     DeleteItem { unique_id: u64, count: u16 },
     NewMagic(ClientMagicView),
@@ -844,6 +886,27 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             let x = r.i32()?;
             let y = r.i32()?;
             let direction = r.u8()?;
+            let hair = r.u8()?;
+            let _light = r.u8()?;
+            let weapon = r.i16()?;
+            let weapon_effect = r.i16()?;
+            let armour = r.i16()?;
+            let _poison = r.u16()?;
+            let _dead = r.bool()?;
+            let _hidden = r.bool()?;
+            let _effect = r.u8()?;
+            let wing_effect = r.u8()?;
+            let _extra = r.bool()?;
+            let _mount_type = r.i16()?;
+            let _riding_mount = r.bool()?;
+            let _fishing = r.bool()?;
+            let _transform_type = r.i16()?;
+            let _orb_effect = r.u32()?;
+            let _orb_lvl = r.u32()?;
+            let _orb_max = r.u32()?;
+            let buff_count = r.i32()?.max(0);
+            for _ in 0..buff_count.min(64) { let _ = r.u8()?; }
+            let _level_effects = r.u16()?;
             ServerMessage::ObjectPlayer(ObjectPlayerPacket {
                 object_id,
                 name,
@@ -853,6 +916,11 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
                 x,
                 y,
                 direction,
+                hair,
+                weapon,
+                weapon_effect,
+                armour,
+                wing_effect,
             })
         }
         ids::s::OBJECT_REMOVE => ServerMessage::ObjectRemove { object_id: r.u32()? },
@@ -1003,6 +1071,17 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             from_monster: r.bool()?,
         }),
         ids::s::GAINED_ITEM => ServerMessage::GainedItem(UserItemView::decode(&mut r)?),
+        ids::s::EQUIPPED_ITEM => ServerMessage::EquippedItem {
+            slot: r.u8()?,
+            item: UserItemView::decode(&mut r)?,
+        },
+        ids::s::PLAYER_UPDATE => ServerMessage::PlayerUpdate {
+            object_id: r.u32()?,
+            weapon: r.i16()?,
+            weapon_effect: r.i16()?,
+            armour: r.i16()?,
+            wing_effect: r.u8()?,
+        },
         ids::s::DELETE_ITEM => ServerMessage::DeleteItem {
             unique_id: r.u64()?,
             count: r.u16()?,
@@ -1186,16 +1265,16 @@ impl ServerMessage {
                 w.i32(p.x);
                 w.i32(p.y);
                 w.u8(p.direction);
-                w.u8(0); // Hair
+                w.u8(p.hair); // Hair
                 w.u8(0); // Light
-                w.i16(0); // Weapon
-                w.i16(0); // WeaponEffect
-                w.i16(0); // Armour
+                w.i16(p.weapon); // Weapon
+                w.i16(p.weapon_effect); // WeaponEffect
+                w.i16(p.armour); // Armour
                 w.u16(0); // Poison
                 w.bool(false); // Dead
                 w.bool(false); // Hidden
                 w.u8(0); // Effect
-                w.u8(0); // WingEffect
+                w.u8(p.wing_effect); // WingEffect
                 w.bool(false); // Extra
                 w.i16(0); // MountType
                 w.bool(false); // RidingMount
@@ -1379,6 +1458,21 @@ impl ServerMessage {
             }
             ServerMessage::GainedItem(item) => {
                 framed(ids::s::GAINED_ITEM, item.encode())
+            }
+            ServerMessage::EquippedItem { slot, item } => {
+                let mut w = PacketWriter::new();
+                w.u8(*slot);
+                w.bytes(&item.encode());
+                framed(ids::s::EQUIPPED_ITEM, w.into_inner())
+            }
+            ServerMessage::PlayerUpdate { object_id, weapon, weapon_effect, armour, wing_effect } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.i16(*weapon);
+                w.i16(*weapon_effect);
+                w.i16(*armour);
+                w.u8(*wing_effect);
+                framed(ids::s::PLAYER_UPDATE, w.into_inner())
             }
             ServerMessage::DeleteItem { unique_id, count } => {
                 let mut w = PacketWriter::new();
@@ -1650,7 +1744,19 @@ mod tests {
         buffer.extend(ServerMessage::GainedItem(UserItemView {
             unique_id: 9001, item_index: 658, name: "金创药(小)".into(),
             image: 12, count: 3, current_dura: 20, max_dura: 20, grade: 2,
+            shape: 0, effect: 0,
         }).encode());
+        buffer.extend(ServerMessage::EquippedItem {
+            slot: 1,
+            item: UserItemView {
+                unique_id: 9002, item_index: 45, name: "天龙不死圣铠".into(),
+                image: 595, count: 1, current_dura: 30, max_dura: 30, grade: 5,
+                shape: 10, effect: 2,
+            },
+        }.encode());
+        buffer.extend(ServerMessage::PlayerUpdate {
+            object_id: 5, weapon: 13, weapon_effect: 0, armour: 10, wing_effect: 2,
+        }.encode());
         buffer.extend(ServerMessage::ObjectItem(ObjectItemPacket {
             object_id: 77, name: "青铜剑".into(), name_colour: -1,
             x: 300, y: 620, image: 54, grade: 2, from_monster: true,
@@ -1665,7 +1771,7 @@ mod tests {
         buffer.extend(ServerMessage::DeleteItem { unique_id: 9001, count: 3 }.encode());
 
         let frames = take_frames(&mut buffer).unwrap();
-        assert_eq!(frames.len(), 11);
+        assert_eq!(frames.len(), 13);
         assert!(matches!(
             decode_client(frames[0].0, &frames[0].1).unwrap().unwrap(),
             ClientMessage::PickUp { object_id: 77 }
@@ -1679,10 +1785,26 @@ mod tests {
                 assert_eq!(item.unique_id, 9001);
                 assert_eq!(item.name, "金创药(小)");
                 assert_eq!(item.count, 3);
+                assert_eq!((item.shape, item.effect), (0, 0));
             }
             other => panic!("GainedItem 解析错误：{other:?}"),
         }
         match decode_server(frames[7].0, &frames[7].1).unwrap().unwrap() {
+            ServerMessage::EquippedItem { slot, item } => {
+                assert_eq!(slot, 1);
+                assert_eq!(item.name, "天龙不死圣铠");
+                assert_eq!((item.shape, item.effect), (10, 2), "装备外观列应随物品下发");
+            }
+            other => panic!("EquippedItem 解析错误：{other:?}"),
+        }
+        match decode_server(frames[8].0, &frames[8].1).unwrap().unwrap() {
+            ServerMessage::PlayerUpdate { object_id, weapon, weapon_effect, armour, wing_effect } => {
+                assert_eq!((object_id, weapon, weapon_effect, armour, wing_effect),
+                    (5, 13, 0, 10, 2));
+            }
+            other => panic!("PlayerUpdate 解析错误：{other:?}"),
+        }
+        match decode_server(frames[9].0, &frames[9].1).unwrap().unwrap() {
             ServerMessage::ObjectItem(item) => {
                 assert_eq!(item.object_id, 77);
                 assert_eq!((item.x, item.y), (300, 620));
@@ -1690,7 +1812,7 @@ mod tests {
             }
             other => panic!("ObjectItem 解析错误：{other:?}"),
         }
-        match decode_server(frames[8].0, &frames[8].1).unwrap().unwrap() {
+        match decode_server(frames[10].0, &frames[10].1).unwrap().unwrap() {
             ServerMessage::NewMagic(magic) => {
                 assert_eq!(magic.spell, 31);
                 assert_eq!(magic.name, "火球术");
@@ -1698,13 +1820,32 @@ mod tests {
             other => panic!("NewMagic 解析错误：{other:?}"),
         }
         assert!(matches!(
-            decode_server(frames[9].0, &frames[9].1).unwrap().unwrap(),
+            decode_server(frames[11].0, &frames[11].1).unwrap().unwrap(),
             ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 8 }
         ));
         assert!(matches!(
-            decode_server(frames[10].0, &frames[10].1).unwrap().unwrap(),
+            decode_server(frames[12].0, &frames[12].1).unwrap().unwrap(),
             ServerMessage::DeleteItem { unique_id: 9001, count: 3 }
         ));
+    }
+
+    #[test]
+    fn object_player_carries_paperdoll_appearance() {
+        let mut buffer = ServerMessage::ObjectPlayer(ObjectPlayerPacket {
+            object_id: 12, name: "另一个玩家".into(), class_id: 2, gender: 1, level: 22,
+            x: 100, y: 200, direction: 3, hair: 2, weapon: 5, weapon_effect: 1,
+            armour: 7, wing_effect: 3,
+        }).encode();
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 1);
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::ObjectPlayer(p) => {
+                assert_eq!((p.class_id, p.gender, p.level), (2, 1, 22));
+                assert_eq!((p.hair, p.weapon, p.weapon_effect, p.armour, p.wing_effect),
+                    (2, 5, 1, 7, 3), "外观字段应随 ObjectPlayer 一起收发");
+            }
+            other => panic!("ObjectPlayer 解析错误：{other:?}"),
+        }
     }
 
     #[test]

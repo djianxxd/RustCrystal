@@ -27,6 +27,8 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {
         current_dura: item.current_dura,
         max_dura: item.max_dura,
         grade: info.grade,
+        shape: info.shape,
+        effect: info.effect,
     }).unwrap_or_else(|| UserItemView {
         unique_id: item.unique_id,
         item_index: item.item_index,
@@ -36,7 +38,59 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {
         current_dura: item.current_dura,
         max_dura: item.max_dura,
         grade: 0,
+        shape: 0,
+        effect: 0,
     })
+}
+
+/// 角色当前纸娃娃外观：`(weapon, weapon_effect, armour, wing_effect)`。
+/// 复刻 C# `UserObject.RefreshEquipmentStats`：空手 `weapon = -1`、默认 `armour = 0`；
+/// 武器槽（kind=1）取 `Shape/Effect`，衣服槽（kind=2）取 `Shape/Effect`（Effect 即翅膀外观）。
+pub fn character_looks(guard: &RuntimeState, character: &Character) -> (i16, i16, i16, u8) {
+    let mut weapon: i16 = -1;
+    let mut weapon_effect: i16 = 0;
+    let mut armour: i16 = 0;
+    let mut wing_effect: u8 = 0;
+    for item in character.equipment.iter().filter_map(|slot| slot.as_ref()) {
+        let Some(info) = guard.entities.items.get(&item.item_index) else { continue };
+        // C#：持久为 0 的装备不参与外观/属性计算。
+        if item.current_dura == 0 && info.durability > 0 {
+            continue;
+        }
+        match info.kind {
+            1 => {
+                weapon = info.shape as i16;
+                weapon_effect = info.effect as i16;
+            }
+            2 => {
+                armour = info.shape as i16;
+                wing_effect = info.effect.min(255) as u8;
+            }
+            _ => {}
+        }
+    }
+    (weapon, weapon_effect, armour, wing_effect)
+}
+
+/// 把角色当前外观广播给同地图的其他在线玩家（C# `S.PlayerUpdate`）。
+fn broadcast_looks(guard: &RuntimeState, session_id: u64, object_id: u32,
+                   looks: (i16, i16, i16, u8)) {
+    let message = ServerMessage::PlayerUpdate {
+        object_id,
+        weapon: looks.0,
+        weapon_effect: looks.1,
+        armour: looks.2,
+        wing_effect: looks.3,
+    };
+    let payload = message.encode();
+    let my_map = guard.character_map(session_id);
+    for session in guard.sessions.values() {
+        if session.id != session_id && session.stage == Stage::Game
+            && guard.character_map(session.id) == my_map
+        {
+            let _ = session.tx.send(payload.clone());
+        }
+    }
 }
 
 /// 进图时把背包、装备、金币和技能下发给客户端。
@@ -72,8 +126,9 @@ pub fn send_loadout(state: &SharedState, session_id: u64) {
         }
         for (slot, item) in character.equipment.iter().enumerate() {
             if let Some(item) = item {
-                out.push(ServerMessage::EquipResult {
-                    unique_id: item.unique_id, slot: slot as u8, success: true,
+                out.push(ServerMessage::EquippedItem {
+                    slot: slot as u8,
+                    item: item_view(&guard, item),
                 });
             }
         }
@@ -441,15 +496,17 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
     {
         let mut guard = state.lock().unwrap();
         let Some(session) = guard.sessions.get(&session_id) else { return };
-        let (account, index) = (session.account.clone(), session.char_index);
+        let (account, index, object_id) = (session.account.clone(), session.char_index, session.object_id);
         let Some(character) = account.as_ref()
             .and_then(|n| guard.accounts.get_mut(n))
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         else { return };
         let Some(pos) = character.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
+        let mut changed = false;
         if slot as usize >= character.equipment.len() {
             to_session.push(ServerMessage::Chat { message: "无效装备槽".into(), chat_type: 1 });
         } else {
+            changed = true;
             let item = character.inventory.remove(pos);
             if let Some(old) = character.equipment[slot as usize].take() {
                 character.inventory.push(old);
@@ -459,11 +516,22 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
             to_session.push(ServerMessage::Chat { message: "装备成功".into(), chat_type: 1 });
         }
         guard.save();
+        let looks = if changed {
+            account.as_ref()
+                .and_then(|n| guard.accounts.get(n))
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+                .map(|c| character_looks(&guard, c))
+        } else {
+            None
+        };
         if let Some(character) = account.as_ref()
             .and_then(|n| guard.accounts.get(n))
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
         {
             to_session.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
+        }
+        if let Some(looks) = looks {
+            broadcast_looks(&guard, session_id, object_id, looks);
         }
     }
     deliver(&state, session_id, to_session);
@@ -475,25 +543,38 @@ pub fn remove_item(state: &SharedState, session_id: u64, slot: u8) {
     {
         let mut guard = state.lock().unwrap();
         let Some(session) = guard.sessions.get(&session_id) else { return };
-        let (account, index) = (session.account.clone(), session.char_index);
+        let (account, index, object_id) = (session.account.clone(), session.char_index, session.object_id);
         let Some(character) = account.as_ref()
             .and_then(|n| guard.accounts.get_mut(n))
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         else { return };
+        let mut changed = false;
         if slot as usize >= character.equipment.len() || character.equipment[slot as usize].is_none() {
             to_session.push(ServerMessage::Chat { message: "该槽位没有装备".into(), chat_type: 1 });
         } else {
+            changed = true;
             let item = character.equipment[slot as usize].take().unwrap();
             character.inventory.push(item);
             to_session.push(ServerMessage::EquipResult { unique_id: 0, slot, success: false });
             to_session.push(ServerMessage::Chat { message: "已卸下装备".into(), chat_type: 1 });
         }
         guard.save();
+        let looks = if changed {
+            account.as_ref()
+                .and_then(|n| guard.accounts.get(n))
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+                .map(|c| character_looks(&guard, c))
+        } else {
+            None
+        };
         if let Some(character) = account.as_ref()
             .and_then(|n| guard.accounts.get(n))
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
         {
             to_session.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
+        }
+        if let Some(looks) = looks {
+            broadcast_looks(&guard, session_id, object_id, looks);
         }
     }
     deliver(&state, session_id, to_session);
@@ -985,5 +1066,55 @@ fn deliver(state: &SharedState, session_id: u64, messages: Vec<ServerMessage>) {
         if let Some(session) = guard.sessions.get(&session_id) {
             for message in messages { let _ = session.tx.send(message.encode()); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    fn test_state() -> Arc<Mutex<RuntimeState>> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-looks-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        Arc::new(Mutex::new(RuntimeState::new(&root, accounts, true)))
+    }
+
+    fn character_with(equipment: Vec<Option<CharacterItem>>) -> Character {
+        Character {
+            index: 1, name: "外观测试".into(), gender: 1, class_id: 0, level: 20,
+            x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
+            inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn looks_follow_equipped_weapon_and_armour() {
+        let state = test_state();
+        let guard = state.lock().unwrap();
+        // 空装备：空手(-1)、默认布衣外观 0、无特效。
+        assert_eq!(character_looks(&guard, &character_with(vec![None; 14])), (-1, 0, 0, 0));
+        // 祈祷之刃（id 1，Shape 13）+ 天龙不死圣铠（id 45，Shape 10，Effect 2）。
+        let mut equipment = vec![None; 14];
+        equipment[0] = Some(CharacterItem {
+            unique_id: 1, item_index: 1, count: 1, current_dura: 10, max_dura: 10,
+        });
+        equipment[1] = Some(CharacterItem {
+            unique_id: 2, item_index: 45, count: 1, current_dura: 30, max_dura: 30,
+        });
+        assert_eq!(character_looks(&guard, &character_with(equipment.clone())), (13, 0, 10, 2));
+        // 持久归零的装备不再参与外观（C# RefreshEquipmentStats 的 `CurrentDura == 0` 跳过）。
+        equipment[1].as_mut().unwrap().current_dura = 0;
+        assert_eq!(character_looks(&guard, &character_with(equipment)), (13, 0, 0, 0));
+        // item_view 带上 shape/effect 供客户端纸娃娃使用。
+        let view = item_view(&guard, &CharacterItem {
+            unique_id: 2, item_index: 45, count: 1, current_dura: 30, max_dura: 30,
+        });
+        assert_eq!((view.shape, view.effect), (10, 2));
+        drop(guard);
+        let _ = std::fs::remove_file(PathBuf::from("target").join("rustcrystal-test-looks-accounts.txt"));
     }
 }

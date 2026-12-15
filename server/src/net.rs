@@ -530,7 +530,7 @@ fn enter_game(
         Ok(grid) => grid,
         Err(e) => {
             push_log(logs, format!("[地图] {map_name}.map 加载失败：{e}"));
-            let fallback = MapGrid { width: 1, height: 1, walkable: vec![true] };
+            let fallback = MapGrid { width: 1, height: 1, walkable: vec![true], cells: vec![Default::default()] };
             fallback
         }
     });
@@ -603,6 +603,10 @@ fn enter_game(
     }));
     send(state, session_id, ServerMessage::UserLocation { x, y, direction: character.direction });
 
+    let (weapon, weapon_effect, armour, wing_effect) = {
+        let guard = state.lock().unwrap();
+        crate::items::character_looks(&guard, &character)
+    };
     let my_packet = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
         object_id,
         name: character.name.clone(),
@@ -612,6 +616,11 @@ fn enter_game(
         x,
         y,
         direction: character.direction,
+        hair: 0,
+        weapon,
+        weapon_effect,
+        armour,
+        wing_effect,
     });
     broadcast_game(state, vec![my_packet.clone()], Some(session_id));
     let others = {
@@ -625,6 +634,8 @@ fn enter_game(
             let account = session.account.as_ref()?;
             let char = guard.accounts.get(account)?
                 .characters.iter().find(|c| Some(c.index) == session.char_index)?;
+            let (weapon, weapon_effect, armour, wing_effect) =
+                crate::items::character_looks(&guard, char);
             Some(ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
                 object_id: session.object_id,
                 name: char.name.clone(),
@@ -634,6 +645,11 @@ fn enter_game(
                 x: char.x,
                 y: char.y,
                 direction: char.direction,
+                hair: 0,
+                weapon,
+                weapon_effect,
+                armour,
+                wing_effect,
             }))
         }).collect();
         result
@@ -717,6 +733,8 @@ pub fn teleport_player(
         let Some(character) = guard.accounts.get(&account_name)
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == session.char_index))
         else { return false };
+        let (weapon, weapon_effect, armour, wing_effect) =
+            crate::items::character_looks(&guard, character);
         (character.map.clone(), session.object_id, account_name, session.char_index,
          rustcrystal_common::protocol::ObjectPlayerPacket {
              object_id: session.object_id,
@@ -727,6 +745,11 @@ pub fn teleport_player(
              x,
              y,
              direction: character.direction,
+             hair: 0,
+             weapon,
+             weapon_effect,
+             armour,
+             wing_effect,
          },
          character.name.clone())
     };
@@ -811,23 +834,34 @@ pub fn teleport_player(
             send_now(&mut guard, session_id, message);
         }
 
-        let others: Vec<(u64, u32, String, u8, u16, u8, i32, i32)> = guard.sessions.values()
+        let others: Vec<(u64, u32, String, u8, u16, u8, i32, i32, i16, i16, i16, u8)> = guard.sessions.values()
             .filter(|s| s.id != session_id && s.stage == Stage::Game
                 && guard.character_map(s.id).as_deref() == Some(map.file.as_str()))
             .filter_map(|s| {
                 let c = guard.accounts.get(s.account.as_ref()?)?
                     .characters.iter().find(|c| Some(c.index) == s.char_index)?;
-                Some((s.id, s.object_id, c.name.clone(), c.gender, c.level, c.class_id, c.x, c.y))
+                let (weapon, weapon_effect, armour, wing_effect) =
+                    crate::items::character_looks(&guard, c);
+                Some((s.id, s.object_id, c.name.clone(), c.gender, c.level, c.class_id,
+                      c.x, c.y, weapon, weapon_effect, armour, wing_effect))
             }).collect();
-        for (sid, oid, name, gender, level, class_id, ox, oy) in others {
+        let my_looks = guard.accounts.get(&account)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+            .map(|c| crate::items::character_looks(&guard, c))
+            .unwrap_or((-1, 0, 0, 0));
+        for (sid, oid, name, gender, level, class_id, ox, oy,
+             weapon, weapon_effect, armour, wing_effect) in others {
             send_now(&mut guard, session_id, ServerMessage::ObjectPlayer(
                 rustcrystal_common::protocol::ObjectPlayerPacket {
                     object_id: oid, name, class_id, gender, level, x: ox, y: oy, direction: 0,
+                    hair: 0, weapon, weapon_effect, armour, wing_effect,
                 }
             ));
             let mine = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
                 object_id, name: player_name.clone(), class_id: player_class,
                 gender: player_gender, level: player_level, x: tx, y: ty, direction,
+                hair: 0, weapon: my_looks.0, weapon_effect: my_looks.1,
+                armour: my_looks.2, wing_effect: my_looks.3,
             });
             if let Some(session) = guard.sessions.get(&sid) {
                 let _ = session.tx.send(mine.encode());
@@ -985,6 +1019,10 @@ mod tests {
 
     #[test]
     fn login_select_enter_game_flow() {
+        fn direction_to(dx: i32, dy: i32) -> u8 {
+            if dx > 0 { 2 } else if dx < 0 { 6 } else if dy > 0 { 4 } else { 0 }
+        }
+
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
             .join("Crystal").join("Build").join("Server").join("Release");
         let accounts = PathBuf::from("target").join("rustcrystal-test-accounts.txt");
@@ -1067,6 +1105,8 @@ mod tests {
                 | ServerMessage::GainedItem(_)
                 | ServerMessage::NewMagic(_)
                 | ServerMessage::EquipResult { .. }
+                | ServerMessage::EquippedItem { .. }
+                | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::ObjectItem(_)
                 | ServerMessage::GainGold { .. }
@@ -1082,22 +1122,37 @@ mod tests {
         assert!(monster_count > 0, "地图应刷出怪物");
         assert!(npc_count > 0, "地图应刷出 NPC");
 
-        // 把角色挪到怪物旁边，验证攻击 → 受击 → 伤害数字链路。
-        let (teleport_x, teleport_y) = {
+        // 把角色挪到怪物旁边，并保证下一步有可走格，验证攻击 → 受击 → 移动链路。
+        let (teleport_x, teleport_y, attack_direction, walk_direction, walk_x, walk_y) = {
             let mut guard = state.lock().unwrap();
-            let (mx, my) = guard.world.monsters.values().next().map(|m| (m.x, m.y)).unwrap();
-            let account = Some("rusttest".to_string());
-            if let Some(account) = account {
-                if let Some(character) = guard.accounts.get_mut(&account)
-                    .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
-                {
-                    character.x = mx + 1;
-                    character.y = my;
+            let grid = guard.grid.clone().expect("地图网格应已加载");
+            let around: [(u8, i32, i32); 4] = [(2, 1, 0), (6, -1, 0), (4, 0, 1), (0, 0, -1)];
+            let mut chosen = None;
+            for monster in guard.world.monsters.values() {
+                for (_dir, dx, dy) in around {
+                    let (px, py) = (monster.x + dx, monster.y + dy);
+                    if !grid.is_walkable(px, py) { continue; }
+                    for (wdir, wdx, wdy) in around {
+                        let (wx, wy) = (px + wdx, py + wdy);
+                        if grid.is_walkable(wx, wy) {
+                            chosen = Some((px, py, direction_to(-dx, -dy), wdir, wx, wy));
+                            break;
+                        }
+                    }
+                    if chosen.is_some() { break; }
                 }
+                if chosen.is_some() { break; }
             }
-            (mx + 1, my)
+            let (px, py, adir, wdir, wx, wy) = chosen.expect("找不到可攻击且可移动的位置");
+            if let Some(character) = guard.accounts.get_mut("rusttest")
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
+            {
+                character.x = px;
+                character.y = py;
+            }
+            (px, py, adir, wdir, wx, wy)
         };
-        peer.send(ClientMessage::Attack { direction: 6, spell: 0 });
+        peer.send(ClientMessage::Attack { direction: attack_direction, spell: 0 });
         let mut hit = false;
         for _ in 0..40 {
             match peer.recv() {
@@ -1125,13 +1180,13 @@ mod tests {
         }
         assert!(hit, "攻击应产生伤害或经验包");
 
-        peer.send(ClientMessage::Walk { direction: 2 });
+        peer.send(ClientMessage::Walk { direction: walk_direction });
         let mut walked = false;
         for _ in 0..40 {
             match peer.recv() {
                 ServerMessage::UserLocation { x: nx, y: ny, .. } => {
-                    assert!(nx >= teleport_x && ny == teleport_y,
-                        "向右走应改变 X：({teleport_x}, {teleport_y}) -> ({nx}, {ny})");
+                    assert_eq!((nx, ny), (walk_x, walk_y),
+                        "移动应到达可走格：({teleport_x}, {teleport_y}) -> ({walk_x}, {walk_y})，实际 ({nx}, {ny})");
                     walked = true;
                     break;
                 }
@@ -1231,14 +1286,18 @@ mod tests {
         assert!(matches!(peer.recv(), ServerMessage::UserLocation { .. }));
 
         // 读取进图后的 loadout：应有初始物品与技能。
-        let (mut gained, mut magics, mut _equips) = (0, 0, 0);
+        let (mut gained, mut magics, mut equips) = (0, 0, 0);
         let mut done = false;
         for _ in 0..300 {
             match peer.recv() {
                 ServerMessage::GainedItem(_) => gained += 1,
                 ServerMessage::NewMagic(_) => magics += 1,
-                ServerMessage::EquipResult { .. } => _equips += 1,
-                ServerMessage::NewItemInfo(_) | ServerMessage::CharacterStats(_)
+                ServerMessage::EquipResult { .. } | ServerMessage::EquippedItem { .. } => {
+                    equips += 1;
+                    assert!(equips <= 14, "装备槽最多 14 个");
+                }
+                ServerMessage::PlayerUpdate { .. }
+                | ServerMessage::NewItemInfo(_) | ServerMessage::CharacterStats(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
                 ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
@@ -1251,6 +1310,7 @@ mod tests {
         }
         assert!(gained >= 2, "新角色应有初始消耗品，实际 {gained}");
         assert!(magics >= 1, "新角色应学会初始技能，实际 {magics}");
+        assert!(equips >= 1, "新角色应下发已穿戴的初始武器，实际 {equips}");
 
         // 清空怪物，避免 AI 包干扰后续断言。
         {
@@ -1390,6 +1450,7 @@ mod tests {
                 }
                 ServerMessage::NewItemInfo(_) | ServerMessage::GainedItem(_)
                 | ServerMessage::NewMagic(_) | ServerMessage::EquipResult { .. }
+                | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
@@ -1573,6 +1634,7 @@ mod tests {
             match peer.recv() {
                 ServerMessage::CharacterStats(_) => { stats_after_unequip = true; break; }
                 ServerMessage::EquipResult { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::PlayerUpdate { .. } | ServerMessage::EquippedItem { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }

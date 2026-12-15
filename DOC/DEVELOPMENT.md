@@ -3,8 +3,9 @@
 ## 环境
 
 - Rust 稳定版，edition 2021。
-- 依赖见各 crate 的 `Cargo.toml`：`rusqlite`（bundled）、`eframe`/`egui` 0.31.1。
-- 中文字体依赖系统 `msyh.ttc`（由 `common/src/ui.rs` 加载）。
+- 依赖见各 crate 的 `Cargo.toml`：`rusqlite`（bundled）、`eframe`/`egui` 0.31.1（服务端管理窗口与 common UI）、`sdl3` 0.23.0（`unsafe_textures`）、`ab_glyph`、`flate2`。
+- 服务端中文字体依赖系统 `msyh.ttc`（`common/src/ui.rs`）；SDL3 客户端使用发布目录的 `Fonts/simhei.ttf`，缺失时回退到 `C:/Windows/Fonts/simhei.ttf`。
+- Windows MSVC 下客户端链接 `client/native/SDL3.lib`，运行时需要 `SDL3.dll`。
 
 ## 构建与验证
 
@@ -13,7 +14,15 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 16 项测试全部通过。
+当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 41 项测试全部通过（client 19、common 17、server 5）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+
+生成分离发布目录：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
+```
+
+产物为 `dist/client`（exe、SDL3.dll、原版 Data/Fonts/Map/Sound，其中 `Data/Map/WemadeMir2` 图块库取自完整数据目录）与 `dist/server`（exe）。
 
 ## 开发路线（已完成）
 
@@ -22,6 +31,11 @@ cargo test  --workspace -- --nocapture
 3. 技能、装备与物品掉落
 4. 技能 / 装备 / 掉落的专属效果
 5. NPC 脚本引擎与多地图切换
+6. SDL3 客户端与原版资源：登录/注册/选人动画、客户端/服务端发布目录分离
+7. 登录/选人/创建人物动画与按钮：登录背景/开门动画、选人原版背景与职业性别动画、创建人物对话框与按钮原版帧
+8. 游戏内地图接入原版图块渲染：`MapCell` 解析、WemadeMir2 地图图库按槽位加载、48×32 地面/中层/前景/动画层绘制与坐标反算
+9. 游戏内实体接入原版帧动画：`.Lib` v3 内嵌帧表解析、怪物「外观」枚举名还原数值、NPC/怪物/尸体/地面物品与金币用原版图库绘制（动作/方向/行走插值/死亡动画），以及怪物攻击/受击/行走状态同步
+10. 玩家纸娃娃：自己与其他玩家按职业/性别/发型/装备叠画原版分层与 `FrameSet.Player` 动作动画；服务端在 `ObjectPlayer` 下发真实外观，穿脱装备/拾取时广播 `PlayerUpdate`，进图同步完整装备槽物品视图
 
 每阶段都遵循“协议 → 数据 → 服务端 → 客户端 → 测试”的纵切顺序，并通过真实 TCP 端到端测试验证。
 
@@ -32,10 +46,25 @@ cargo test  --workspace -- --nocapture
 - **Windows nonblocking**：`TcpListener::try_clone()` 不继承 nonblocking，监听线程内需再次 `set_nonblocking(true)`，否则 `stop()` 的 `join()` 会卡住。
 - **Rust 借用冲突**：涉及 `guard.accounts` 与 `guard.world` 的逻辑统一采用“先计算快照、后写入”的模式，必要时提前 clone。
 - **端到端测试收包**：进图会收到大量世界包，新增包类型的接收循环必须容忍所有可能穿插的包（`NewItemInfo`、`GainedItem`、`NewMagic`、`EquipResult`、`ObjectItem`、`MagicCast`、`ObjectMagic`、`GainExperience`、`CharacterStats` 等），并把循环上限设得足够大。
+- **SDL3 纹理缓存**：启用 `unsafe_textures` 后 `Texture` 无生命周期；`gfx.rs` 用 `Rc<Texture>` 共享缓存纹理，且 `Resources` 字段顺序保证纹理先于 `TextureCreator` 释放。
+- **SDL3 API 差异**：`Keycode`/`MouseButton` 从各自模块导入；数字键是 `_1`~`_8`；矩形点命中用 `contains_point`；文本输入开关是 `video.text_input().start/stop(canvas.window())`。
+- **Lib 图库**：`.Lib` 帧是 GZip 压缩的 BGRA（A8R8G8B8），需转 RGBA；`frame_offset()` 会移动文件游标，因此必须取得 `&mut MLibrary`。帧数上限为 50 万（`Tiles.Lib` 有 155305 帧）。
+- **地图图库数据源**：`Crystal/Build/Client/Release/Data/Map/WemadeMir2` 下的 `Objects*.Lib.partial` / `Tiles.Lib.partial` 是微端渐进下载留下的**稀疏文件**（大量帧仍是空洞，读出来是 0 宽高）；渲染完整地图要用 `Crystal/Build/ClientData/Data/Map/WemadeMir2` 或 `Crystal/Build/Client/Debug/Data/Map/WemadeMir2`（完整 1.1G）。`build-dist.ps1` 会自动优先选完整目录。`MLibrary::open_path()` 会回退打开 `.partial` 后缀。
+- **地图渲染与 C# 对齐**：格子按 `x` 外层、`y` 内层顺序读取并按 `y * width + x` 存储；`Back` 只在偶数 `(x, y)` 格画 96×64 地面图；对象层前景图按 `drawY_obj - h` 底部对齐，`blend`（`anim & 0x80`）与 `fileIndex` 14/27/100..198 的 `y - 3*32` 规则同 C#；`MapLibs` 槽位 3..28 对应 `Objects2..Objects27`，超出映射（如 251）忽略；帧索引越界或空帧由 `map_image()` 返回 `None` 跳过。
+- **离屏截图**：`canvas.present()` 之后 backbuffer 内容会失效，测试里要先调用不提交的 `draw_game_frame()` 再用 `canvas.read_pixels(None)` 读像素。
+- **怪物「外观」是枚举名**：`GameData.db` 的 `Monsters."外观"` 列是 TEXT（如 `"Guard"`、`"Oma"`），不是数字；`data.rs::db_monster_image()` 通过 `common/src/monster.rs`（从 `Shared/Enums.cs` 的 `Monster` 枚举生成的 505 项名字→数值表）还原成 C# `(ushort)BaseImage`，否则全部怪物都会变成 `image=0`。
+- **实体图库命名**：`Monster/{image:03}.Lib`（0..509）、`NPC/{image:02}.Lib`（<1000）与 `Flag/{image-1000:02}.Lib`（1000..1100）、`DNItems.Lib`（地面物品与金币）；特殊怪物走 `Dragon`（900 EvilMir / 902 DragonStatue）、`Monster/247`（903..905 HellBomb）、`Siege/{image-940:02}`（940..944）、`Gate/{image-950:02}`（950..964）、`Pet/{image-10000:02}`（10000..10014），901 EvilMirBody 不画本体。
+- **`.Lib` v3 内嵌帧表**：`frameSeek` 处为 `i32 frameCount` + 每项 `u8 action` + `Frame`（8 个 `i32` + `reverse` + `blend`），对应 C# `Frame`；`DrawFrame = start + (count + skip) * dir + frameIndex`。有自带帧表的库动作缺失时只能退回该库的 `Standing`，不要混用 `DefaultMonster` 帧号（会越界/错帧）；无帧表的库才用 `DefaultNPC` / `DefaultMonster` 兜底。`DragonStatue/CaveStatue/HellBomb` 使用 C# 写死的 `FrameSet`（见 `special_monster_frame()`）。
+- **实体坐标**：实体 `DrawLocation`（`world_to_object_screen`）比地面层坐标多一个 `offX`，帧再叠加库内锚点 `(X, Y)`；地面物品用 `true_size()`（非透明包围盒，对应 C# `MImage.GetTrueSize`）在 48×32 格内居中，金币帧按金额分档 112..116（`gold_item_frame()`）。
+- **死亡动画**：服务端 `ObjectDied` 后紧跟 `ObjectRemove`，客户端在 `ObjectDied` 时把怪物移入 `GameState.corpses` 播放 `Die`→`Dead` 帧，`tick_animation_at()` 超时清理；否则死亡动画一帧都看不到。
+- **借用冲突**：SDL3 绘制方法持 `&mut self`，遍历 `self.game` 集合时要先 clone 快照再绘制；实体动画计算若需读图库帧表，用自由函数显式接收 `&mut Resources`，与 `self.game` 的不可变借用分属不同字段。
+- **玩家纸娃娃分层**：`FrameSet.Player` 帧表硬编码在客户端（`PLAYER_FRAMES`），帧号 = `start + (count + skip) * dir + frameIndex`；图库命名与 C# `PlayerObject.SetLibraries` 对齐——衣服 `CArmour/{armour:02}`（刺客/弓手 `altAnim` 时 `AArmour`/`ARArmour`）、头发 `CHair/AHair/ARHair/{hair:02}`（<9，>8 不画）、武器 `CWeapon/{weapon:02}`（<79）、刺客职业武器 `AWeapon/{i:02} R` + `AWeapon/{i:02} L`（Index = Weapon-100）、弓手职业武器 `ARWeapon/{i:02}`（Index = Weapon-200，`altAnim` 时 `ARWeapon/{i:02} S`）、武器发光 `CWeaponEffect/{effect:02}`（1..66，Add 混合 0.4）、翅膀 `CHumEffect/{wing-1:02}`（WingEffect 1..99，自己不带翅膀）。绘制顺序同 C# `PlayerObject.Draw`：朝左/上类方向先画武器1再画身体，朝右/下类方向先画身体头/翼、最后画武器；女性身体/头发/武器/翅膀帧偏移分别为 808/416/840，刺客 `altAnim` 512/512/544，弓手 `altAnim` 352/352/352。
+- **外观数据链路**：`GameData.db` 的 Items `"外观"`/`"效果"` 列分别进入 `ItemInfo::shape/effect` 与 `UserItemView`；服务端 `character_looks()` 从装备槽（0 武器、1 衣服）计算 `(weapon, weapon_effect, armour, wing_effect)`，持久归零且模板持久 >0 的损坏装备不参与外观，空手 `weapon=-1`；进图 `ObjectPlayer` 与 `EquippedItem` 携带该外观，穿脱装备变更时向同图其他玩家广播 `PlayerUpdate`。
+- **客户端动画同步**：`ObjectAttack`/`ObjectStruck`/`ObjectDied` 同时驱动其他玩家与自己的 `AnimState`（攻击/受击等一次性动作播完回 Standing，死亡停留 Dead），`ObjectWalk`/`ObjectRun` 按 6 帧 × 100ms 在起止格间线性插值，`UserLocation` 移动 1 格/2 格分别播 Walking/Running，传送/复活直接复位。
 
 ## 当前边界与后续方向
 
-- 客户端对象用色块绘制，未接入原版美术/动画/音效。
+- 登录、选人与游戏内地图（地面/中层/前景图块）、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的原版纸娃娃均已使用 `.Lib` 帧与动画；音效尚未接入，骑乘/垂钓/弓箭专属动作段（`FrameSet.Player` 其余条目）尚未接入；刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
 - 召唤兽是简化 Monster 对象，无独立技能；装备特效靠名称关键词与属性列。
 - NPC 脚本仅覆盖常见对话/条件/动作子集，未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。
 - 多地图用活动世界切换实现，单线程事件下可保持状态；若要并发需要按地图拆分锁。
