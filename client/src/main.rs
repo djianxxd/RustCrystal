@@ -37,6 +37,9 @@ const SCREEN_H: u32 = 768;
 const CELL_W: i32 = 48;
 const CELL_H: i32 = 32;
 
+/// 行走/奔跑单步动画时长（C# `FrameSet.Player` 行走/奔跑均为 6 帧 × 100ms）。
+const MOVE_STEP_MS: u64 = 600;
+
 // C# `MirAction` 枚举数值（怪物/NPC `.Lib` 内嵌帧表按此索引动作）。
 const ACT_STANDING: u8 = 0;
 const ACT_WALKING: u8 = 1;
@@ -357,6 +360,14 @@ struct App {
     focus: InputFocus,
     mouse: (f32, f32),
     mouse_down: bool,
+    /// 鼠标左/右键按住状态（左=走，右=跑，8 方向）。
+    mouse_left: bool,
+    mouse_right: bool,
+    /// 按下时命中的是界面/交互实体，松开前不触发按住移动。
+    left_ui_block: bool,
+    right_ui_block: bool,
+    /// 下一次可发送 Walk/Run 的最早时间（按 600ms 单步节奏节流）。
+    next_move_at: Instant,
     quit_requested: bool,
     login_frame: usize,
     login_frame_at: Instant,
@@ -393,6 +404,9 @@ impl App {
             last_click: None,
             game: GameState::default(), net: None, gfx,
             focus: InputFocus::LoginAccount, mouse: (0.0, 0.0), mouse_down: false,
+            mouse_left: false, mouse_right: false,
+            left_ui_block: false, right_ui_block: false,
+            next_move_at: Instant::now(),
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
             select_frame: 0, select_frame_at: Instant::now(),
@@ -990,10 +1004,6 @@ impl App {
                     _ => {}
                 }
             }
-            Keycode::Up | Keycode::W => self.move_player(0),
-            Keycode::Right | Keycode::D => self.move_player(2),
-            Keycode::Down | Keycode::S => self.move_player(4),
-            Keycode::Left | Keycode::A => self.move_player(6),
             // 空格只在游戏画面生效，避免在输入框里打空格触发攻击。
             Keycode::Space if self.screen == Screen::Game => {
                 self.send(ClientMessage::Attack { direction: self.game.direction, spell: 0 });
@@ -1013,10 +1023,53 @@ impl App {
         }
     }
 
-    fn move_player(&mut self, direction: u8) {
+    /// 鼠标按住移动（原版 `GameScene.CheckInput`）：左键按住走 1 格、右键按住跑 2 格，
+    /// 光标相对人物的 8 方向决定朝向；单步间隔 600ms 与行走/奔跑动画对齐。
+    fn update_mouse_movement(&mut self, now: Instant) {
         if self.screen != Screen::Game { return; }
-        self.game.direction = direction;
-        self.send(ClientMessage::Walk { direction });
+        if self.focus == InputFocus::Chat || self.game.npc_dialog.is_some() { return; }
+        if self.mouse_over_ui(self.mouse.0 as i32, self.mouse.1 as i32) { return; }
+        let run = if self.mouse_right && !self.right_ui_block {
+            true
+        } else if self.mouse_left && !self.left_ui_block {
+            false
+        } else {
+            return;
+        };
+        let Some(direction) = mouse_move_direction(self.mouse) else { return; };
+        // 攻击/施法/受击等一次性动作播完前不能移动；行走/奔跑不锁步，
+        // 由 next_move_at 的 600ms 节拍在上一段动画末尾发送下一步以保持连续。
+        if self.self_action_busy(now) { return; }
+        if now >= self.next_move_at {
+            self.game.direction = direction;
+            self.next_move_at = now + Duration::from_millis(MOVE_STEP_MS);
+            self.send(if run {
+                ClientMessage::Run { direction }
+            } else {
+                ClientMessage::Walk { direction }
+            });
+        } else if !self.self_move_anim_playing(now) && direction != self.game.direction {
+            // 静止/被墙挡住时允许原地转向；移动动画期间保持当前朝向，避免滑步时朝向错乱。
+            self.game.direction = direction;
+            self.send(ClientMessage::Turn { direction });
+        }
+    }
+
+    /// 自己是否正在播放会锁定移动的一次性动作（攻击、施法、受击等；行走/奔跑不算）。
+    fn self_action_busy(&self, now: Instant) -> bool {
+        let Some(anim) = self.game.self_anim else { return false; };
+        if matches!(anim.action, ACT_WALKING | ACT_RUNNING) { return false; }
+        let duration = player_frame_def(anim.action)
+            .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
+            .unwrap_or(MOVE_STEP_MS);
+        now.saturating_duration_since(anim.at).as_millis() < duration as u128
+    }
+
+    /// 自己的行走/奔跑动画是否仍在播放中（600ms：6 帧 × 100ms）。
+    fn self_move_anim_playing(&self, now: Instant) -> bool {
+        let Some(anim) = self.game.self_anim else { return false; };
+        matches!(anim.action, ACT_WALKING | ACT_RUNNING)
+            && now.saturating_duration_since(anim.at).as_millis() < MOVE_STEP_MS as u128
     }
 
     fn cast_slot(&mut self, slot: usize) {
@@ -1051,7 +1104,7 @@ impl App {
         match self.screen {
             Screen::Login => self.login_click(x, y),
             Screen::Select => self.select_click(x, y),
-            Screen::Game => self.game_click_btn(x, y, 0, false),
+            Screen::Game => { self.game_click_btn(x, y, 0, false); }
         }
     }
 }
@@ -2036,6 +2089,43 @@ fn screen_to_cell_pos(ref_x: i32, ref_y: i32, px: i32, py: i32) -> (i32, i32) {
     ((px + off_x).div_euclid(CELL_W) - off_x + ref_x, py.div_euclid(CELL_H) - off_y + ref_y)
 }
 
+/// 格子行列差 → MirDirection（0 上 / 1 右上 / 2 右 / 3 右下 / 4 下 / 5 左下 / 6 左 / 7 左上）。
+fn direction_from_cell_delta(dx: i32, dy: i32) -> Option<u8> {
+    if dx == 0 && dy == 0 { return None; }
+    Some(if dx > 0 {
+        if dy > 0 { 3 } else if dy < 0 { 1 } else { 2 }
+    } else if dx < 0 {
+        if dy > 0 { 5 } else if dy < 0 { 7 } else { 6 }
+    } else if dy > 0 {
+        4
+    } else {
+        0
+    })
+}
+
+/// 光标相对人物的 8 方向（对应 C# `GameScene.MouseDirection`）：
+/// 光标在人物 2 格范围内按所在格方向判定；更远则按相对人物屏幕中心的方位角 45° 分扇区。
+fn mouse_move_direction(mouse: (f32, f32)) -> Option<u8> {
+    let (off_x, off_y) = cell_view_offset();
+    let cell_x = (mouse.0.max(0.0) as i32).div_euclid(CELL_W);
+    let cell_y = (mouse.1.max(0.0) as i32).div_euclid(CELL_H);
+    let dx = cell_x - off_x;
+    let dy = cell_y - off_y;
+    if dx.abs().max(dy.abs()) <= 2 {
+        return direction_from_cell_delta(dx, dy);
+    }
+    let cx = off_x as f32 * CELL_W as f32 + CELL_W as f32 / 2.0;
+    let cy = off_y as f32 * CELL_H as f32 + CELL_H as f32 / 2.0;
+    let vx = mouse.0 - cx;
+    let vy = mouse.1 - cy;
+    if vx == 0.0 && vy == 0.0 { return None; }
+    // 以正上方为 0°、顺时针递增，再加半扇区做四舍五入。
+    let mut angle = vx.atan2(-vy).to_degrees();
+    if angle < 0.0 { angle += 360.0; }
+    angle = (angle + 22.5) % 360.0;
+    Some(((angle / 45.0).floor() as i32).clamp(0, 7) as u8)
+}
+
 // ---------------------------------------------------------------------------
 // 实体帧动画（NPC / 怪物 / 尸体 / 地面物品）
 // ---------------------------------------------------------------------------
@@ -2393,6 +2483,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => {
                     app.mouse = (x, y);
                     app.mouse_down = true;
+                    app.mouse_left = true;
                     if app.screen == Screen::Game {
                         let (ix, iy) = (x as i32, y as i32);
                         let now = Instant::now();
@@ -2401,18 +2492,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 && (lx - ix).abs() <= 4 && (ly - iy).abs() <= 4
                         }).unwrap_or(false);
                         app.last_click = if double { None } else { Some((now, ix, iy)) };
-                        app.game_click_btn(x, y, 0, double);
+                        let consumed = app.game_click_btn(x, y, 0, double);
+                        app.left_ui_block = consumed;
+                        if !consumed {
+                            app.focus = InputFocus::None;
+                            app.next_move_at = now;
+                        }
                     } else {
                         app.last_click = None;
+                        app.left_ui_block = true;
                         app.on_click(x, y);
                     }
                 }
                 Event::MouseButtonDown { mouse_btn: MouseButton::Right, x, y, .. } => {
                     app.mouse = (x, y);
-                    if app.screen == Screen::Game { app.game_click_btn(x, y, 2, false); }
+                    app.mouse_right = true;
+                    if app.screen == Screen::Game {
+                        let consumed = app.game_click_btn(x, y, 2, false);
+                        app.right_ui_block = consumed;
+                        if !consumed {
+                            app.focus = InputFocus::None;
+                            app.next_move_at = Instant::now();
+                        }
+                    } else {
+                        app.right_ui_block = true;
+                    }
                 }
-                Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } => app.mouse_down = false,
-                Event::MouseButtonUp { mouse_btn: MouseButton::Right, .. } => app.mouse_down = false,
+                Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } => {
+                    app.mouse_down = false;
+                    app.mouse_left = false;
+                    app.left_ui_block = false;
+                }
+                Event::MouseButtonUp { mouse_btn: MouseButton::Right, .. } => {
+                    app.mouse_right = false;
+                    app.right_ui_block = false;
+                }
                 Event::MouseWheel { y, .. } => {
                     if app.screen == Screen::Game {
                         app.scroll_chat(if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 });
@@ -2432,6 +2546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         app.pump_network();
+        app.update_mouse_movement(Instant::now());
         app.tick_animation();
         match app.screen {
             Screen::Login => app.draw_login(&mut canvas),

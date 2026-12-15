@@ -985,7 +985,51 @@ impl App {
     // 游戏内点击
     // -----------------------------------------------------------------------
 
-    pub(crate) fn game_click_btn(&mut self, x: f32, y: f32, button: u8, double: bool) {
+    /// 光标是否落在当前打开的任何界面控件上（含技能栏、面板、聊天框、小地图、主界面栏）。
+    /// 用于按住鼠标移动时判断“鼠标在界面还是地图上”，与原版 `MouseControl` 语义一致。
+    pub(crate) fn mouse_over_ui(&self, ix: i32, iy: i32) -> bool {
+        if iy >= MAIN_Y { return true; }
+        let size = self.chat_size;
+        if in_rect(ix, iy, CHAT_X, chat_bar_y(size), 632, 16) { return true; }
+        if in_rect(ix, iy, CHAT_X, chat_top_y(size), 632, chat_height(size)) { return true; }
+        if in_rect(ix, iy, MINIMAP_X, 0, 128, 154) { return true; }
+        if in_rect(ix, iy, MINIMAP_X + 86 + 20, 154, 20, 19) { return true; }
+        if in_rect(ix, iy, W - 170, 0, 44, 34) { return true; }
+        if self.show_buffs_expanded
+            && in_rect(ix, iy, W - 170, 36, 150, self.game.buffs.len() as i32 * 14 + 8)
+        {
+            return true;
+        }
+        // 两栏技能栏（固定在左上角 0..432 × 0..28）。
+        if in_rect(ix, iy, 0, 0, 432, 28) { return true; }
+        if self.show_character && in_rect(ix, iy, CHAR_X, CHAR_Y, 264, 378) { return true; }
+        if self.show_bag && in_rect(ix, iy, 0, 0, 316, 236) { return true; }
+        if self.show_belt {
+            let over_belt = if self.belt_flipped {
+                in_rect(ix, iy, 0, 200, 40, 241)
+            } else {
+                in_rect(ix, iy, BELT_X, belt_top_y(size), 240, 38)
+            };
+            if over_belt { return true; }
+        }
+        false
+    }
+
+    /// 鼠标按下：界面控件由内部处理，世界区域交给拾取/NPC/攻击与按住移动。
+    /// 返回 `true` 表示本次按下被界面或世界交互实体消费（松开前不触发按住移动）。
+    pub(crate) fn game_click_btn(&mut self, x: f32, y: f32, button: u8, double: bool) -> bool {
+        let (ix, iy) = (x as i32, y as i32);
+        if self.game.npc_dialog.is_some() || self.mouse_over_ui(ix, iy) {
+            self.game_click_btn_inner(x, y, button, double);
+            return true;
+        }
+        if button == 2 {
+            self.game.selected_item = None;
+        }
+        self.world_click(ix, iy)
+    }
+
+    fn game_click_btn_inner(&mut self, x: f32, y: f32, button: u8, double: bool) {
         let (ix, iy) = (x as i32, y as i32);
         let left = button == 0;
         let right = button == 2;
@@ -1316,17 +1360,10 @@ impl App {
             return;
         }
 
-        // 10. 点击界面空白处取消选择
+        // 界面空白处不触发世界点击（世界区域由 game_click_btn 统一处理）。
         if right {
             self.game.selected_item = None;
-            return;
         }
-
-        // 11. 世界点击（拾取 / NPC / 攻击）
-        if iy >= MAIN_Y || ix >= MINIMAP_X {
-            return;
-        }
-        self.world_click(ix, iy);
     }
 
     fn use_or_equip_item(&mut self, item: &UserItemView) {
@@ -1338,19 +1375,20 @@ impl App {
         }
     }
 
-    fn world_click(&mut self, ix: i32, iy: i32) {
+    /// 世界点击（拾取 / NPC / 攻击）。返回 `true` 表示命中交互实体并已消费本次点击。
+    fn world_click(&mut self, ix: i32, iy: i32) -> bool {
         let (wx, wy) = screen_to_cell_pos(self.game.x, self.game.y, ix, iy);
         let gold_ids: Vec<u32> = self.game.ground_gold.iter()
             .filter(|(_, g)| (g.1, g.2) == (wx, wy)).map(|(id, _)| *id).collect();
         if let Some(id) = gold_ids.first() {
             self.send(ClientMessage::PickUp { object_id: *id });
-            return;
+            return true;
         }
         let item_ids: Vec<u32> = self.game.ground_items.iter()
             .filter(|(_, it)| (it.x, it.y) == (wx, wy)).map(|(id, _)| *id).collect();
         if let Some(id) = item_ids.first() {
             self.send(ClientMessage::PickUp { object_id: *id });
-            return;
+            return true;
         }
         let npc_id = self.game.npcs.iter()
             .find(|(_, n)| (n.x - wx).abs() <= 1 && (n.y - wy).abs() <= 1)
@@ -1358,22 +1396,20 @@ impl App {
         if let Some(id) = npc_id {
             self.game.last_npc_object_id = Some(id);
             self.send(ClientMessage::CallNpc { object_id: id, key: "@main".into() });
-            return;
+            return true;
         }
         let target = self.game.monsters.iter()
             .filter(|(_, m)| (m.x - wx).abs() <= 2 && (m.y - wy).abs() <= 2)
             .min_by_key(|(_, m)| (m.x - wx).abs() + (m.y - wy).abs())
             .map(|(id, m)| (*id, m.x, m.y));
         if let Some((id, mx, my)) = target {
-            let dx = mx - self.game.x;
-            let dy = my - self.game.y;
-            let direction = if dx.abs() >= dy.abs() {
-                if dx >= 0 { 2 } else { 6 }
-            } else if dy >= 0 { 4 } else { 0 };
+            let direction = direction_from_cell_delta(mx - self.game.x, my - self.game.y).unwrap_or(0);
             self.game.direction = direction;
             self.game.target = Some(id);
             self.send(ClientMessage::Attack { direction, spell: 0 });
+            return true;
         }
+        false
     }
 }
 
@@ -1493,6 +1529,80 @@ mod tests {
         assert_eq!(app.char_page, 3);
         app.game_click_btn((W - 73 + 5) as f32, (by + 76 + 5) as f32, 0, false);
         assert!(!app.show_character);
+    }
+
+    #[test]
+    fn mouse_direction_covers_eight_directions_and_near_cells() {
+        // 人物固定在视野中心格 (off_x, off_y) = (10, 11)，屏幕中心 (504, 368)。
+        assert_eq!(mouse_move_direction((504.0, 100.0)), Some(0), "上");
+        assert_eq!(mouse_move_direction((900.0, 100.0)), Some(1), "右上");
+        assert_eq!(mouse_move_direction((1000.0, 368.0)), Some(2), "右");
+        assert_eq!(mouse_move_direction((900.0, 700.0)), Some(3), "右下");
+        assert_eq!(mouse_move_direction((504.0, 740.0)), Some(4), "下");
+        assert_eq!(mouse_move_direction((50.0, 700.0)), Some(5), "左下");
+        assert_eq!(mouse_move_direction((10.0, 368.0)), Some(6), "左");
+        assert_eq!(mouse_move_direction((50.0, 50.0)), Some(7), "左上");
+        // 2 格内按所在格方向（C# MouseDirection 的小范围分支）。
+        assert_eq!(mouse_move_direction((560.0, 368.0)), Some(2));
+        assert_eq!(mouse_move_direction((440.0, 300.0)), Some(7));
+        assert_eq!(mouse_move_direction((600.0, 420.0)), Some(3));
+        // 光标就在人物所在格：不移动。
+        assert_eq!(mouse_move_direction((504.0, 368.0)), None);
+    }
+
+    #[test]
+    fn holding_left_walks_right_runs_and_respects_ui() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        app.game.x = 100;
+        app.game.y = 100;
+        app.game.direction = 0;
+        let t0 = Instant::now();
+        app.next_move_at = t0;
+
+        // 左键按住 + 光标在正上方 → 走一步并进入 600ms 节流。
+        app.mouse = (504.0, 100.0);
+        app.mouse_left = true;
+        app.update_mouse_movement(t0);
+        assert_eq!(app.game.direction, 0);
+        assert_eq!(app.next_move_at, t0 + Duration::from_millis(MOVE_STEP_MS));
+        app.update_mouse_movement(t0);
+        assert_eq!(app.next_move_at, t0 + Duration::from_millis(MOVE_STEP_MS), "节流期间不重复发步");
+
+        // 节流期间移动光标到右侧：只转向（Turn），不推进下一步计时。
+        app.mouse = (1000.0, 368.0);
+        app.update_mouse_movement(t0);
+        assert_eq!(app.game.direction, 2);
+
+        // 改按右键：到达下一步时间后发送奔跑（同样 600ms 一步，服务端一次走两格）。
+        app.mouse_left = false;
+        app.mouse_right = true;
+        app.update_mouse_movement(t0 + Duration::from_millis(MOVE_STEP_MS));
+        assert_eq!(app.game.direction, 2);
+        assert_eq!(app.next_move_at, t0 + Duration::from_millis(MOVE_STEP_MS * 2));
+
+        // 光标移到界面区域（底部主界面）时按住不移动。
+        app.mouse = (500.0, 700.0);
+        let before = app.next_move_at;
+        app.update_mouse_movement(t0 + Duration::from_millis(MOVE_STEP_MS * 3));
+        assert_eq!(app.next_move_at, before);
+
+        // 点击界面控件被消费（不触发按住移动），点击世界地面不消费。
+        app.show_bag = true;
+        assert!(app.game_click_btn(150.0, 15.0, 0, false), "背包页签应被界面消费");
+        assert!(!app.game_click_btn(400.0, 300.0, 0, false), "世界地面不消费");
+
+        // 攻击动作播完前不迈步；播完恢复按住移动。
+        app.mouse = (504.0, 100.0);
+        app.mouse_left = true;
+        app.mouse_right = false;
+        let t1 = t0 + Duration::from_millis(MOVE_STEP_MS * 4);
+        app.next_move_at = t1;
+        app.game.self_anim = Some(AnimState { action: ACT_ATTACK1, at: t1, from: (100, 100) });
+        app.update_mouse_movement(t1 + Duration::from_millis(100));
+        assert_eq!(app.next_move_at, t1, "攻击中不发送步进");
+        app.update_mouse_movement(t1 + Duration::from_millis(600));
+        assert_eq!(app.next_move_at, t1 + Duration::from_millis(MOVE_STEP_MS * 2));
     }
 
     #[test]
