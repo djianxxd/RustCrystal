@@ -1,0 +1,466 @@
+//! NPC 脚本文本解析：只实现 Rust 服务端纵切需要的页/段/条件/动作子集。
+//!
+//! 支持的写法沿用 Crystal：
+//!   [@MAIN] / #IF / #SAY / #ACT / #ELSESAY / #ELSEACT / GOTO / MOVE / ...
+//! 对话里的 `<文字/@KEY>` 会原样下发给客户端，客户端据此渲染按钮。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareOp {
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+    Equal,
+    NotEqual,
+}
+
+impl CompareOp {
+    pub fn matches(self, left: i64, right: i64) -> bool {
+        match self {
+            CompareOp::Greater => left > right,
+            CompareOp::GreaterEqual => left >= right,
+            CompareOp::Less => left < right,
+            CompareOp::LessEqual => left <= right,
+            CompareOp::Equal => left == right,
+            CompareOp::NotEqual => left != right,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ScriptCheck {
+    Level { op: CompareOp, value: i64 },
+    Gold { op: CompareOp, value: i64 },
+    PkPoint { op: CompareOp, value: i64 },
+    Class { op: CompareOp, value: i64 },
+    Random { op: CompareOp, value: i64 },
+    Map(String),
+    Item { name: String, count: i64 },
+    BagSpace,
+}
+
+#[derive(Clone, Debug)]
+pub enum ScriptAction {
+    Move { map: String, x: i32, y: i32 },
+    Goto(String),
+    GiveGold(i64),
+    TakeGold(i64),
+    GiveItem { name: String, count: u16 },
+    TakeItem { name: String, count: u16 },
+    GiveExp(i64),
+    GiveHp(i32),
+    GiveMp(i32),
+    LocalMessage(String),
+    Break,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NpcSegment {
+    pub checks: Vec<ScriptCheck>,
+    pub say: Vec<String>,
+    pub acts: Vec<ScriptAction>,
+    pub else_say: Vec<String>,
+    pub else_acts: Vec<ScriptAction>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NpcPage {
+    pub key: String,
+    pub segments: Vec<NpcSegment>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShopGood {
+    pub name: String,
+    pub count: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NpcScript {
+    pub file: String,
+    pub pages: HashMap<String, NpcPage>,
+    pub goods: Vec<ShopGood>,
+}
+
+impl NpcScript {
+    pub fn page(&self, key: &str) -> Option<&NpcPage> {
+        self.pages.get(&normalize_key(key))
+    }
+
+    /// 当前页可见的按钮，服务端用它做最基本的跳转校验。
+    pub fn buttons(&self, key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(page) = self.page(key) {
+            for segment in &page.segments {
+                for line in segment.say.iter().chain(segment.else_say.iter()) {
+                    for button in buttons_in(line) {
+                        if !out.contains(&button) {
+                            out.push(button);
+                        }
+                    }
+                }
+                for action in segment.acts.iter().chain(segment.else_acts.iter()) {
+                    if let ScriptAction::Goto(target) = action {
+                        if !out.contains(target) {
+                            out.push(target.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 对话行里的 `<显示文字/@KEY>`，返回标准化后的 `@KEY`。
+pub fn buttons_in(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut buttons = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(end) = line[i + 1..].find('>') else { break };
+        let end = i + 1 + end;
+        let inner = &line[i + 1..end];
+        if let Some(pos) = inner.find("/@") {
+            let key = inner[pos + 2..].trim();
+            if !key.is_empty() {
+                let key = normalize_key(key);
+                if !buttons.contains(&key) {
+                    buttons.push(key);
+                }
+            }
+        }
+        i = end + 1;
+    }
+    buttons
+}
+
+pub fn normalize_key(raw: &str) -> String {
+    let raw = raw.trim().trim_matches('[').trim_matches(']');
+    let raw = raw.trim_start_matches('@').trim();
+    let mut key = String::from("@");
+    key.push_str(&raw.to_ascii_uppercase());
+    key
+}
+
+fn normalize_path(raw: &str) -> String {
+    raw.trim().trim_matches('"').replace('\\', "/")
+        .trim_start_matches("./").trim_end_matches(".txt")
+        .trim().to_ascii_lowercase()
+}
+
+/// 递归读取 Envir/NPCs 下所有 .txt，键是 NPC 表脚本字段的规范化路径。
+pub fn load_scripts(dir: &Path) -> Result<HashMap<String, NpcScript>, String> {
+    let mut out = HashMap::new();
+    if dir.is_dir() {
+        load_scripts_dir(dir, dir, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn load_scripts_dir(root: &Path, dir: &Path, out: &mut HashMap<String, NpcScript>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("读取 {} 失败：{e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            load_scripts_dir(root, &path, out)?;
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+            continue;
+        }
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_start_matches('\u{feff}');
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let file = relative.to_string_lossy();
+        let script = parse_script(&file, text);
+        out.insert(normalize_path(&file), script);
+    }
+    Ok(())
+}
+
+pub fn lookup<'a>(scripts: &'a HashMap<String, NpcScript>, script_name: &str) -> Option<&'a NpcScript> {
+    scripts.get(&normalize_path(script_name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    None,
+    Check,
+    Say,
+    Act,
+    ElseSay,
+    ElseAct,
+}
+
+fn parse_script(file: &str, text: &str) -> NpcScript {
+    let mut script = NpcScript { file: file.to_string(), ..Default::default() };
+    let mut current_page: Option<String> = None;
+    let mut section = String::new();
+    let mut mode = Mode::None;
+    let mut segment = NpcSegment::default();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with(';') {
+            continue;
+        }
+
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush_segment(&mut script, current_page.as_deref(), &mut segment);
+            mode = Mode::None;
+            let inner = trimmed[1..trimmed.len() - 1].trim();
+            if inner.starts_with('@') {
+                let key = normalize_key(inner);
+                script.pages.entry(key.clone()).or_insert_with(|| NpcPage {
+                    key: key.clone(),
+                    segments: Vec::new(),
+                });
+                current_page = Some(key);
+                section.clear();
+            } else {
+                current_page = None;
+                section = inner.to_ascii_uppercase();
+            }
+            continue;
+        }
+
+        if section == "TRADE" {
+            parse_good(trimmed, &mut script.goods);
+            continue;
+        }
+        if !section.is_empty() || current_page.is_none() {
+            continue;
+        }
+
+        if let Some(directive) = trimmed.strip_prefix('#') {
+            let directive = directive.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+            match directive.as_str() {
+                "IF" => {
+                    // #IF 开启一个新段；同一页可以有多段条件。
+                    if !segment_is_empty(&segment) {
+                        flush_segment(&mut script, current_page.as_deref(), &mut segment);
+                    }
+                    mode = Mode::Check;
+                }
+                "SAY" => mode = Mode::Say,
+                "ACT" => mode = Mode::Act,
+                "ELSESAY" => mode = Mode::ElseSay,
+                "ELSEACT" => mode = Mode::ElseAct,
+                _ => mode = Mode::None,
+            }
+            continue;
+        }
+
+        if mode == Mode::None {
+            continue;
+        }
+        match mode {
+            Mode::Check => {
+                if let Some(check) = parse_check(trimmed) {
+                    segment.checks.push(check);
+                }
+            }
+            Mode::Say => segment.say.push(line.to_string()),
+            Mode::Act => {
+                if let Some(action) = parse_action(trimmed) {
+                    segment.acts.push(action);
+                }
+            }
+            Mode::ElseSay => segment.else_say.push(line.to_string()),
+            Mode::ElseAct => {
+                if let Some(action) = parse_action(trimmed) {
+                    segment.else_acts.push(action);
+                }
+            }
+            Mode::None => {}
+        }
+    }
+    flush_segment(&mut script, current_page.as_deref(), &mut segment);
+    script
+}
+
+fn segment_is_empty(segment: &NpcSegment) -> bool {
+    segment.checks.is_empty() && segment.say.is_empty() && segment.acts.is_empty()
+        && segment.else_say.is_empty() && segment.else_acts.is_empty()
+}
+
+fn flush_segment(script: &mut NpcScript, page: Option<&str>, segment: &mut NpcSegment) {
+    if segment_is_empty(segment) {
+        return;
+    }
+    if let Some(key) = page {
+        if let Some(page) = script.pages.get_mut(key) {
+            page.segments.push(std::mem::take(segment));
+        }
+    } else {
+        *segment = NpcSegment::default();
+    }
+}
+
+fn parse_good(line: &str, goods: &mut Vec<ShopGood>) {
+    let mut parts = line.split_whitespace();
+    let Some(name) = parts.next() else { return };
+    let count = parts.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(1).max(1);
+    goods.push(ShopGood { name: name.to_string(), count });
+}
+
+fn parse_compare(rest: &str) -> Option<(CompareOp, i64)> {
+    let rest = rest.trim();
+    for (text, op) in [
+        (">=", CompareOp::GreaterEqual),
+        ("<=", CompareOp::LessEqual),
+        ("<>", CompareOp::NotEqual),
+        (">", CompareOp::Greater),
+        ("<", CompareOp::Less),
+        ("=", CompareOp::Equal),
+    ] {
+        if let Some(pos) = rest.find(text) {
+            let value = rest[pos + text.len()..].trim().parse().ok()?;
+            return Some((op, value));
+        }
+    }
+    None
+}
+
+fn parse_check(line: &str) -> Option<ScriptCheck> {
+    let mut parts = line.split_whitespace();
+    let command = parts.next()?.to_ascii_uppercase();
+    let rest = line[command.len()..].trim();
+    match command.as_str() {
+        "LEVEL" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::Level { op, value })
+        }
+        "CHECKGOLD" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::Gold { op, value })
+        }
+        "CHECKPKPOINT" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::PkPoint { op, value })
+        }
+        "CHECKCLASS" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::Class { op, value })
+        }
+        "RANDOM" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::Random { op, value })
+        }
+        "CHECKMAP" => Some(ScriptCheck::Map(rest.to_string())),
+        "CHECKITEM" | "CHECKEQUIP" => {
+            let mut words = rest.split_whitespace();
+            let name = words.next()?.to_string();
+            let count = words.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            Some(ScriptCheck::Item { name, count })
+        }
+        "HASBAGSPACE" => Some(ScriptCheck::BagSpace),
+        _ => None,
+    }
+}
+
+fn parse_action(line: &str) -> Option<ScriptAction> {
+    let mut parts = line.split_whitespace();
+    let command = parts.next()?.to_ascii_uppercase();
+    match command.as_str() {
+        "MOVE" => {
+            let map = parts.next()?.to_string();
+            let x = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let y = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            Some(ScriptAction::Move { map, x, y })
+        }
+        "GOTO" | "GROUPGOTO" | "CALL" => {
+            let target = parts.next()?;
+            Some(ScriptAction::Goto(normalize_key(target)))
+        }
+        "GIVEGOLD" => Some(ScriptAction::GiveGold(parts.next()?.parse().ok()?)),
+        "TAKEGOLD" => Some(ScriptAction::TakeGold(parts.next()?.parse().ok()?)),
+        "GIVEEXP" => Some(ScriptAction::GiveExp(parts.next()?.parse().ok()?)),
+        "GIVEHP" => Some(ScriptAction::GiveHp(parts.next()?.parse().ok()?)),
+        "GIVEMP" => Some(ScriptAction::GiveMp(parts.next()?.parse().ok()?)),
+        "GIVEITEM" => {
+            let name = parts.next()?.to_string();
+            let count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            Some(ScriptAction::GiveItem { name, count })
+        }
+        "TAKEITEM" => {
+            let name = parts.next()?.to_string();
+            let count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            Some(ScriptAction::TakeItem { name, count })
+        }
+        "LOCALMESSAGE" | "GLOBALMESSAGE" => {
+            let message = line[command.len()..].trim().to_string();
+            if message.is_empty() { None } else { Some(ScriptAction::LocalMessage(message)) }
+        }
+        "BREAK" => Some(ScriptAction::Break),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pages_segments_buttons_and_actions() {
+        let text = r#"
+[@MAIN]
+#IF
+CHECKGOLD > 1999
+#SAY
+<盟重土城/@BichonWall> <关闭/@exit>
+#ACT
+MOVE 3 330 330
+TAKEGOLD 2000
+#ELSEACT
+GOTO @gold
+
+[@gold]
+#SAY
+金币不足。
+
+[TRADE]
+金创药(小) 5
+魔法药(小) 10
+"#;
+        let script = parse_script("传送员/传送员.txt", text);
+        let main = script.page("@main").unwrap();
+        assert_eq!(main.segments.len(), 1);
+        let segment = &main.segments[0];
+        assert!(matches!(segment.checks[0], ScriptCheck::Gold { op: CompareOp::Greater, value: 1999 }));
+        assert_eq!(buttons_in(&segment.say[0]), vec!["@BICHONWALL", "@EXIT"]);
+        assert!(segment.acts.iter().any(|a| matches!(a, ScriptAction::Move { map, .. } if map == "3")));
+        assert!(segment.acts.iter().any(|a| matches!(a, ScriptAction::TakeGold(2000))));
+        assert!(script.page("@gold").is_some());
+        assert_eq!(script.goods.len(), 2);
+    }
+
+    #[test]
+    fn loads_existing_npc_scripts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release")
+            .join("Envir").join("NPCs");
+        let scripts = load_scripts(&root).unwrap();
+        assert!(scripts.len() > 100, "应读到至少 100 个 NPC 脚本文档，实际 {}", scripts.len());
+        let teleport = lookup(&scripts, "传送员/传送员").expect("应读到传送员脚本");
+        assert!(teleport.page("@main").is_some());
+        assert!(teleport.page("@safezone").is_some());
+        assert!(teleport.page("@go_safebichon_city").unwrap().segments.iter()
+            .any(|s| s.acts.iter().any(|a| matches!(a, ScriptAction::Move { map, x: 328, y: 264, .. } if map == "0"))));
+    }
+}

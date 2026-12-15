@@ -1,0 +1,13 @@
+[package]
+name = "rustcrystal-client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rustcrystal-client"
+path = "src/main.rs"
+
+[dependencies]
+rustcrystal-common = { path = "../common" }
+eframe = "=0.31.1"
+egui = "=0.31.1"

@@ -1,0 +1,984 @@
+//! 读取 Crystal 现有的 ini / SQLite / MapInfo.txt / .map 数据文件。
+//! 这一层只读，不改动原项目任何数据。
+
+use crate::scripts::{load_scripts, NpcScript};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct IniConfig {
+    sections: HashMap<String, HashMap<String, String>>,
+}
+
+impl IniConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path)
+            .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_start_matches('\u{feff}');
+        let mut config = Self::default();
+        let mut current = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                current = line[1..line.len() - 1].trim().to_string();
+                config.sections.entry(current.clone()).or_default();
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                let section = if current.is_empty() { "General" } else { &current };
+                config.sections
+                    .entry(section.to_string())
+                    .or_default()
+                    .insert(key.trim().to_string(), value.trim().to_string());
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.sections.get(section)?.get(key).map(|s| s.as_str())
+    }
+
+    pub fn get_or<'a>(&'a self, section: &str, key: &str, default: &'a str) -> &'a str {
+        self.get(section, key).unwrap_or(default)
+    }
+
+    pub fn bool(&self, section: &str, key: &str, default: bool) -> bool {
+        match self.get(section, key) {
+            Some(v) => v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"),
+            None => default,
+        }
+    }
+
+    pub fn i32(&self, section: &str, key: &str, default: i32) -> i32 {
+        self.get(section, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    }
+
+    pub fn u16(&self, section: &str, key: &str, default: u16) -> u16 {
+        self.get(section, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MapInfoEntry {
+    pub index: i32,
+    pub file: String,
+    pub title: String,
+    pub light: u8,
+    pub mini_map: u16,
+    pub big_map: u16,
+    pub map_light: u8,
+    pub music: u16,
+    pub weather: u16,
+    pub start: Option<(i32, i32)>,
+    pub safe_zones: Vec<(i32, i32)>,
+    pub spawns: Vec<SpawnInfo>,
+}
+
+/// MapInfo.txt 中的 RESPAWN(X,Y,怪物编号,数量,范围,间隔,随机间隔,朝向,刷怪编号)。
+#[derive(Clone, Debug, Default)]
+pub struct SpawnInfo {
+    pub x: i32,
+    pub y: i32,
+    pub monster_id: i32,
+    pub count: i32,
+    pub spread: i32,
+    pub interval: u32,
+    pub direction: u8,
+    pub index: i32,
+}
+
+fn parse_spawn(raw: &str, serial: usize) -> Option<SpawnInfo> {
+    // 末尾可能带 ROUTE[...] / TICKS(n)，只取第一个非数字之前的参数。
+    let mut values = Vec::new();
+    for field in raw.split(',') {
+        let token = field.trim().split_whitespace().next().unwrap_or("");
+        match token.parse::<i32>() {
+            Ok(value) => values.push(value),
+            Err(_) => break,
+        }
+    }
+    if values.len() < 6 {
+        return None;
+    }
+    Some(SpawnInfo {
+        x: values[0],
+        y: values[1],
+        monster_id: values[2],
+        count: values[3].clamp(1, 80),
+        spread: values[4].max(0).min(200),
+        interval: values[5].max(1) as u32,
+        direction: values.get(7).copied().unwrap_or(0).max(0).min(7) as u8,
+        index: values.get(8).copied().unwrap_or(serial as i32 + 1),
+    })
+}
+
+fn light_value(name: &str) -> u8 {
+    match name.to_ascii_lowercase().as_str() {
+        "dawn" => 1,
+        "day" => 2,
+        "evening" => 3,
+        "night" => 4,
+        _ => 0,
+    }
+}
+
+fn weather_value(name: &str) -> u16 {
+    match name.to_ascii_lowercase().as_str() {
+        "fog" => 1,
+        "redember" => 2,
+        "whiteember" => 4,
+        "yellowember" => 8,
+        "fireparticle" => 16,
+        "snow" => 32,
+        "rain" => 64,
+        "leaves" => 128,
+        "fireyleaves" => 256,
+        "purpleleaves" => 512,
+        _ => 0,
+    }
+}
+
+fn param(source: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}(");
+    let start = source.find(&needle)? + needle.len();
+    let end = source[start..].find(')')? + start;
+    Some(source[start..end].trim().to_string())
+}
+
+fn param_i32(source: &str, name: &str, default: i32) -> i32 {
+    param(source, name)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn parse_point_pair(raw: &str) -> Option<(i32, i32)> {
+    let mut parts = raw.split(',');
+    let _range = parts.next()?;
+    let x = parts.next()?.trim().parse().ok()?;
+    let y = parts.next()?.trim().parse().ok()?;
+    Some((x, y))
+}
+
+pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
+    let raw = fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut maps: Vec<MapInfoEntry> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with(';') {
+            continue;
+        }
+        if let Some(close) = line.find(']') {
+            if !line.starts_with('[') {
+                continue;
+            }
+            let inside = line[1..close].trim();
+            let mut words = inside.split_whitespace();
+            let file = match words.next() {
+                Some(v) => v.to_string(),
+                None => continue,
+            };
+            let title = words.collect::<Vec<_>>().join(" ");
+            let rest = &line[close + 1..];
+            let mut entry = MapInfoEntry {
+                index: param_i32(rest, "INDEX", maps.len() as i32 + 1),
+                file,
+                title,
+                light: light_value(&param(rest, "LIGHT").unwrap_or_default()),
+                mini_map: param_i32(rest, "MINIMAP", 0) as u16,
+                big_map: param_i32(rest, "BIGMAP", 0) as u16,
+                map_light: param_i32(rest, "MAPLIGHT", 0) as u8,
+                music: param_i32(rest, "MUSIC", 0) as u16,
+                weather: weather_value(&param(rest, "WEATHER").unwrap_or_default()),
+                start: None,
+                safe_zones: Vec::new(),
+                spawns: Vec::new(),
+            };
+            if let Some(point) = param(rest, "STARTZONE").and_then(|v| parse_point_pair(&v)) {
+                entry.start = Some(point);
+            }
+            maps.push(entry);
+            continue;
+        }
+        let Some(current) = maps.last_mut() else { continue };
+        if let Some(raw) = line.strip_prefix("STARTZONE(") {
+            if let Some(point) = raw.trim_end_matches(')').pipe(parse_point_pair) {
+                current.start = Some(point);
+            }
+        } else if let Some(raw) = line.strip_prefix("SAFEZONE(") {
+            if let Some(point) = raw.trim_end_matches(')').pipe(parse_point_pair) {
+                current.safe_zones.push(point);
+            }
+        } else if let Some(raw) = line.strip_prefix("RESPAWN(") {
+            let inside = raw.split(')').next().unwrap_or(raw);
+            if let Some(spawn) = parse_spawn(inside, current.spawns.len()) {
+                current.spawns.push(spawn);
+            }
+        }
+    }
+    Ok(maps)
+}
+
+// 小工具：把值直接送进函数，写起来比嵌套 let 清楚。
+trait Pipe: Sized {
+    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
+#[derive(Clone, Debug, Default)]
+pub struct GameDataStats {
+    pub counts: HashMap<String, i64>,
+    pub sample_items: Vec<String>,
+    pub map_entries: usize,
+    pub map_files: usize,
+    pub errors: Vec<String>,
+}
+
+impl GameDataStats {
+    pub fn count(&self, table: &str) -> i64 {
+        self.counts.get(table).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedData {
+    pub config: IniConfig,
+    pub stats: GameDataStats,
+    pub maps: Vec<MapInfoEntry>,
+}
+
+/// GameData.db 中怪物表的战斗相关字段。
+#[derive(Clone, Debug, Default)]
+pub struct MonsterInfo {
+    pub id: i32,
+    pub name: String,
+    pub image: u16,
+    pub ai: u8,
+    pub effect: u8,
+    pub level: u16,
+    pub light: u8,
+    pub view: i32,
+    pub exp: u32,
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+    pub max_hp: i32,
+}
+
+/// GameData.db 中 NPC 表的展示相关字段。
+#[derive(Clone, Debug, Default)]
+pub struct NpcInfo {
+    pub id: i32,
+    pub script: String,
+    pub map_index: i32,
+    pub map_file: String,
+    pub x: i32,
+    pub y: i32,
+    pub name: String,
+    pub image: u16,
+}
+
+/// GameData.db 中 Items 表的战斗/展示相关字段。
+#[derive(Clone, Debug, Default)]
+pub struct ItemInfo {
+    pub id: i32,
+    pub name: String,
+    pub kind: u8,
+    pub grade: u8,
+    pub image: u16,
+    pub stack_size: u16,
+    pub durability: u16,
+    pub price: u32,
+    pub required_level: i32,
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub min_mac: i32,
+    pub max_mac: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+    pub min_mc: i32,
+    pub max_mc: i32,
+    pub min_sc: i32,
+    pub max_sc: i32,
+    pub hp: i32,
+    pub mp: i32,
+}
+
+/// 装备的专属效果类别。数值由物品名称与模板字段共同判定，保持纵切实现的简单可验证。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemSpecial {
+    None,
+    Luck,
+    Critical,
+    Lifesteal,
+    Vitality,
+    Mana,
+}
+
+impl ItemInfo {
+    /// 玩家可装备的物品槽位（EquipmentSlot 的简化映射）。
+    pub fn equip_slot(&self) -> Option<u8> {
+        match self.kind {
+            1 => Some(0),  // Weapon
+            2 => Some(1),  // Armour
+            4 => Some(2),  // Helmet
+            5 => Some(4),  // Necklace
+            6 => Some(5),  // Bracelet
+            7 => Some(7),  // Ring
+            8 => Some(9),  // Amulet
+            9 => Some(10), // Belt
+            10 => Some(11),// Boots
+            11 => Some(12),// Stone
+            12 => Some(3), // Torch
+            19 => Some(13),// Mount
+            _ => None,
+        }
+    }
+
+    /// 装备专属效果：优先认名字里的经典特效词，再退回属性列。
+    pub fn special(&self) -> ItemSpecial {
+        let name = self.name.as_str();
+        if name.contains("幸运") || name.contains("命运") {
+            ItemSpecial::Luck
+        } else if name.contains("吸血") || name.contains("虹魔") {
+            ItemSpecial::Lifesteal
+        } else if name.contains("麻痹") || name.contains("裁决") || name.contains("骨玉")
+            || name.contains("嗜魂") || name.contains("龙牙") || name.contains("怒斩") {
+            ItemSpecial::Critical
+        } else if self.hp >= 5 {
+            ItemSpecial::Vitality
+        } else if self.mp >= 5 {
+            ItemSpecial::Mana
+        } else {
+            ItemSpecial::None
+        }
+    }
+}
+
+/// GameData.db 中 Magics 表的技能定义。
+#[derive(Clone, Debug, Default)]
+pub struct MagicInfo {
+    pub spell: u8,
+    pub name: String,
+    pub base_cost: u8,
+    pub level_cost: u8,
+    pub icon: u8,
+    pub need1: u16,
+    pub level1: u8,
+    pub need2: u16,
+    pub level2: u8,
+    pub need3: u16,
+    pub level3: u8,
+    pub delay: i32,
+    pub power_min: i32,
+    pub power_add: i32,
+    pub magic_min: i32,
+    pub magic_add: i32,
+    pub mult_base: f32,
+    pub mult_add: f32,
+    pub range: u8,
+}
+
+/// 技能专属效果类别，供服务端分类结算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagicEffect {
+    Damage,
+    AreaDamage,
+    Heal,
+    MassHeal,
+    Buff,
+    Debuff,
+    Teleport,
+    Summon,
+}
+
+impl MagicInfo {
+    pub fn effect(&self) -> MagicEffect {
+        match self.spell {
+            61 => MagicEffect::Heal,
+            75 | 86 => MagicEffect::MassHeal,
+            65 | 78 | 80 | 132 | 134 | 137 => MagicEffect::Summon,
+            37 | 54 | 55 | 127 | 151 | 152 => MagicEffect::Teleport,
+            12 | 43 | 51 | 77 | 84 | 93 | 95 | 129 | 131 | 139 | 141 => MagicEffect::Buff,
+            63 | 81 | 82 | 83 | 99 | 103 | 104 | 135 | 136 | 140 => MagicEffect::Debuff,
+            34 | 38 | 42 | 46 | 49 | 50 | 52 | 53 | 97 | 98 | 106 | 124 | 138 | 154 | 155 => MagicEffect::AreaDamage,
+            _ => MagicEffect::Damage,
+        }
+    }
+}
+
+/// Envir/Drops/<怪物名>.txt 中的一行掉落：`概率分子/分母 物品名 [数量]`。
+#[derive(Clone, Debug, Default)]
+pub struct DropEntry {
+    pub numerator: i32,
+    pub denominator: i32,
+    pub item_name: String,
+    pub count: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GameEntities {
+    pub monsters: HashMap<i32, MonsterInfo>,
+    pub npcs: HashMap<i32, NpcInfo>,
+    pub npcs_by_map: HashMap<String, Vec<i32>>,
+    pub items: HashMap<i32, ItemInfo>,
+    pub item_by_name: HashMap<String, i32>,
+    pub magics: HashMap<u8, MagicInfo>,
+    pub drops: HashMap<String, Vec<DropEntry>>,
+    /// Envir/NPCs 下的脚本文档，键为 NPC 表脚本字段的规范化路径。
+    pub scripts: HashMap<String, NpcScript>,
+}
+
+/// Crystal 的 Spell 枚举：把 Magics 表的英文技能名映射成协议里的 u8。
+pub fn spell_value(name: &str) -> u8 {
+    match name {
+        "None" => 0,
+        "Fencing" => 1, "Slaying" => 2, "Thrusting" => 3, "HalfMoon" => 4,
+        "ShoulderDash" => 5, "TwinDrakeBlade" => 6, "Entrapment" => 7,
+        "FlamingSword" => 8, "LionRoar" => 9, "CrossHalfMoon" => 10,
+        "BladeAvalanche" => 11, "ProtectionField" => 12, "Rage" => 13,
+        "CounterAttack" => 14, "SlashingBurst" => 15, "Fury" => 16, "ImmortalSkin" => 17,
+        "FireBall" => 31, "Repulsion" => 32, "ElectricShock" => 33, "GreatFireBall" => 34,
+        "HellFire" => 35, "ThunderBolt" => 36, "Teleport" => 37, "FireBang" => 38,
+        "FireWall" => 39, "Lightning" => 40, "FrostCrunch" => 41, "ThunderStorm" => 42,
+        "MagicShield" => 43, "TurnUndead" => 44, "Vampirism" => 45, "IceStorm" => 46,
+        "FlameDisruptor" => 47, "Mirroring" => 48, "FlameField" => 49, "Blizzard" => 50,
+        "MagicBooster" => 51, "MeteorStrike" => 52, "IceThrust" => 53,
+        "FastMove" => 54, "StormEscape" => 55,
+        "Healing" => 61, "SpiritSword" => 62, "Poisoning" => 63, "SoulFireBall" => 64,
+        "SummonSkeleton" => 65, "Hiding" => 67, "MassHiding" => 68, "SoulShield" => 69,
+        "Revelation" => 70, "BlessedArmour" => 71, "EnergyRepulsor" => 72,
+        "TrapHexagon" => 73, "Purification" => 74, "MassHealing" => 75,
+        "Hallucination" => 76, "UltimateEnhancer" => 77, "SummonShinsu" => 78,
+        "Reincarnation" => 79, "SummonHolyDeva" => 80, "Curse" => 81, "Plague" => 82,
+        "PoisonCloud" => 83, "EnergyShield" => 84, "PetEnhancer" => 85, "HealingCircle" => 86,
+        "FatalSword" => 91, "DoubleSlash" => 92, "Haste" => 93, "FlashDash" => 94,
+        "LightBody" => 95, "HeavenlySword" => 96, "FireBurst" => 97, "Trap" => 98,
+        "PoisonSword" => 99, "MoonLight" => 100, "MPEater" => 101, "SwiftFeet" => 102,
+        "DarkBody" => 103, "Hemorrhage" => 104, "CrescentSlash" => 105, "MoonMist" => 106,
+        "CatTongue" => 107,
+        "Focus" => 121, "StraightShot" => 122, "DoubleShot" => 123, "ExplosiveTrap" => 124,
+        "DelayedExplosion" => 125, "Meditation" => 126, "BackStep" => 127,
+        "ElementalShot" => 128, "Concentration" => 129, "Stonetrap" => 130,
+        "ElementalBarrier" => 131, "SummonVampire" => 132, "VampireShot" => 133,
+        "SummonToad" => 134, "PoisonShot" => 135, "CrippleShot" => 136, "SummonSnakes" => 137,
+        "NapalmShot" => 138, "OneWithNature" => 139, "BindingShot" => 140, "MentalState" => 141,
+        "Blink" => 151, "Portal" => 152, "BattleCry" => 153, "FireBounce" => 154,
+        "MeteorShower" => 155,
+        _ => 0,
+    }
+}
+
+fn db_i64(row: &rusqlite::Row<'_>, index: usize) -> i64 {
+    row.get::<_, i64>(index)
+        .or_else(|_| row.get::<_, f64>(index).map(|v| v as i64))
+        .or_else(|_| row.get::<_, String>(index).and_then(|s| s.trim().parse::<i64>().map_err(|_| rusqlite::Error::InvalidQuery)))
+        .unwrap_or(0)
+}
+
+fn db_str(row: &rusqlite::Row<'_>, index: usize) -> String {
+    row.get::<_, String>(index).unwrap_or_default()
+}
+
+pub fn game_data_path(root: &Path) -> PathBuf {
+    let config_path = root.join("Configs").join("Setup.ini");
+    let folder = IniConfig::load(&config_path)
+        .map(|c| c.get_or("Database", "SqliteFolder", ".\\Envir").to_string())
+        .unwrap_or_else(|_| ".\\Envir".to_string());
+    root.join(folder).join("GameData.db")
+}
+
+pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
+    let path = game_data_path(root);
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("打开 {} 失败：{e}", path.display()))?;
+    let mut entities = GameEntities::default();
+
+    let mut stmt = conn.prepare(
+        "SELECT \"怪物编号\",\"怪物名称\",\"外观\",\"AI\",\"效果\",\"等级\",\"光照\",\"视野\",\"经验\", \
+         \"属性_最小防御\",\"属性_最大防御\",\"属性_最小攻击\",\"属性_最大攻击\",\"属性_生命上限\" FROM \"Monsters\""
+    ).map_err(|e| format!("查询 Monsters 失败：{e}"))?;
+    let rows = stmt.query_map([], |row| Ok(MonsterInfo {
+        id: db_i64(row, 0) as i32,
+        name: db_str(row, 1),
+        image: db_i64(row, 2) as u16,
+        ai: db_i64(row, 3) as u8,
+        effect: db_i64(row, 4) as u8,
+        level: db_i64(row, 5) as u16,
+        light: db_i64(row, 6) as u8,
+        view: db_i64(row, 7) as i32,
+        exp: db_i64(row, 8).max(0) as u32,
+        min_ac: db_i64(row, 9) as i32,
+        max_ac: db_i64(row, 10) as i32,
+        min_dc: db_i64(row, 11) as i32,
+        max_dc: db_i64(row, 12) as i32,
+        max_hp: db_i64(row, 13).max(1) as i32,
+    })).map_err(|e| e.to_string())?;
+    for row in rows {
+        let info = row.map_err(|e| e.to_string())?;
+        entities.monsters.insert(info.id, info);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT \"编号\",\"脚本文件\",\"地图编号\",\"地图文件名\",\"X坐标\",\"Y坐标\",\"名称\",\"外观\" FROM \"NPCs\""
+    ).map_err(|e| format!("查询 NPCs 失败：{e}"))?;
+    let rows = stmt.query_map([], |row| Ok(NpcInfo {
+        id: db_i64(row, 0) as i32,
+        script: db_str(row, 1),
+        map_index: db_i64(row, 2) as i32,
+        map_file: db_str(row, 3),
+        x: db_i64(row, 4) as i32,
+        y: db_i64(row, 5) as i32,
+        name: db_str(row, 6),
+        image: db_i64(row, 7) as u16,
+    })).map_err(|e| e.to_string())?;
+    for row in rows {
+        let info = row.map_err(|e| e.to_string())?;
+        entities.npcs_by_map.entry(info.map_file.clone()).or_default().push(info.id);
+        entities.npcs.insert(info.id, info);
+    }
+
+    // 物品表：编号、名称、分类、品级、图像、堆叠、持久、价格、需求等级与攻防属性。
+    let mut stmt = conn.prepare(
+        "SELECT \"物品编号\",\"物品名称\",\"分类\",\"品级\",\"图像编号\",\"堆叠上限\",\"持久\",\"价格\", \
+         \"需要条件数值\",\"属性_最小防御\",\"属性_最大防御\",\"属性_最小魔防\",\"属性_最大魔防\", \
+         \"属性_最小攻击\",\"属性_最大攻击\",\"属性_最小魔法\",\"属性_最大魔法\", \
+         \"属性_最小道术\",\"属性_最大道术\",\"属性_生命上限\",\"属性_魔法上限\" FROM \"Items\""
+    ).map_err(|e| format!("查询 Items 失败：{e}"))?;
+    let rows = stmt.query_map([], |row| Ok(ItemInfo {
+        id: db_i64(row, 0) as i32,
+        name: db_str(row, 1),
+        kind: db_i64(row, 2) as u8,
+        grade: db_i64(row, 3) as u8,
+        image: db_i64(row, 4) as u16,
+        stack_size: (db_i64(row, 5).max(1)) as u16,
+        durability: db_i64(row, 6) as u16,
+        price: db_i64(row, 7).max(0) as u32,
+        required_level: db_i64(row, 8) as i32,
+        min_ac: db_i64(row, 9) as i32, max_ac: db_i64(row, 10) as i32,
+        min_mac: db_i64(row, 11) as i32, max_mac: db_i64(row, 12) as i32,
+        min_dc: db_i64(row, 13) as i32, max_dc: db_i64(row, 14) as i32,
+        min_mc: db_i64(row, 15) as i32, max_mc: db_i64(row, 16) as i32,
+        min_sc: db_i64(row, 17) as i32, max_sc: db_i64(row, 18) as i32,
+        hp: db_i64(row, 19) as i32, mp: db_i64(row, 20) as i32,
+    })).map_err(|e| e.to_string())?;
+    for row in rows {
+        let info = row.map_err(|e| e.to_string())?;
+        entities.item_by_name.insert(info.name.clone(), info.id);
+        entities.items.insert(info.id, info);
+    }
+
+    // 技能表：英文名映射为协议 Spell 值，倍率列是浮点。
+    let mut stmt = conn.prepare(
+        "SELECT \"名称\",\"技能\",\"基础消耗\",\"每级消耗\",\"图标\",\"1级需求\",\"1级等级\", \
+         \"2级需求\",\"2级等级\",\"3级需求\",\"3级等级\",\"基础延迟\",\"威力下限\",\"威力追加\", \
+         \"魔威下限\",\"魔威追加\",\"倍率基础\",\"倍率追加\",\"射程\" FROM \"Magics\""
+    ).map_err(|e| format!("查询 Magics 失败：{e}"))?;
+    let rows = stmt.query_map([], |row| {
+        let english: String = row.get::<_, String>(1).unwrap_or_default();
+        let mult_base: f64 = db_f64(row, 16);
+        let mult_add: f64 = db_f64(row, 17);
+        Ok(MagicInfo {
+            spell: spell_value(english.trim()),
+            name: db_str(row, 0),
+            base_cost: db_i64(row, 2) as u8,
+            level_cost: db_i64(row, 3) as u8,
+            icon: db_i64(row, 4) as u8,
+            need1: db_i64(row, 5) as u16, level1: db_i64(row, 6) as u8,
+            need2: db_i64(row, 7) as u16, level2: db_i64(row, 8) as u8,
+            need3: db_i64(row, 9) as u16, level3: db_i64(row, 10) as u8,
+            delay: db_i64(row, 11) as i32,
+            power_min: db_i64(row, 12) as i32, power_add: db_i64(row, 13) as i32,
+            magic_min: db_i64(row, 14) as i32, magic_add: db_i64(row, 15) as i32,
+            mult_base: mult_base as f32, mult_add: mult_add as f32,
+            range: db_i64(row, 18) as u8,
+        })
+    }).map_err(|e| e.to_string())?;
+    for row in rows {
+        let info = row.map_err(|e| e.to_string())?;
+        if info.spell != 0 {
+            entities.magics.insert(info.spell, info);
+        }
+    }
+
+    // 掉落文件按怪物名分文件；Crystal 默认放在数据库目录（SqliteFolder）下的 Drops 子目录。
+    let drop_dir = path.parent().unwrap_or(root).join("Drops");
+    if drop_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&drop_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+                    continue;
+                }
+                let Some(monster_name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                let raw = fs::read(&path).unwrap_or_default();
+                let text = String::from_utf8_lossy(&raw);
+                let mut drops = Vec::new();
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                        continue;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let chance = parts.next().unwrap_or("");
+                    let Some((num, den)) = chance.split_once('/') else { continue };
+                    let (Ok(numerator), Ok(denominator)) = (num.parse::<i32>(), den.parse::<i32>()) else { continue };
+                    if denominator <= 0 || numerator <= 0 {
+                        continue;
+                    }
+                    let Some(item_name) = parts.next() else { continue };
+                    let count = parts.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(1).max(1);
+                    drops.push(DropEntry {
+                        numerator,
+                        denominator,
+                        item_name: item_name.to_string(),
+                        count,
+                    });
+                }
+                if !drops.is_empty() {
+                    entities.drops.insert(monster_name.to_string(), drops);
+                }
+            }
+        }
+    }
+    // NPC 脚本文本（Envir/NPCs 下递归 .txt）。缺失时服务端会退化为简单问候。
+    let npc_dir = path.parent().unwrap_or(root).join("NPCs");
+    match load_scripts(&npc_dir) {
+        Ok(scripts) => entities.scripts = scripts,
+        Err(e) => eprintln!("[NPC脚本] 加载失败：{e}"),
+    }
+    Ok(entities)
+}
+
+fn db_f64(row: &rusqlite::Row<'_>, index: usize) -> f64 {
+    row.get::<_, f64>(index)
+        .or_else(|_| row.get::<_, i64>(index).map(|v| v as f64))
+        .unwrap_or(0.0)
+}
+
+fn count_table(conn: &Connection, table: &str) -> Result<i64, String> {
+    // 表名来自本文件内的固定列表，不接受外部输入。
+    let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
+    conn.query_row(&sql, [], |row| row.get(0)).map_err(|e| format!("{table}: {e}"))
+}
+
+pub fn load_all(root: &Path) -> Result<LoadedData, String> {
+    let config_path = root.join("Configs").join("Setup.ini");
+    let config = IniConfig::load(&config_path)?;
+
+    let mut stats = GameDataStats::default();
+    let database_dir = root.join(config.get_or("Database", "SqliteFolder", ".\\Envir"));
+    let db_path = database_dir.join("GameData.db");
+    match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            for table in ["Items", "Monsters", "Magics", "NPCs", "GameShop", "Quests"] {
+                match count_table(&conn, table) {
+                    Ok(count) => {
+                        stats.counts.insert(table.to_string(), count);
+                    }
+                    Err(e) => stats.errors.push(e),
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT \"物品名称\" FROM \"Items\" LIMIT 8") {
+                let mut rows = stmt.query([]).ok();
+                if let Some(rows) = rows.as_mut() {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let Ok(name) = row.get::<_, String>(0) {
+                            stats.sample_items.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => stats.errors.push(format!("GameData.db: {e}")),
+    }
+
+    let map_info_path = database_dir.join("MapInfo.txt");
+    let maps = match parse_map_info(&map_info_path) {
+        Ok(maps) => maps,
+        Err(e) => {
+            stats.errors.push(e);
+            Vec::new()
+        }
+    };
+    stats.map_entries = maps.len();
+    let maps_dir = root.join("Maps");
+    stats.map_files = match fs::read_dir(&maps_dir) {
+        Ok(entries) => entries.filter(|e| e.as_ref().map(|x| {
+            x.path().extension().and_then(|s| s.to_str()) == Some("map")
+        }).unwrap_or(false)).count(),
+        Err(_) => 0,
+    };
+
+    Ok(LoadedData { config, stats, maps })
+}
+
+#[derive(Clone, Debug)]
+pub struct MapGrid {
+    pub width: usize,
+    pub height: usize,
+    pub walkable: Vec<bool>,
+}
+
+impl MapGrid {
+    pub fn in_bounds(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height
+    }
+
+    pub fn is_walkable(&self, x: i32, y: i32) -> bool {
+        if !self.in_bounds(x, y) {
+            return false;
+        }
+        self.walkable[y as usize * self.width + x as usize]
+    }
+
+    pub fn find_walkable(&self, preferred: Option<(i32, i32)>) -> Option<(i32, i32)> {
+        if let Some((x, y)) = preferred {
+            if self.is_walkable(x, y) {
+                return Some((x, y));
+            }
+        }
+        let cx = (self.width / 2) as i32;
+        let cy = (self.height / 2) as i32;
+        for radius in 0..64 {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    let x = cx + dx;
+                    let y = cy + dy;
+                    if self.is_walkable(x, y) {
+                        return Some((x, y));
+                    }
+                }
+            }
+        }
+        self.walkable.iter().position(|v| *v).map(|i| {
+            ((i % self.width) as i32, (i / self.width) as i32)
+        })
+    }
+}
+
+fn u16at(b: &[u8], offset: usize) -> Result<u16, String> {
+    let bytes = b.get(offset..offset + 2)
+        .ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn u32at(b: &[u8], offset: usize) -> Result<u32, String> {
+    let bytes = b.get(offset..offset + 4)
+        .ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn i32at(b: &[u8], offset: usize) -> Result<i32, String> {
+    let bytes = b.get(offset..offset + 4)
+        .ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))?;
+    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn byte(b: &[u8], offset: usize) -> Result<u8, String> {
+    b.get(offset).copied().ok_or_else(|| format!("地图文件在偏移 {offset} 处截断"))
+}
+
+fn detect_type(b: &[u8]) -> u8 {
+    if b.len() < 24 {
+        return 0;
+    }
+    if b[2] == 0x43 && b[3] == 0x23 {
+        return 100;
+    }
+    if b[0] == 0 {
+        return 5;
+    }
+    if b[0] == 0x0F && b[5] == 0x53 && b[14] == 0x33 {
+        return 6;
+    }
+    if b[0] == 0x15 && b[4] == 0x32 && b[6] == 0x41 && b[19] == 0x31 {
+        return 4;
+    }
+    if b[0] == 0x10 && b[2] == 0x61 && b[7] == 0x31 && b[14] == 0x31 {
+        return 1;
+    }
+    if b[4] == 0x0F || (b[4] == 0x03 && b[18] == 0x0D && b[19] == 0x0A) {
+        let w = b[0] as usize + ((b[1] as usize) << 8);
+        let h = b[2] as usize + ((b[3] as usize) << 8);
+        return if b.len() > 52 + w * h * 14 { 3 } else { 2 };
+    }
+    if b[0] == 0x0D && b[1] == 0x4C && b[7] == 0x20 && b[11] == 0x6D {
+        return 7;
+    }
+    0
+}
+
+pub fn parse_map_bytes(b: &[u8]) -> Result<MapGrid, String> {
+    let kind = detect_type(b);
+    let (width, height, cell_size, offset): (usize, usize, usize, usize) = match kind {
+        100 => {
+            if b[0] != 1 || b[1] != 0 {
+                return Err("只支持 v1 的 0x43 0x23 地图".into());
+            }
+            (u16at(b, 4)? as usize, u16at(b, 6)? as usize, 26, 8)
+        }
+        1 => {
+            let xor = u16at(b, 23)?;
+            let w = (u16at(b, 21)? ^ xor) as usize;
+            let h = (u16at(b, 25)? ^ xor) as usize;
+            (w, h, 15, 54)
+        }
+        2 => (u16at(b, 0)? as usize, u16at(b, 2)? as usize, 14, 52),
+        3 => (u16at(b, 0)? as usize, u16at(b, 2)? as usize, 36, 52),
+        4 => {
+            let xor = u16at(b, 33)?;
+            ((u16at(b, 31)? ^ xor) as usize, (u16at(b, 35)? ^ xor) as usize, 14, 64)
+        }
+        5 => {
+            let w = u16at(b, 22)? as usize;
+            let h = u16at(b, 24)? as usize;
+            let skip = 28 + 3 * ((w / 2) + (w % 2)) * (h / 2);
+            (w, h, 14, skip)
+        }
+        6 => (u16at(b, 16)? as usize, u16at(b, 18)? as usize, 20, 40),
+        7 => (u16at(b, 21)? as usize, u16at(b, 25)? as usize, 15, 54),
+        _ => (u16at(b, 0)? as usize, u16at(b, 2)? as usize, 12, 52),
+    };
+
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(format!("地图尺寸非法：{width}x{height}"));
+    }
+    if offset + width * height * cell_size > b.len() {
+        return Err(format!(
+            "地图数据长度不足：类型 {kind}，{width}x{height}，需要 {} 字节，实际 {}",
+            width * height * cell_size + offset,
+            b.len()
+        ));
+    }
+
+    let mut walkable = vec![true; width * height];
+    for x in 0..width {
+        for y in 0..height {
+            let base = offset + (x * height + y) * cell_size;
+            let blocked = match kind {
+                100 => (i32at(b, base + 2)? & 0x20000000) != 0
+                    || (u16at(b, base + 12)? & 0x8000) != 0,
+                1 => {
+                    let xor = u16at(b, 23)?;
+                    let value = (u32at(b, base)? ^ 0xAA38AA38) & 0x20000000;
+                    value != 0 || (u16at(b, base + 6)? ^ xor) & 0x8000 != 0
+                }
+                2 | 3 => {
+                    (u16at(b, base)? & 0x8000) != 0
+                        || (u16at(b, base + 2)? & 0x8000) != 0
+                        || (u16at(b, base + 4)? & 0x8000) != 0
+                }
+                4 => {
+                    let xor = u16at(b, 33)?;
+                    (u16at(b, base)? & 0x8000) != 0
+                        || (u16at(b, base + 2)? & 0x8000) != 0
+                        || ((u16at(b, base + 4)? ^ xor) & 0x8000) != 0
+                }
+                5 | 6 => {
+                    let flags = byte(b, base)?;
+                    flags & 0x01 != 1 || flags & 0x02 != 2
+                }
+                7 => {
+                    (u16at(b, base)? & 0x8000) != 0 || (u16at(b, base + 6)? & 0x8000) != 0
+                }
+                _ => {
+                    (u16at(b, base)? & 0x8000) != 0
+                        || (u16at(b, base + 2)? & 0x8000) != 0
+                        || (u16at(b, base + 4)? & 0x8000) != 0
+                }
+            };
+            walkable[y * width + x] = !blocked;
+        }
+    }
+    Ok(MapGrid { width, height, walkable })
+}
+
+pub fn load_map_grid(maps_dir: &Path, file: &str) -> Result<MapGrid, String> {
+    let path = maps_dir.join(format!("{file}.map"));
+    let bytes = fs::read(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    parse_map_bytes(&bytes)
+}
+
+pub fn map_file_path(root: &Path, file: &str) -> PathBuf {
+    root.join("Maps").join(format!("{file}.map"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_existing_crystal_data() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let data = load_all(&root).unwrap();
+        assert!(data.stats.count("Items") > 1000, "物品表应读到真实数据");
+        assert!(data.maps.len() > 100, "MapInfo.txt 应读到地图条目");
+        assert!(data.maps.iter().any(|m| m.start.is_some()), "应能解析出生安全区");
+    }
+
+    #[test]
+    fn loads_monsters_npcs_and_spawns() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let entities = load_game_entities(&root).unwrap();
+        assert!(entities.monsters.len() > 500, "怪物表应读到真实数据");
+        assert!(entities.npcs.len() > 300, "NPC 表应读到真实数据");
+        assert!(entities.monsters.get(&29).is_some(), "比奇省刷怪应能找到怪物 29");
+        assert!(entities.npcs_by_map.get("0").is_some(), "比奇省应有 NPC");
+        assert!(entities.scripts.len() > 100, "应读到 NPC 脚本文档");
+
+        let maps = parse_map_info(&root.join("Envir").join("MapInfo.txt")).unwrap();
+        let bichuan = maps.iter().find(|m| m.file == "0").unwrap();
+        assert!(!bichuan.spawns.is_empty(), "MapInfo.txt 应解析出 RESPAWN 刷怪点");
+        assert!(bichuan.spawns.iter().all(|s| s.interval >= 1));
+    }
+
+    #[test]
+    fn loads_items_magics_and_drops() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let entities = load_game_entities(&root).unwrap();
+        assert!(entities.items.len() > 1000, "物品表应读到真实数据");
+        assert!(entities.items.get(&658).map(|i| i.name.as_str()) == Some("金创药(小)"));
+        assert!(entities.item_by_name.get("木剑") == Some(&221));
+        assert!(entities.magics.len() > 80, "技能表应读到真实数据");
+        assert!(entities.magics.get(&31).is_some(), "火球术应映射到 Spell=31");
+        assert!(entities.magics.get(&31).unwrap().base_cost > 0);
+        assert!(!entities.drops.is_empty(), "应读到 Envir/Drops 掉落文件");
+        let drops = entities.drops.values().find(|v| v.iter().any(|e| e.item_name == "Gold"));
+        assert!(drops.is_some(), "掉落文件里应有 Gold 条目");
+        // 掉落文件里的物品名应能映射到真实物品（验证 PICK_UP 时不会掉空）。
+        let mut resolved = 0;
+        for entries in entities.drops.values() {
+            for entry in entries.iter().take(3) {
+                if entry.item_name.eq_ignore_ascii_case("gold") { continue; }
+                if entities.item_by_name.contains_key(entry.item_name.trim()) { resolved += 1; }
+            }
+        }
+        assert!(resolved > 20, "掉落物品名应能映射到 Items 表，实际 {resolved}");
+    }
+
+    #[test]
+    fn parses_bichuan_and_map_3() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release").join("Maps");
+        for name in ["0", "3"] {
+            let bytes = fs::read(root.join(format!("{name}.map"))).unwrap();
+            let grid = parse_map_bytes(&bytes).unwrap();
+            assert!(grid.width > 100 && grid.height > 100, "{name}.map 尺寸解析错误");
+            assert!(grid.walkable.iter().any(|v| *v), "{name}.map 没有可走格");
+        }
+    }
+}

@@ -1,0 +1,1687 @@
+//! TCP 监听与登录/选人/进游戏/移动/聊天的最小服务端流程。
+//! 包 ID 与字段顺序沿用 Crystal，旧客户端也能走完握手与登录。
+
+use crate::state::{hash_password, RuntimeState, Stage};
+use rustcrystal_common::data::{load_map_grid, MapGrid, MapInfoEntry};
+use rustcrystal_common::protocol::{self, ClientMessage, ServerMessage};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+pub type SharedState = Arc<Mutex<RuntimeState>>;
+pub type SharedLog = Arc<Mutex<Vec<String>>>;
+
+pub fn push_log(logs: &SharedLog, message: impl Into<String>) {
+    let mut guard = logs.lock().unwrap();
+    guard.push(message.into());
+    let excess = guard.len().saturating_sub(400);
+    if excess > 0 {
+        guard.drain(..excess);
+    }
+}
+
+pub struct Runtime {
+    pub state: SharedState,
+    pub logs: SharedLog,
+    pub maps: Arc<Vec<MapInfoEntry>>,
+    stop: Arc<AtomicBool>,
+    listener: Option<TcpListener>,
+    accept_thread: Option<JoinHandle<()>>,
+    ai_thread: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    pub fn new(state: SharedState, logs: SharedLog, maps: Vec<MapInfoEntry>) -> Self {
+        Self {
+            state,
+            logs,
+            maps: Arc::new(maps),
+            stop: Arc::new(AtomicBool::new(false)),
+            listener: None,
+            accept_thread: None,
+            ai_thread: None,
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.accept_thread.is_some()
+    }
+
+    pub fn start(&mut self, ip: &str, port: u16) -> Result<String, String> {
+        if self.running() {
+            return Err("服务已经在运行".into());
+        }
+        let listener = TcpListener::bind((ip, port))
+            .map_err(|e| format!("监听 {ip}:{port} 失败：{e}"))?;
+        listener.set_nonblocking(true).ok();
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+
+        let clone = listener.try_clone().map_err(|e| e.to_string())?;
+        let state = self.state.clone();
+        let logs = self.logs.clone();
+        let maps = self.maps.clone();
+        let stop = self.stop.clone();
+        stop.store(false, Ordering::SeqCst);
+
+        self.listener = Some(listener);
+        self.accept_thread = Some(thread::spawn(move || {
+            // Windows 上 try_clone 出来的监听套接字不继承 nonblocking 标志，重设一次，
+            // 否则 stop() 里的 join 会卡在 accept() 上。
+            clone.set_nonblocking(true).ok();
+            while !stop.load(Ordering::SeqCst) {
+                match clone.accept() {
+                    Ok((stream, addr)) => {
+                        let session_state = state.clone();
+                        let session_logs = logs.clone();
+                        let session_maps = maps.clone();
+                        let session_stop = stop.clone();
+                        thread::spawn(move || {
+                            serve_client(stream, addr, session_state, session_logs, session_maps, session_stop);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(e) => {
+                        push_log(&logs, format!("[网络] 接受连接失败：{e}"));
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            push_log(&logs, "[网络] 监听线程已退出");
+        }));
+
+        let ai_state = self.state.clone();
+        let ai_logs = self.logs.clone();
+        let ai_stop = self.stop.clone();
+        self.ai_thread = Some(thread::spawn(move || {
+            crate::world::ai_loop(ai_state, ai_logs, ai_stop);
+        }));
+
+        push_log(&self.logs, format!("[网络] 已监听 {address}，等待客户端连接"));
+        push_log(&self.logs, "[世界] 怪物 AI 线程已启动");
+        Ok(address.to_string())
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.accept_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.ai_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(listener) = self.listener.take() {
+            drop(listener);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            for session in guard.sessions.values() {
+                let _ = session.tx.send(ServerMessage::Disconnect { reason: 0 }.encode());
+            }
+            guard.sessions.clear();
+            guard.grid = None;
+            guard.world = crate::state::GameWorld::default();
+            guard.worlds.clear();
+            guard.grids.clear();
+            guard.save();
+        }
+        push_log(&self.logs, "[网络] 服务已停止");
+    }
+}
+
+fn send(state: &SharedState, session_id: u64, message: ServerMessage) {
+    let data = message.encode();
+    if let Ok(guard) = state.lock() {
+        if let Some(session) = guard.sessions.get(&session_id) {
+            let _ = session.tx.send(data);
+        }
+    }
+}
+
+fn broadcast_game(state: &SharedState, messages: Vec<ServerMessage>, except: Option<u64>) {
+    let payloads: Vec<Vec<u8>> = messages.iter().map(|m| m.encode()).collect();
+    if let Ok(guard) = state.lock() {
+        for session in guard.sessions.values() {
+            if session.stage != Stage::Game || Some(session.id) == except {
+                continue;
+            }
+            if guard.character_map(session.id).as_deref() != Some(guard.current_map.as_str()) {
+                continue;
+            }
+            for payload in &payloads {
+                let _ = session.tx.send(payload.clone());
+            }
+        }
+    }
+}
+
+fn nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    format!("{:016x}{:08x}", nanos, COUNTER.fetch_add(1, Ordering::SeqCst))
+}
+
+fn serve_client(
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    state: SharedState,
+    logs: SharedLog,
+    maps: Arc<Vec<MapInfoEntry>>,
+    stop: Arc<AtomicBool>,
+) {
+    stream.set_read_timeout(Some(Duration::from_millis(200))).ok();
+    stream.set_nodelay(true).ok();
+
+    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = mpsc::channel();
+    let (session_id, greeting) = {
+        let mut guard = state.lock().unwrap();
+        let id = guard.next_session_id;
+        guard.next_session_id += 1;
+        let secret = nonce();
+        let object_id = guard.next_object_id;
+        guard.next_object_id += 1;
+        guard.sessions.insert(id, crate::state::Session {
+            id,
+            ip: addr.ip().to_string(),
+            nonce: secret.clone(),
+            stage: Stage::Login,
+            account: None,
+            char_index: None,
+            object_id,
+            npc_object_id: None,
+            npc_page: String::new(),
+            tx: tx.clone(),
+        });
+        (id, ServerMessage::Connected { nonce: secret }.encode())
+    };
+    let _ = tx.send(greeting);
+    push_log(&logs, format!("[连接] #{session_id} {} 已接入", addr));
+
+    if let Ok(mut writer) = stream.try_clone() {
+        thread::spawn(move || {
+            for bytes in rx {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                let frames = match protocol::take_frames(&mut buffer) {
+                    Ok(frames) => frames,
+                    Err(e) => {
+                        push_log(&logs, format!("[包错误] #{session_id} {e}"));
+                        break;
+                    }
+                };
+                for (id, body) in frames {
+                    match protocol::decode_client(id, &body) {
+                        Ok(Some(message)) => handle(message, session_id, &state, &logs, &maps),
+                        Ok(None) => {}
+                        Err(e) => push_log(&logs, format!("[包错误] #{session_id} 包 {id}：{e}")),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(e) => {
+                push_log(&logs, format!("[连接] #{session_id} 读包失败：{e}"));
+                break;
+            }
+        }
+    }
+
+    let object_id = {
+        let guard = state.lock().unwrap();
+        guard.sessions.get(&session_id).map(|s| s.object_id)
+    };
+    if let Some(object_id) = object_id {
+        broadcast_game(&state, vec![ServerMessage::ObjectRemove { object_id }], Some(session_id));
+    }
+    let mut pet_removals = Vec::new();
+    if let Ok(mut guard) = state.lock() {
+        let maps = guard.active_maps();
+        for map in maps {
+            guard.activate_world(&map);
+            let pets: Vec<u32> = guard.world.monsters.iter()
+                .filter(|(_, m)| m.is_pet && m.owner_session == Some(session_id))
+                .map(|(id, _)| *id).collect();
+            for id in pets {
+                guard.world.monsters.remove(&id);
+                pet_removals.push(ServerMessage::ObjectRemove { object_id: id });
+            }
+        }
+        guard.sessions.remove(&session_id);
+        guard.save();
+    }
+    if !pet_removals.is_empty() {
+        broadcast_game(&state, pet_removals, None);
+    }
+    push_log(&logs, format!("[连接] #{session_id} 已断开"));
+}
+
+fn handle(
+    message: ClientMessage,
+    session_id: u64,
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: &Arc<Vec<MapInfoEntry>>,
+) {
+    match message {
+        ClientMessage::ClientVersion { .. } => {
+            send(state, session_id, ServerMessage::ClientVersion { result: 1 });
+        }
+        ClientMessage::KeepAlive { time } => {
+            send(state, session_id, ServerMessage::KeepAlive { time });
+        }
+        ClientMessage::Disconnect | ClientMessage::Logout => {
+            send(state, session_id, ServerMessage::Disconnect { reason: 0 });
+        }
+        ClientMessage::NewAccount { account, password, .. } => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                if !valid_name(&account) || password.is_empty() || guard.accounts.contains_key(&account) {
+                    1
+                } else {
+                    guard.accounts.insert(account.clone(), crate::state::Account {
+                        password_hash: hash_password(&password),
+                        characters: Vec::new(),
+                    });
+                    guard.save();
+                    8
+                }
+            };
+            send(state, session_id, ServerMessage::NewAccount { result });
+        }
+        ClientMessage::Login { account, password, nonce: sent_nonce } => {
+            let nonce_ok = {
+                let guard = state.lock().unwrap();
+                guard.sessions.get(&session_id)
+                    .map(|s| s.nonce == sent_nonce)
+                    .unwrap_or(false)
+            };
+            if !nonce_ok {
+                send(state, session_id, ServerMessage::Login { result: 4 });
+                return;
+            }
+            if !valid_name(&account) || password.is_empty() {
+                send(state, session_id, ServerMessage::Login { result: 1 });
+                return;
+            }
+            let (characters, rejected) = {
+                let mut guard = state.lock().unwrap();
+                if !guard.accounts.contains_key(&account) {
+                    if !guard.allow_new_account {
+                        (Vec::new(), true)
+                    } else {
+                        push_log(logs, format!("[账号] 首次登录，自动创建 {account}"));
+                        guard.accounts.insert(account.clone(), crate::state::Account {
+                            password_hash: hash_password(&password),
+                            characters: Vec::new(),
+                        });
+                        let chars: Vec<_> = {
+                            if let Some(session) = guard.sessions.get_mut(&session_id) {
+                                session.account = Some(account.clone());
+                                session.stage = Stage::Select;
+                            }
+                            Vec::new()
+                        };
+                        (chars, false)
+                    }
+                } else {
+                    let password_ok = guard.accounts.get(&account)
+                        .map(|a| a.password_hash == hash_password(&password))
+                        .unwrap_or(false);
+                    if !password_ok {
+                        (Vec::new(), true)
+                    } else {
+                        let chars: Vec<_> = guard.accounts.get(&account)
+                            .unwrap().characters.iter().map(|c| c.to_select_info()).collect();
+                        if let Some(session) = guard.sessions.get_mut(&session_id) {
+                            session.account = Some(account.clone());
+                            session.stage = Stage::Select;
+                        }
+                        (chars, false)
+                    }
+                }
+            };
+            if rejected {
+                send(state, session_id, ServerMessage::Login { result: 4 });
+                return;
+            }
+            // 新账号角色列表为空也是正常结果，用 LoginSuccess 通知客户端进入选人界面。
+            send(state, session_id, ServerMessage::LoginSuccess { characters });
+        }
+        ClientMessage::NewCharacter { name, gender, class_id } => {
+            let (result, created) = {
+                let mut guard = state.lock().unwrap();
+                let account_name = guard.sessions.get(&session_id)
+                    .and_then(|s| s.account.clone());
+                let Some(account_name) = account_name else { return };
+                if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
+                    (0, None)
+                } else if name.len() < 3 || name.len() > 20 {
+                    (1, None)
+                } else if guard.accounts.get(&account_name)
+                    .map(|a| a.characters.len() >= 5).unwrap_or(true) {
+                    (4, None)
+                } else if guard.accounts.get(&account_name)
+                    .map(|a| a.characters.iter().any(|c| c.name == name)).unwrap_or(true) {
+                    (5, None)
+                } else {
+                    let index = guard.next_character_id;
+                    guard.next_character_id += 1;
+                    let safe_class = class_id.min(4);
+                    let (inventory, equipment, magics, gold) = guard.starter_loadout(safe_class);
+                    let character = crate::state::Character {
+                        index,
+                        name: name.clone(),
+                        gender: gender.min(1),
+                        class_id: safe_class,
+                        level: 1,
+                        x: guard.start_pos.0,
+                        y: guard.start_pos.1,
+                        direction: 0,
+                        map: guard.start_map.clone(),
+                        hp: 100,
+                        mp: 100,
+                        exp: 0,
+                        gold,
+                        inventory,
+                        equipment,
+                        magics,
+                        buffs: Vec::new(),
+                    };
+                    let info = character.to_select_info();
+                    if let Some(account) = guard.accounts.get_mut(&account_name) {
+                        account.characters.push(character);
+                    }
+                    guard.save();
+                    push_log(logs, format!("[角色] {account_name} 创建角色 {name} (#{index})"));
+                    (10, Some(info))
+                }
+            };
+            match created {
+                Some(info) => send(state, session_id, ServerMessage::NewCharacterSuccess { info }),
+                None => send(state, session_id, ServerMessage::NewCharacter { result }),
+            }
+        }
+        ClientMessage::DeleteCharacter { index } => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                let account_name = guard.sessions.get(&session_id)
+                    .and_then(|s| s.account.clone());
+                match account_name.and_then(|n| guard.accounts.get_mut(&n)) {
+                    Some(account) if account.characters.iter().any(|c| c.index == index) => {
+                        account.characters.retain(|c| c.index != index);
+                        guard.save();
+                        10
+                    }
+                    _ => 1,
+                }
+            };
+            if result == 10 {
+                send(state, session_id, ServerMessage::DeleteCharacterSuccess { index });
+            } else {
+                send(state, session_id, ServerMessage::DeleteCharacter { result });
+            }
+        }
+        ClientMessage::StartGame { index } => enter_game(session_id, index, state, logs, maps),
+        ClientMessage::Turn { direction } => turn(session_id, direction, state),
+        ClientMessage::Walk { direction } => move_player(session_id, direction, false, state),
+        ClientMessage::Run { direction } => move_player(session_id, direction, true, state),
+        ClientMessage::Attack { direction, spell } => {
+            crate::world::player_attack(state, logs, session_id, direction, spell);
+        }
+        ClientMessage::CallNpc { object_id, key } => {
+            crate::npc::call(state, logs, maps.clone(), session_id, object_id, &key);
+        }
+        ClientMessage::PickUp { object_id } => {
+            crate::items::pick_up(state, logs, session_id, object_id);
+        }
+        ClientMessage::UseItem { unique_id } => {
+            crate::items::use_item(state, session_id, unique_id);
+        }
+        ClientMessage::DropItem { unique_id, count } => {
+            crate::items::drop_item(state, session_id, unique_id, count);
+        }
+        ClientMessage::EquipItem { unique_id, slot } => {
+            crate::items::equip_item(state, session_id, unique_id, slot);
+        }
+        ClientMessage::RemoveItem { slot } => {
+            crate::items::remove_item(state, session_id, slot);
+        }
+        ClientMessage::Magic { spell, target_id, .. } => {
+            crate::items::cast_magic(state, logs, session_id, spell, target_id);
+        }
+        ClientMessage::Chat { message } => {
+            let name = {
+                let guard = state.lock().unwrap();
+                guard.sessions.get(&session_id)
+                    .and_then(|s| s.account.clone())
+                    .unwrap_or_else(|| format!("玩家{session_id}"))
+            };
+            let text = format!("{name}: {message}");
+            push_log(logs, format!("[聊天] {text}"));
+            broadcast_game(state, vec![ServerMessage::Chat {
+                message: text,
+                chat_type: 0,
+            }], None);
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() >= 3 && name.len() <= 20 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn enter_game(
+    session_id: u64,
+    index: i32,
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: &Arc<Vec<MapInfoEntry>>,
+) {
+    let (character, object_id, maps_dir) = {
+        let mut guard = state.lock().unwrap();
+        if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
+            send_now(&mut guard, session_id, ServerMessage::StartGame {
+                result: 1, resolution: 1024, assist: true,
+            });
+            return;
+        }
+        let account = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
+        let character = account.and_then(|name| guard.accounts.get(&name))
+            .and_then(|account| account.characters.iter().find(|c| c.index == index).cloned());
+        let Some(character) = character else {
+            send_now(&mut guard, session_id, ServerMessage::StartGame {
+                result: 2, resolution: 1024, assist: true,
+            });
+            return;
+        };
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.stage = Stage::Game;
+            session.char_index = Some(index);
+        }
+        (character, guard.sessions.get(&session_id).unwrap().object_id, guard.maps_dir.clone())
+    };
+
+    let map = maps.iter().find(|m| m.file == character.map).cloned();
+    let map_name = character.map.clone();
+    let grid = Arc::new(match load_map_grid(&maps_dir, &map_name) {
+        Ok(grid) => grid,
+        Err(e) => {
+            push_log(logs, format!("[地图] {map_name}.map 加载失败：{e}"));
+            let fallback = MapGrid { width: 1, height: 1, walkable: vec![true] };
+            fallback
+        }
+    });
+    {
+        let mut guard = state.lock().unwrap();
+        guard.activate_world(&map_name);
+        guard.grids.insert(map_name.clone(), grid.clone());
+        guard.grid = Some(grid.clone());
+        if let Some(map) = map.as_ref() {
+            crate::world::ensure_world(&mut guard, map, &grid);
+        }
+    }
+
+    let mut x = character.x;
+    let mut y = character.y;
+    if !grid.is_walkable(x, y) {
+        let preferred = map.as_ref().and_then(|m| m.start);
+        if let Some((px, py)) = grid.find_walkable(preferred) {
+            x = px;
+            y = py;
+        }
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        let account = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
+        if let Some(account) = account {
+            if let Some(c) = guard.accounts.get_mut(&account)
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
+                c.x = x;
+                c.y = y;
+            }
+        }
+    }
+
+    send(state, session_id, ServerMessage::StartGame {
+        result: 4, resolution: 1024, assist: true,
+    });
+    if let Some(map) = map {
+        send(state, session_id, ServerMessage::MapInformation(rustcrystal_common::protocol::MapInfoPacket {
+            map_index: map.index,
+            file_name: map.file.clone(),
+            title: map.title.clone(),
+            mini_map: map.mini_map,
+            big_map: map.big_map,
+            light: map.light,
+            lightning: false,
+            fire: false,
+            dark_light: map.map_light,
+            music: map.music,
+            weather: map.weather,
+        }));
+    }
+    send(state, session_id, ServerMessage::UserInformation(rustcrystal_common::protocol::UserInfoPacket {
+        object_id,
+        real_id: character.index as u32,
+        name: character.name.clone(),
+        class_id: character.class_id,
+        gender: character.gender,
+        level: character.level,
+        x,
+        y,
+        direction: character.direction,
+        hair: 0,
+        hp: character.hp,
+        mp: character.mp,
+        experience: character.exp,
+        max_experience: 100,
+        gold: character.gold,
+        credit: 0,
+    }));
+    send(state, session_id, ServerMessage::UserLocation { x, y, direction: character.direction });
+
+    let my_packet = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
+        object_id,
+        name: character.name.clone(),
+        class_id: character.class_id,
+        gender: character.gender,
+        level: character.level,
+        x,
+        y,
+        direction: character.direction,
+    });
+    broadcast_game(state, vec![my_packet.clone()], Some(session_id));
+    let others = {
+        let guard = state.lock().unwrap();
+        let ids: Vec<u64> = guard.sessions.values()
+            .filter(|s| s.id != session_id && s.stage == Stage::Game
+                && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
+            .map(|s| s.id).collect();
+        let result: Vec<ServerMessage> = ids.iter().filter_map(|id| {
+            let session = guard.sessions.get(id)?;
+            let account = session.account.as_ref()?;
+            let char = guard.accounts.get(account)?
+                .characters.iter().find(|c| Some(c.index) == session.char_index)?;
+            Some(ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
+                object_id: session.object_id,
+                name: char.name.clone(),
+                class_id: char.class_id,
+                gender: char.gender,
+                level: char.level,
+                x: char.x,
+                y: char.y,
+                direction: char.direction,
+            }))
+        }).collect();
+        result
+    };
+    if !others.is_empty() {
+        let payloads: Vec<Vec<u8>> = others.iter().map(|m| m.encode()).collect();
+        if let Ok(guard) = state.lock() {
+            if let Some(session) = guard.sessions.get(&session_id) {
+                for payload in payloads {
+                    let _ = session.tx.send(payload);
+                }
+            }
+        }
+    }
+    // 下发角色背包/装备/技能。
+    crate::items::send_loadout(state, session_id);
+
+    let world_packets: Vec<ServerMessage> = {
+        let guard = state.lock().unwrap();
+        guard.world.npcs.values()
+            .map(crate::world::npc_packet)
+            .chain(guard.world.monsters.values().map(crate::world::monster_packet))
+            .chain(guard.world.ground_items.values().map(|item| {
+                ServerMessage::ObjectItem(rustcrystal_common::protocol::ObjectItemPacket {
+                    object_id: item.object_id,
+                    name: item.name.clone(),
+                    name_colour: -1,
+                    x: item.x,
+                    y: item.y,
+                    image: item.image,
+                    grade: item.grade,
+                    from_monster: item.from_monster,
+                })
+            }))
+            .collect()
+    };
+    if !world_packets.is_empty() {
+        let payloads: Vec<Vec<u8>> = world_packets.iter().map(|m| m.encode()).collect();
+        if let Ok(guard) = state.lock() {
+            if let Some(session) = guard.sessions.get(&session_id) {
+                for payload in payloads {
+                    let _ = session.tx.send(payload);
+                }
+            }
+        }
+    }
+    let world_counts = {
+        let guard = state.lock().unwrap();
+        (guard.world.npcs.len(), guard.world.monsters.len())
+    };
+    push_log(logs, format!(
+        "[进游戏] {} 进入地图 {}，怪物 {} / NPC {}",
+        character.name, map_name, world_counts.1, world_counts.0
+    ));
+}
+
+/// NPC 脚本 MOVE / 传送效果共用：把玩家送到目标地图并刷新客户端可见对象。
+pub fn teleport_player(
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: Arc<Vec<MapInfoEntry>>,
+    session_id: u64,
+    target: &str,
+    x: i32,
+    y: i32,
+) -> bool {
+    let map = maps.iter().find(|m| {
+        m.file == target || m.index.to_string() == target || m.title == target || m.title.contains(target)
+    }).cloned();
+    let Some(map) = map else {
+        send(state, session_id, ServerMessage::Chat {
+            message: format!("找不到地图：{target}"), chat_type: 1,
+        });
+        return false;
+    };
+
+    let (old_map, object_id, account, index, player, player_name) = {
+        let guard = state.lock().unwrap();
+        let Some(session) = guard.sessions.get(&session_id) else { return false };
+        let Some(account_name) = session.account.clone() else { return false };
+        let Some(character) = guard.accounts.get(&account_name)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == session.char_index))
+        else { return false };
+        (character.map.clone(), session.object_id, account_name, session.char_index,
+         rustcrystal_common::protocol::ObjectPlayerPacket {
+             object_id: session.object_id,
+             name: character.name.clone(),
+             class_id: character.class_id,
+             gender: character.gender,
+             level: character.level,
+             x,
+             y,
+             direction: character.direction,
+         },
+         character.name.clone())
+    };
+
+    let (player_class, player_gender, player_level) = (player.class_id, player.gender, player.level);
+    {
+        let mut guard = state.lock().unwrap();
+        if old_map != map.file {
+            guard.activate_world(&old_map);
+            let remove = ServerMessage::ObjectRemove { object_id }.encode();
+            let ids: Vec<u64> = guard.sessions.values().filter(|s| {
+                s.stage == Stage::Game && s.id != session_id
+                    && guard.character_map(s.id).as_deref() == Some(old_map.as_str())
+            }).map(|s| s.id).collect();
+            for id in ids {
+                if let Some(session) = guard.sessions.get(&id) {
+                    let _ = session.tx.send(remove.clone());
+                }
+            }
+        }
+
+        guard.activate_world(&map.file);
+        let Some(grid) = guard.grid_for_map(&map.file) else {
+            send_now(&mut guard, session_id, ServerMessage::Chat {
+                message: format!("地图 {} 的数据文件不存在", map.file), chat_type: 1,
+            });
+            return false;
+        };
+        let (tx, ty) = grid.find_walkable(Some((x, y))).unwrap_or((x, y));
+        if let Some(character) = guard.accounts.get_mut(&account)
+            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+        {
+            character.map = map.file.clone();
+            character.x = tx;
+            character.y = ty;
+        }
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.npc_object_id = None;
+            session.npc_page.clear();
+        }
+        crate::world::ensure_world(&mut guard, &map, &grid);
+
+        let info = rustcrystal_common::protocol::MapInfoPacket {
+            map_index: map.index,
+            file_name: map.file.clone(),
+            title: map.title.clone(),
+            mini_map: map.mini_map,
+            big_map: map.big_map,
+            light: map.light,
+            lightning: false,
+            fire: false,
+            dark_light: map.map_light,
+            music: map.music,
+            weather: map.weather,
+        };
+        let direction = player.direction;
+        send_now(&mut guard, session_id, ServerMessage::MapChanged {
+            info, x: tx, y: ty, direction,
+        });
+        send_now(&mut guard, session_id, ServerMessage::UserLocation { x: tx, y: ty, direction });
+        send_now(&mut guard, session_id, ServerMessage::ObjectPlayer(player));
+
+        let world_packets: Vec<ServerMessage> = guard.world.npcs.values()
+            .map(crate::world::npc_packet)
+            .chain(guard.world.monsters.values().map(crate::world::monster_packet))
+            .chain(guard.world.ground_items.values().map(|item| {
+                if item.is_gold {
+                    ServerMessage::ObjectGold {
+                        object_id: item.object_id, amount: item.gold_amount,
+                        x: item.x, y: item.y,
+                    }
+                } else {
+                    ServerMessage::ObjectItem(rustcrystal_common::protocol::ObjectItemPacket {
+                        object_id: item.object_id, name: item.name.clone(), name_colour: -1,
+                        x: item.x, y: item.y, image: item.image, grade: item.grade,
+                        from_monster: item.from_monster,
+                    })
+                }
+            }))
+            .collect();
+        for message in world_packets {
+            send_now(&mut guard, session_id, message);
+        }
+
+        let others: Vec<(u64, u32, String, u8, u16, u8, i32, i32)> = guard.sessions.values()
+            .filter(|s| s.id != session_id && s.stage == Stage::Game
+                && guard.character_map(s.id).as_deref() == Some(map.file.as_str()))
+            .filter_map(|s| {
+                let c = guard.accounts.get(s.account.as_ref()?)?
+                    .characters.iter().find(|c| Some(c.index) == s.char_index)?;
+                Some((s.id, s.object_id, c.name.clone(), c.gender, c.level, c.class_id, c.x, c.y))
+            }).collect();
+        for (sid, oid, name, gender, level, class_id, ox, oy) in others {
+            send_now(&mut guard, session_id, ServerMessage::ObjectPlayer(
+                rustcrystal_common::protocol::ObjectPlayerPacket {
+                    object_id: oid, name, class_id, gender, level, x: ox, y: oy, direction: 0,
+                }
+            ));
+            let mine = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
+                object_id, name: player_name.clone(), class_id: player_class,
+                gender: player_gender, level: player_level, x: tx, y: ty, direction,
+            });
+            if let Some(session) = guard.sessions.get(&sid) {
+                let _ = session.tx.send(mine.encode());
+            }
+        }
+        guard.save();
+    }
+    push_log(logs, format!("[地图] 玩家切换到 {}（{target}）({x}, {y})", map.title));
+    true
+}
+
+/// 已持有 state 锁时直接写入会话通道，避免重复加锁死锁。
+fn send_now(guard: &mut RuntimeState, session_id: u64, message: ServerMessage) {
+    let data = message.encode();
+    if let Some(session) = guard.sessions.get(&session_id) {
+        let _ = session.tx.send(data);
+    }
+}
+
+fn turn(session_id: u64, direction: u8, state: &SharedState) {
+    let info = {
+        let mut guard = state.lock().unwrap();
+        let Some(session) = guard.sessions.get_mut(&session_id) else { return };
+        if session.stage != Stage::Game { return; }
+        let object_id = session.object_id;
+        let account = session.account.clone();
+        let index = session.char_index;
+        if let (Some(account), Some(index)) = (account, index) {
+            if let Some(c) = guard.accounts.get_mut(&account)
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
+                c.direction = direction;
+            }
+        }
+        (object_id, direction)
+    };
+    broadcast_game(state, vec![ServerMessage::ObjectTurn {
+        object_id: info.0,
+        direction: info.1,
+    }], Some(session_id));
+}
+
+fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
+    const DX: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+    const DY: [i32; 8] = [-1, -1, 0, 1, 1, 1, 0, -1];
+    if direction >= 8 {
+        return;
+    }
+    let (object_id, account, index, grid) = {
+        let mut guard = state.lock().unwrap();
+        let (object_id, account, index) = {
+            let Some(session) = guard.sessions.get(&session_id) else { return };
+            if session.stage != Stage::Game {
+                return;
+            }
+            (session.object_id, session.account.clone(), session.char_index)
+        };
+        if let Some(map) = guard.character_map(session_id) {
+            guard.activate_world(&map);
+        }
+        (object_id, account, index, guard.grid.clone())
+    };
+    let Some(grid) = grid else { return };
+    let (mut px, mut py) = {
+        let guard = state.lock().unwrap();
+        let Some(current) = account.as_ref()
+            .and_then(|name| guard.accounts.get(name))
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index)) else { return };
+        (current.x, current.y)
+    };
+    let mut moved = false;
+    for _ in 0..if run { 2 } else { 1 } {
+        let nx = px + DX[direction as usize];
+        let ny = py + DY[direction as usize];
+        if !grid.is_walkable(nx, ny) {
+            break;
+        }
+        px = nx;
+        py = ny;
+        moved = true;
+    }
+    if moved {
+        let mut guard = state.lock().unwrap();
+        if let (Some(account), Some(index)) = (account, index) {
+            if let Some(c) = guard.accounts.get_mut(&account)
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
+                c.x = px;
+                c.y = py;
+                c.direction = direction;
+            }
+        }
+    }
+    if moved {
+        send(state, session_id, ServerMessage::UserLocation { x: px, y: py, direction });
+        let message = if run {
+            ServerMessage::ObjectRun { object_id, x: px, y: py, direction }
+        } else {
+            ServerMessage::ObjectWalk { object_id, x: px, y: py, direction }
+        };
+        broadcast_game(state, vec![message], Some(session_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustcrystal_common::data::MapInfoEntry;
+    use rustcrystal_common::protocol::decode_server;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    struct Peer {
+        stream: TcpStream,
+        buffer: Vec<u8>,
+        frames: VecDeque<(i16, Vec<u8>)>,
+    }
+
+    impl Peer {
+        fn connect(port: u16) -> Self {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            Self { stream, buffer: Vec::new(), frames: VecDeque::new() }
+        }
+
+        fn send(&mut self, message: ClientMessage) {
+            self.stream.write_all(&message.encode()).unwrap();
+        }
+
+        fn recv(&mut self) -> ServerMessage {
+            loop {
+                if let Some((id, body)) = self.frames.pop_front() {
+                    return decode_server(id, &body).unwrap().unwrap();
+                }
+                let mut chunk = [0u8; 8192];
+                let n = self.stream.read(&mut chunk).expect("读取服务端响应失败");
+                assert!(n > 0, "服务端提前关闭连接");
+                self.buffer.extend_from_slice(&chunk[..n]);
+                let frames = protocol::take_frames(&mut self.buffer).unwrap();
+                self.frames.extend(frames);
+            }
+        }
+
+        fn recv_until<F>(&mut self, mut predicate: F) -> ServerMessage
+        where
+            F: FnMut(&ServerMessage) -> bool,
+        {
+            for _ in 0..1200 {
+                let message = self.recv();
+                if predicate(&message) {
+                    return message;
+                }
+            }
+            panic!("未在 1200 个包内收到期望响应");
+        }
+    }
+
+    #[test]
+    fn login_select_enter_game_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+
+        peer.send(ClientMessage::Login {
+            account: "rusttest".to_string(),
+            password: "123456".to_string(),
+            nonce,
+        });
+        match peer.recv() {
+            ServerMessage::LoginSuccess { characters } => assert!(characters.is_empty()),
+            other => panic!("期望 LoginSuccess，收到 {other:?}"),
+        }
+
+        peer.send(ClientMessage::NewCharacter {
+            name: "测试侠".to_string(),
+            gender: 0,
+            class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+
+        peer.send(ClientMessage::StartGame { index });
+        match peer.recv() {
+            ServerMessage::StartGame { result, .. } => assert_eq!(result, 4),
+            other => panic!("期望 StartGame，收到 {other:?}"),
+        }
+        match peer.recv() {
+            ServerMessage::MapInformation(info) => assert_eq!(info.file_name, "0"),
+            other => panic!("期望 MapInformation，收到 {other:?}"),
+        }
+        let (x, y) = match peer.recv() {
+            ServerMessage::UserInformation(info) => (info.x, info.y),
+            other => panic!("期望 UserInformation，收到 {other:?}"),
+        };
+        match peer.recv() {
+            ServerMessage::UserLocation { .. } => {}
+            other => panic!("期望 UserLocation，收到 {other:?}"),
+        }
+        assert!(x > 0 && y > 0, "出生点应当有效：({x}, {y})");
+
+        // 进图后应收到完整的怪物与 NPC 世界包（AI 也可能插入移动包）。
+        let expected_world = {
+            let guard = state.lock().unwrap();
+            (guard.world.monsters.len(), guard.world.npcs.len())
+        };
+        let (mut monster_count, mut npc_count) = (0, 0);
+        for _ in 0..(expected_world.0 + expected_world.1 + 80) {
+            match peer.recv() {
+                ServerMessage::ObjectMonster(_) => monster_count += 1,
+                ServerMessage::ObjectNpc(_) => npc_count += 1,
+                ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::NewItemInfo(_)
+                | ServerMessage::GainedItem(_)
+                | ServerMessage::NewMagic(_)
+                | ServerMessage::EquipResult { .. }
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::ObjectItem(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望世界包，收到 {other:?}"),
+            }
+            if monster_count >= expected_world.0 && npc_count >= expected_world.1 {
+                break;
+            }
+        }
+        assert!(monster_count > 0, "地图应刷出怪物");
+        assert!(npc_count > 0, "地图应刷出 NPC");
+
+        // 把角色挪到怪物旁边，验证攻击 → 受击 → 伤害数字链路。
+        let (teleport_x, teleport_y) = {
+            let mut guard = state.lock().unwrap();
+            let (mx, my) = guard.world.monsters.values().next().map(|m| (m.x, m.y)).unwrap();
+            let account = Some("rusttest".to_string());
+            if let Some(account) = account {
+                if let Some(character) = guard.accounts.get_mut(&account)
+                    .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
+                {
+                    character.x = mx + 1;
+                    character.y = my;
+                }
+            }
+            (mx + 1, my)
+        };
+        peer.send(ClientMessage::Attack { direction: 6, spell: 0 });
+        let mut hit = false;
+        for _ in 0..40 {
+            match peer.recv() {
+                ServerMessage::DamageIndicator { .. }
+                | ServerMessage::GainExperience { .. } => {
+                    hit = true;
+                    break;
+                }
+                ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectItem(_)
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::MagicCast { .. }
+                | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::Chat { .. }
+                | ServerMessage::ObjectWalk { .. } => {}
+                other => panic!("期望战斗包，收到 {other:?}"),
+            }
+        }
+        assert!(hit, "攻击应产生伤害或经验包");
+
+        peer.send(ClientMessage::Walk { direction: 2 });
+        let mut walked = false;
+        for _ in 0..40 {
+            match peer.recv() {
+                ServerMessage::UserLocation { x: nx, y: ny, .. } => {
+                    assert!(nx >= teleport_x && ny == teleport_y,
+                        "向右走应改变 X：({teleport_x}, {teleport_y}) -> ({nx}, {ny})");
+                    walked = true;
+                    break;
+                }
+                ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectItem(_)
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::GainExperience { .. }
+                | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::HealthChanged { .. }
+                | ServerMessage::Chat { .. } => {}
+                other => panic!("期望移动包，收到 {other:?}"),
+            }
+        }
+        assert!(walked, "移动应收到 UserLocation");
+
+        peer.send(ClientMessage::Chat { message: "你好，Rust".to_string() });
+        let mut chatted = false;
+        for _ in 0..40 {
+            match peer.recv() {
+                ServerMessage::Chat { message, .. } => {
+                    if message.contains("你好，Rust") {
+                        chatted = true;
+                        break;
+                    }
+                }
+                ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectItem(_)
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::HealthChanged { .. } => {}
+                other => panic!("期望 Chat，收到 {other:?}"),
+            }
+        }
+        assert!(chatted, "聊天应收到广播");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn inventory_magic_and_pickup_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-items-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "itemuser".to_string(), password: "123456".to_string(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "物品测试".to_string(), gender: 0, class_id: 1,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        assert!(matches!(peer.recv(), ServerMessage::MapInformation(_)));
+        assert!(matches!(peer.recv(), ServerMessage::UserInformation(_)));
+        assert!(matches!(peer.recv(), ServerMessage::UserLocation { .. }));
+
+        // 读取进图后的 loadout：应有初始物品与技能。
+        let (mut gained, mut magics, mut _equips) = (0, 0, 0);
+        let mut done = false;
+        for _ in 0..300 {
+            match peer.recv() {
+                ServerMessage::GainedItem(_) => gained += 1,
+                ServerMessage::NewMagic(_) => magics += 1,
+                ServerMessage::EquipResult { .. } => _equips += 1,
+                ServerMessage::NewItemInfo(_) | ServerMessage::CharacterStats(_)
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
+                ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::KeepAlive { .. } => { done = true; }
+                other => panic!("期望进图包，收到 {other:?}"),
+            }
+            // 至少收到物品和技能，且已进入世界包阶段。
+            if gained >= 2 && magics >= 1 && done { break; }
+        }
+        assert!(gained >= 2, "新角色应有初始消耗品，实际 {gained}");
+        assert!(magics >= 1, "新角色应学会初始技能，实际 {magics}");
+
+        // 清空怪物，避免 AI 包干扰后续断言。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+        }
+        // 施放第一个技能，应收到 MagicCast（技能 31 火球术）。
+        peer.send(ClientMessage::Magic { spell: 31, direction: 2, target_id: 0 });
+        let mut cast = false;
+        for _ in 0..800 {
+            match peer.recv() {
+                ServerMessage::MagicCast { spell, .. } => { assert_eq!(spell, 31); cast = true; break; }
+                ServerMessage::HealthChanged { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectTurn { .. } => {}
+                other => panic!("期望技能包，收到 {other:?}"),
+            }
+        }
+        assert!(cast, "施放技能应收到 MagicCast");
+
+        // 在角色脚边放一件掉落物，验证拾取入包。
+        let (object_id, item_unique) = {
+            let mut guard = state.lock().unwrap();
+            let (px, py) = {
+                let c = guard.accounts.get("itemuser").unwrap()
+                    .characters.iter().find(|c| c.index == index).unwrap();
+                (c.x, c.y)
+            };
+            let item = guard.make_item(221, 1).unwrap(); // 木剑
+            let unique = item.unique_id;
+            let oid = guard.world.next_object_id;
+            guard.world.next_object_id += 1;
+            guard.world.ground_items.insert(oid, crate::state::GroundItem {
+                object_id: oid, item, name: "木剑".into(), image: 54, grade: 2,
+                x: px, y: py, from_monster: true, is_gold: false, gold_amount: 0,
+            });
+            (oid, unique)
+        };
+        peer.send(ClientMessage::PickUp { object_id });
+        let mut picked = false;
+        for _ in 0..30 {
+            match peer.recv() {
+                ServerMessage::GainedItem(item) => {
+                    assert_eq!(item.unique_id, item_unique);
+                    picked = true;
+                    break;
+                }
+                ServerMessage::ObjectRemove { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::KeepAlive { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::CharacterStats(_)
+                | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectGold { .. }
+                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectMagic { .. } | ServerMessage::MagicCast { .. }
+                | ServerMessage::HealthChanged { .. } => {}
+                other => panic!("期望拾取包，收到 {other:?}"),
+            }
+        }
+        assert!(picked, "拾取应收到 GainedItem");
+        // 校验背包确实增加。
+        let bag_len = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("itemuser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap().inventory.len()
+        };
+        assert!(bag_len >= 3, "拾取后背包应至少 3 件，实际 {bag_len}");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn special_effects_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-effects-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "effectuser".to_string(), password: "123456".to_string(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "效果测试".to_string(), gender: 0, class_id: 2,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        assert!(matches!(peer.recv(), ServerMessage::MapInformation(_)));
+        assert!(matches!(peer.recv(), ServerMessage::UserInformation(_)));
+        assert!(matches!(peer.recv(), ServerMessage::UserLocation { .. }));
+
+        // 进图后应收到装备属性汇总包。
+        let mut got_stats = false;
+        for _ in 0..400 {
+            match peer.recv() {
+                ServerMessage::CharacterStats(stats) => {
+                    assert!(stats.max_hp > 100);
+                    got_stats = true;
+                    break;
+                }
+                ServerMessage::NewItemInfo(_) | ServerMessage::GainedItem(_)
+                | ServerMessage::NewMagic(_) | ServerMessage::EquipResult { .. }
+                | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望进图包，收到 {other:?}"),
+            }
+        }
+        assert!(got_stats, "进图应下发 CharacterStats");
+
+        // 把进图后排队的怪物/NPC 世界包读完，避免干扰后续技能断言。
+        let (expected_monsters, expected_npcs) = {
+            let guard = state.lock().unwrap();
+            (guard.world.monsters.len(), guard.world.npcs.len())
+        };
+        let (mut seen_monsters, mut seen_npcs) = (0usize, 0usize);
+        for _ in 0..(expected_monsters + expected_npcs + 120) {
+            match peer.recv() {
+                ServerMessage::ObjectMonster(_) => seen_monsters += 1,
+                ServerMessage::ObjectNpc(_) => seen_npcs += 1,
+                ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望世界包，收到 {other:?}"),
+            }
+            if seen_monsters >= expected_monsters && seen_npcs >= expected_npcs { break; }
+        }
+
+        // 准备：低血量、高蓝量，清空怪物后放一只可控目标，并补学毒/召唤技能。
+        let target_id = {
+            let mut guard = state.lock().unwrap();
+            let Some(monster) = guard.world.monsters.values().next().cloned() else {
+                panic!("地图应刷出怪物");
+            };
+            guard.world.monsters.clear();
+            let mut target = monster;
+            target.x = 300;
+            target.y = 620;
+            target.hp = target.max_hp;
+            target.respawn_at = None;
+            target.buffs.clear();
+            let tid = target.object_id;
+            guard.world.monsters.insert(tid, target);
+            if let Some(character) = guard.accounts.get_mut("effectuser")
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
+            {
+                character.hp = 20;
+                character.mp = 300;
+                for spell in [63u8, 65u8] {
+                    if !character.magics.iter().any(|m| m.spell == spell) {
+                        character.magics.push(crate::state::CharacterMagic {
+                            spell, level: 1, experience: 0,
+                        });
+                    }
+                }
+            }
+            tid
+        };
+
+        // 治愈术：治疗专属效果应回血并广播状态。
+        peer.send(ClientMessage::Magic { spell: 61, direction: 2, target_id: 0 });
+        let (mut healed, mut heal_status) = (false, false);
+        for _ in 0..120 {
+            match peer.recv() {
+                ServerMessage::HealthChanged { hp, .. } if hp > 20 => healed = true,
+                ServerMessage::StatusEffect { effect: 5, .. } => heal_status = true,
+                ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::HealthChanged { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
+                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望治疗包，收到 {other:?}"),
+            }
+            if healed && heal_status { break; }
+        }
+        assert!(healed, "治愈术应回复生命");
+        assert!(heal_status, "治愈术应广播治疗状态");
+
+        // 施毒术：减益专属效果应给怪物挂中毒状态并跳伤。
+        peer.send(ClientMessage::Magic { spell: 63, direction: 2, target_id });
+        let mut poisoned = false;
+        for _ in 0..120 {
+            match peer.recv() {
+                ServerMessage::StatusEffect { effect: 1, .. } => poisoned = true,
+                ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::GainExperience { .. }
+                | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
+                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望中毒包，收到 {other:?}"),
+            }
+            if poisoned { break; }
+        }
+        assert!(poisoned, "施毒术应广播中毒状态");
+        let poison_ticks = {
+            let guard = state.lock().unwrap();
+            guard.world.monsters.get(&target_id).map(|m| m.poison_ticks).unwrap_or(0)
+        };
+        assert!(poison_ticks > 0, "怪物应处于中毒跳伤状态");
+
+        // 召唤骷髅：专属召唤效果应新增召唤兽对象。
+        peer.send(ClientMessage::Magic { spell: 65, direction: 2, target_id: 0 });
+        let mut summoned = false;
+        for _ in 0..120 {
+            match peer.recv() {
+                ServerMessage::ObjectMonster(_) => summoned = true,
+                ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望召唤包，收到 {other:?}"),
+            }
+            if summoned { break; }
+        }
+        assert!(summoned, "召唤技能应产生召唤兽");
+        let pet_count = {
+            let guard = state.lock().unwrap();
+            guard.world.monsters.values().filter(|m| m.is_pet).count()
+        };
+        assert!(pet_count > 0, "世界中应存在召唤兽");
+
+        // 金币掉落拾取：地面金币应直接增加角色金币，而非进背包。
+        let gold_object = {
+            let mut guard = state.lock().unwrap();
+            let (px, py) = guard.accounts.get("effectuser").unwrap()
+                .characters.iter().find(|c| c.index == index).map(|c| (c.x, c.y)).unwrap();
+            let oid = guard.world.next_object_id;
+            guard.world.next_object_id += 1;
+            guard.world.ground_items.insert(oid, crate::state::GroundItem {
+                object_id: oid, item: Default::default(), name: "金币×120".into(),
+                image: 0, grade: 0, x: px, y: py, from_monster: true,
+                is_gold: true, gold_amount: 120,
+            });
+            oid
+        };
+        peer.send(ClientMessage::PickUp { object_id: gold_object });
+        let mut gained_gold = false;
+        for _ in 0..60 {
+            match peer.recv() {
+                ServerMessage::GainGold { amount, total } => {
+                    assert_eq!(amount, 120);
+                    assert!(total >= 120);
+                    gained_gold = true;
+                    break;
+                }
+                ServerMessage::ObjectRemove { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::ObjectGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望金币包，收到 {other:?}"),
+            }
+        }
+        assert!(gained_gold, "拾取金币应收到 GainGold");
+
+        // 卸下装备后应重新下发包含专属属性的 CharacterStats。
+        peer.send(ClientMessage::RemoveItem { slot: 0 });
+        let mut stats_after_unequip = false;
+        for _ in 0..60 {
+            match peer.recv() {
+                ServerMessage::CharacterStats(_) => { stats_after_unequip = true; break; }
+                ServerMessage::EquipResult { .. } | ServerMessage::Chat { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望属性包，收到 {other:?}"),
+            }
+        }
+        assert!(stats_after_unequip, "装备变化应刷新 CharacterStats");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_script_dialogue_and_map_change_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-script-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0" || m.file == "3").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "scripttest".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "脚本测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+
+        // 比奇省传送员（NPC #387）使用真实脚本文档：@main -> @safezone -> @safemengzhong。
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 387)
+                .map(|(id, _)| *id).expect("比奇省应有传送员 NPC")
+        };
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@main".into() });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NPC 对话，收到 {other:?}"),
+        };
+        assert!(lines.join("\n").contains("安全区域"), "应执行真实 NPC 脚本");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@safezone".into() });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望传送菜单，收到 {other:?}"),
+        };
+        assert!(lines.join("\n").contains("盟重省"), "脚本应生成传送按钮");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@safemengzhong".into() });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望盟重菜单，收到 {other:?}"),
+        };
+        assert!(lines.join("\n").contains("土城"), "脚本应生成盟重落点按钮");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@go_safemengzhong".into() });
+        let map_changed = peer.recv_until(|m| matches!(m, ServerMessage::MapChanged { .. }));
+        let ServerMessage::MapChanged { info, x, y, .. } = map_changed else { unreachable!() };
+        assert_eq!(info.file_name, "3");
+        assert_eq!((x, y), (330, 330));
+
+        let (map, gold) = {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("scripttest").and_then(|a| {
+                a.characters.iter().find(|c| c.index == index)
+            }).unwrap();
+            (character.map.clone(), character.gold)
+        };
+        assert_eq!(map, "3");
+        assert_eq!(gold, 5000, "传送员脚本不应扣金币");
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.worlds.contains_key("0"), "原地图世界应保留");
+            assert_eq!(guard.current_map, "3");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+}

@@ -1,0 +1,23 @@
+# Rust 构建产物
+/target/
+**/target/
+
+# 本地账号库与运行时数据
+/data/
+**/data/
+*.db-journal
+*.sqlite-journal
+
+# 编辑器 / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# WorkBuddy 本地工作记录
+.workbuddy/

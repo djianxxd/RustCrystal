@@ -1,0 +1,1817 @@
+//! 与 Crystal C# 服务端/客户端兼容的二进制封包协议。
+//!
+//! 帧格式：`u16 length | i16 packet_id | body`。length 包含 4 字节包头。
+//! body 使用 .NET BinaryWriter 的编码：小端整数、bool 为 1 字节、
+//! string 为 7-bit 编码的 UTF-8 字节数 + 字节内容。
+
+pub mod ids {
+    pub mod c {
+        pub const CLIENT_VERSION: i16 = 0;
+        pub const DISCONNECT: i16 = 1;
+        pub const KEEP_ALIVE: i16 = 2;
+        pub const NEW_ACCOUNT: i16 = 3;
+        pub const CHANGE_PASSWORD: i16 = 4;
+        pub const LOGIN: i16 = 5;
+        pub const NEW_CHARACTER: i16 = 6;
+        pub const DELETE_CHARACTER: i16 = 7;
+        pub const START_GAME: i16 = 8;
+        pub const LOGOUT: i16 = 9;
+        pub const TURN: i16 = 10;
+        pub const WALK: i16 = 11;
+        pub const RUN: i16 = 12;
+        pub const CHAT: i16 = 13;
+        pub const MOVE_ITEM: i16 = 14;
+        pub const EQUIP_ITEM: i16 = 18;
+        pub const REMOVE_ITEM: i16 = 19;
+        pub const USE_ITEM: i16 = 22;
+        pub const DROP_ITEM: i16 = 23;
+        pub const PICK_UP: i16 = 35;
+        pub const ATTACK: i16 = 47;
+        pub const CALL_NPC: i16 = 50;
+        pub const MAGIC: i16 = 58;
+    }
+
+    pub mod s {
+        pub const CONNECTED: i16 = 0;
+        pub const CLIENT_VERSION: i16 = 1;
+        pub const DISCONNECT: i16 = 2;
+        pub const KEEP_ALIVE: i16 = 3;
+        pub const NEW_ACCOUNT: i16 = 4;
+        pub const LOGIN: i16 = 7;
+        pub const LOGIN_SUCCESS: i16 = 9;
+        pub const NEW_CHARACTER: i16 = 10;
+        pub const NEW_CHARACTER_SUCCESS: i16 = 11;
+        pub const DELETE_CHARACTER: i16 = 12;
+        pub const DELETE_CHARACTER_SUCCESS: i16 = 13;
+        pub const START_GAME: i16 = 14;
+        pub const MAP_INFORMATION: i16 = 17;
+        pub const USER_INFORMATION: i16 = 21;
+        pub const USER_LOCATION: i16 = 23;
+        pub const OBJECT_PLAYER: i16 = 24;
+        pub const OBJECT_REMOVE: i16 = 26;
+        pub const OBJECT_TURN: i16 = 27;
+        pub const OBJECT_WALK: i16 = 28;
+        pub const OBJECT_RUN: i16 = 29;
+        pub const CHAT: i16 = 30;
+        pub const OBJECT_MONSTER: i16 = 71;
+        pub const OBJECT_ATTACK: i16 = 72;
+        pub const STRUCK: i16 = 73;
+        pub const OBJECT_STRUCK: i16 = 74;
+        pub const DAMAGE_INDICATOR: i16 = 75;
+        pub const HEALTH_CHANGED: i16 = 77;
+        pub const DEATH: i16 = 80;
+        pub const OBJECT_DIED: i16 = 81;
+        pub const GAIN_EXPERIENCE: i16 = 85;
+        pub const OBJECT_NPC: i16 = 92;
+        pub const NPC_RESPONSE: i16 = 93;
+        pub const NEW_ITEM_INFO: i16 = 32;
+        pub const OBJECT_ITEM: i16 = 64;
+        pub const GAINED_ITEM: i16 = 66;
+        pub const DELETE_ITEM: i16 = 79;
+        pub const NEW_MAGIC: i16 = 117;
+        pub const MAGIC: i16 = 120;
+        pub const MAGIC_CAST: i16 = 122;
+        pub const OBJECT_MAGIC: i16 = 123;
+        pub const CHARACTER_STATS: i16 = 124;
+        pub const GAIN_GOLD: i16 = 125;
+        pub const OBJECT_GOLD: i16 = 126;
+        pub const STATUS_EFFECT: i16 = 127;
+        pub const MAP_CHANGED: i16 = 98;
+        pub const EQUIP_ITEM: i16 = 38;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SelectInfo {
+    pub index: i32,
+    pub name: String,
+    pub level: u16,
+    pub class_id: u8,
+    pub gender: u8,
+    pub last_access: i64,
+}
+
+impl SelectInfo {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.index);
+        w.string(&self.name);
+        w.u16(self.level);
+        w.u8(self.class_id);
+        w.u8(self.gender);
+        w.i64(self.last_access);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            index: r.i32()?,
+            name: r.string()?,
+            level: r.u16()?,
+            class_id: r.u8()?,
+            gender: r.u8()?,
+            last_access: r.i64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MapInfoPacket {
+    pub map_index: i32,
+    pub file_name: String,
+    pub title: String,
+    pub mini_map: u16,
+    pub big_map: u16,
+    pub light: u8,
+    pub lightning: bool,
+    pub fire: bool,
+    pub dark_light: u8,
+    pub music: u16,
+    pub weather: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UserInfoPacket {
+    pub object_id: u32,
+    pub real_id: u32,
+    pub name: String,
+    pub class_id: u8,
+    pub gender: u8,
+    pub level: u16,
+    pub x: i32,
+    pub y: i32,
+    pub direction: u8,
+    pub hair: u8,
+    pub hp: i32,
+    pub mp: i32,
+    pub experience: i64,
+    pub max_experience: i64,
+    pub gold: u32,
+    pub credit: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectPlayerPacket {
+    pub object_id: u32,
+    pub name: String,
+    pub class_id: u8,
+    pub gender: u8,
+    pub level: u16,
+    pub x: i32,
+    pub y: i32,
+    pub direction: u8,
+}
+
+/// S.ObjectMonster：字段顺序与 Crystal ServerPackets.cs 完全一致。
+#[derive(Clone, Debug, Default)]
+pub struct ObjectMonsterPacket {
+    pub object_id: u32,
+    pub name: String,
+    pub name_colour: i32,
+    pub x: i32,
+    pub y: i32,
+    pub image: u16,
+    pub direction: u8,
+    pub effect: u8,
+    pub ai: u8,
+    pub light: u8,
+    pub dead: bool,
+    pub skeleton: bool,
+    pub poison: u16,
+    pub hidden: bool,
+    pub shock_time: i64,
+    pub binding_shot_center: bool,
+    pub extra: bool,
+    pub extra_byte: u8,
+    pub master_id: u32,
+    pub rarity: u8,
+    pub buffs: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ObjectNpcPacket {
+    pub object_id: u32,
+    pub name: String,
+    pub name_colour: i32,
+    pub image: u16,
+    pub colour: i32,
+    pub x: i32,
+    pub y: i32,
+    pub direction: u8,
+    pub quest_ids: Vec<i32>,
+}
+
+/// 玩家背包装备栏里的一个物品实例（对应 C# UserItem 的核心字段）。
+#[derive(Clone, Debug, Default)]
+pub struct UserItemView {
+    pub unique_id: u64,
+    pub item_index: i32,
+    pub name: String,
+    pub image: u16,
+    pub count: u16,
+    pub current_dura: u16,
+    pub max_dura: u16,
+    pub grade: u8,
+}
+
+impl UserItemView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.u64(self.unique_id);
+        w.i32(self.item_index);
+        w.string(&self.name);
+        w.u16(self.image);
+        w.u16(self.count);
+        w.u16(self.current_dura);
+        w.u16(self.max_dura);
+        w.u8(self.grade);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            unique_id: r.u64()?,
+            item_index: r.i32()?,
+            name: r.string()?,
+            image: r.u16()?,
+            count: r.u16()?,
+            current_dura: r.u16()?,
+            max_dura: r.u16()?,
+            grade: r.u8()?,
+        })
+    }
+}
+
+/// 物品模板说明（S.NewItemInfo）：把物品索引对应的名称/图标/分类下发，供客户端展示。
+#[derive(Clone, Debug, Default)]
+pub struct ItemInfoView {
+    pub item_index: i32,
+    pub name: String,
+    pub image: u16,
+    pub kind: u8,
+}
+
+/// 客户端技能栏里的一项（对应 C# ClientMagic）。
+#[derive(Clone, Debug, Default)]
+pub struct ClientMagicView {
+    pub spell: u8,
+    pub name: String,
+    pub level: u8,
+    pub experience: u16,
+    pub icon: u8,
+    pub base_cost: u8,
+    pub level_cost: u8,
+    pub range: u8,
+}
+
+impl ClientMagicView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.u8(self.spell);
+        w.string(&self.name);
+        w.u8(self.level);
+        w.u16(self.experience);
+        w.u8(self.icon);
+        w.u8(self.base_cost);
+        w.u8(self.level_cost);
+        w.u8(self.range);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            spell: r.u8()?,
+            name: r.string()?,
+            level: r.u8()?,
+            experience: r.u16()?,
+            icon: r.u8()?,
+            base_cost: r.u8()?,
+            level_cost: r.u8()?,
+            range: r.u8()?,
+        })
+    }
+}
+
+/// 角色当前战斗属性与装备专属效果汇总（Rust 端扩展包）。
+#[derive(Clone, Debug, Default)]
+pub struct CharacterStatsView {
+    pub max_hp: i32,
+    pub max_mp: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+    pub min_mc: i32,
+    pub max_mc: i32,
+    pub min_sc: i32,
+    pub max_sc: i32,
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub luck: i32,
+    pub crit: i32,
+    pub lifesteal: i32,
+    pub gold: u32,
+}
+
+impl CharacterStatsView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.max_hp); w.i32(self.max_mp);
+        w.i32(self.min_dc); w.i32(self.max_dc);
+        w.i32(self.min_mc); w.i32(self.max_mc);
+        w.i32(self.min_sc); w.i32(self.max_sc);
+        w.i32(self.min_ac); w.i32(self.max_ac);
+        w.i32(self.luck); w.i32(self.crit); w.i32(self.lifesteal);
+        w.u32(self.gold);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            max_hp: r.i32()?, max_mp: r.i32()?,
+            min_dc: r.i32()?, max_dc: r.i32()?,
+            min_mc: r.i32()?, max_mc: r.i32()?,
+            min_sc: r.i32()?, max_sc: r.i32()?,
+            min_ac: r.i32()?, max_ac: r.i32()?,
+            luck: r.i32()?, crit: r.i32()?, lifesteal: r.i32()?,
+            gold: r.u32()?,
+        })
+    }
+}
+
+/// 地面掉落物（S.ObjectItem）。
+#[derive(Clone, Debug, Default)]
+pub struct ObjectItemPacket {
+    pub object_id: u32,
+    pub name: String,
+    pub name_colour: i32,
+    pub x: i32,
+    pub y: i32,
+    pub image: u16,
+    pub grade: u8,
+    pub from_monster: bool,
+}
+
+/// 客户端 -> 服务端。
+#[derive(Clone, Debug)]
+pub enum ClientMessage {
+    ClientVersion { hash: Vec<u8> },
+    Disconnect,
+    KeepAlive { time: i64 },
+    NewAccount {
+        account: String,
+        password: String,
+        user_name: String,
+    },
+    Login {
+        account: String,
+        password: String,
+        nonce: String,
+    },
+    NewCharacter {
+        name: String,
+        gender: u8,
+        class_id: u8,
+    },
+    DeleteCharacter {
+        index: i32,
+    },
+    StartGame {
+        index: i32,
+    },
+    Logout,
+    Turn {
+        direction: u8,
+    },
+    Walk {
+        direction: u8,
+    },
+    Run {
+        direction: u8,
+    },
+    Chat {
+        message: String,
+    },
+    Attack {
+        direction: u8,
+        spell: u8,
+    },
+    CallNpc {
+        object_id: u32,
+        key: String,
+    },
+    PickUp {
+        object_id: u32,
+    },
+    UseItem {
+        unique_id: u64,
+    },
+    DropItem {
+        unique_id: u64,
+        count: u16,
+    },
+    EquipItem {
+        unique_id: u64,
+        slot: u8,
+    },
+    RemoveItem {
+        slot: u8,
+    },
+    Magic {
+        spell: u8,
+        direction: u8,
+        target_id: u32,
+    },
+}
+
+/// 服务端 -> 客户端。
+#[derive(Clone, Debug)]
+pub enum ServerMessage {
+    Connected { nonce: String },
+    ClientVersion { result: u8 },
+    Disconnect { reason: u8 },
+    KeepAlive { time: i64 },
+    Login { result: u8 },
+    NewAccount { result: u8 },
+    LoginSuccess { characters: Vec<SelectInfo> },
+    NewCharacter { result: u8 },
+    NewCharacterSuccess { info: SelectInfo },
+    DeleteCharacter { result: u8 },
+    DeleteCharacterSuccess { index: i32 },
+    StartGame { result: u8, resolution: i32, assist: bool },
+    MapInformation(MapInfoPacket),
+    UserInformation(UserInfoPacket),
+    UserLocation { x: i32, y: i32, direction: u8 },
+    ObjectPlayer(ObjectPlayerPacket),
+    ObjectRemove { object_id: u32 },
+    ObjectTurn { object_id: u32, direction: u8 },
+    ObjectWalk { object_id: u32, x: i32, y: i32, direction: u8 },
+    ObjectRun { object_id: u32, x: i32, y: i32, direction: u8 },
+    Chat { message: String, chat_type: u8 },
+    ObjectMonster(ObjectMonsterPacket),
+    ObjectNpc(ObjectNpcPacket),
+    ObjectAttack { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, level: u8, kind: u8 },
+    Struck { attacker_id: u32 },
+    ObjectStruck { object_id: u32, attacker_id: u32, x: i32, y: i32, direction: u8 },
+    DamageIndicator { damage: i32, kind: u8, object_id: u32 },
+    HealthChanged { hp: i32, mp: i32 },
+    Death,
+    ObjectDied { object_id: u32, x: i32, y: i32, direction: u8, kind: u8 },
+    GainExperience { amount: u32 },
+    NpcResponse { lines: Vec<String> },
+    /// S.MapChanged：换图后客户端重建地图并刷新坐标。
+    MapChanged {
+        info: MapInfoPacket,
+        x: i32,
+        y: i32,
+        direction: u8,
+    },
+    NewItemInfo(ItemInfoView),
+    ObjectItem(ObjectItemPacket),
+    GainedItem(UserItemView),
+    DeleteItem { unique_id: u64, count: u16 },
+    NewMagic(ClientMagicView),
+    EquipResult { unique_id: u64, slot: u8, success: bool },
+    MagicCast { object_id: u32, spell: u8, target_id: u32 },
+    ObjectMagic { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, target_id: u32 },
+    CharacterStats(CharacterStatsView),
+    GainGold { amount: u32, total: u32 },
+    ObjectGold { object_id: u32, amount: u32, x: i32, y: i32 },
+    StatusEffect { target_id: u32, effect: u8, duration_secs: u16, value: i32 },
+}
+
+pub struct PacketWriter {
+    buf: Vec<u8>,
+}
+
+impl PacketWriter {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn bool(&mut self, v: bool) {
+        self.u8(if v { 1 } else { 0 });
+    }
+
+    pub fn i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn bytes(&mut self, v: &[u8]) {
+        self.buf.extend_from_slice(v);
+    }
+
+    pub fn string(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        write_7bit_len(&mut self.buf, bytes.len());
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+fn write_7bit_len(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+pub struct PacketReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PacketReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err(format!("封包体越界：需要 {} 字节，剩余 {}", n, self.data.len() - self.pos));
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn bool(&mut self) -> Result<bool, String> {
+        Ok(self.u8()? != 0)
+    }
+
+    pub fn i16(&mut self) -> Result<i16, String> {
+        let b = self.take(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    pub fn u16(&mut self) -> Result<u16, String> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    pub fn i32(&mut self) -> Result<i32, String> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn i64(&mut self) -> Result<i64, String> {
+        let b = self.take(8)?;
+        Ok(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    pub fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    pub fn bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        Ok(self.take(n)?.to_vec())
+    }
+
+    pub fn string(&mut self) -> Result<String, String> {
+        let mut len = 0usize;
+        let mut shift = 0;
+        loop {
+            let b = self.u8()?;
+            len |= ((b & 0x7F) as usize) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 35 {
+                return Err("字符串长度字段非法".into());
+            }
+        }
+        if len > self.data.len() - self.pos {
+            return Err(format!("字符串长度 {} 超过剩余 {}", len, self.data.len() - self.pos));
+        }
+        let bytes = self.take(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+}
+
+fn framed(id: i16, body: Vec<u8>) -> Vec<u8> {
+    let len = 4 + body.len();
+    if len > u16::MAX as usize {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// 从累积缓冲中拆出完整帧；半包留在缓冲里，未知包 ID 直接跳过。
+pub fn take_frames(buffer: &mut Vec<u8>) -> Result<Vec<(i16, Vec<u8>)>, String> {
+    let mut frames = Vec::new();
+    loop {
+        if buffer.len() < 4 {
+            break;
+        }
+        let len = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let id = i16::from_le_bytes([buffer[2], buffer[3]]);
+        if len < 4 {
+            return Err(format!("非法包长度 {len}"));
+        }
+        if buffer.len() < len {
+            break;
+        }
+        frames.push((id, buffer[4..len].to_vec()));
+        buffer.drain(..len);
+    }
+    Ok(frames)
+}
+
+pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, String> {
+    let mut r = PacketReader::new(body);
+    let msg = match id {
+        ids::c::CLIENT_VERSION => {
+            let n = r.i32()?;
+            if n < 0 || n as usize > r.remaining() {
+                return Err("版本哈希长度非法".into());
+            }
+            ClientMessage::ClientVersion { hash: r.bytes(n as usize)? }
+        }
+        ids::c::DISCONNECT => ClientMessage::Disconnect,
+        ids::c::KEEP_ALIVE => ClientMessage::KeepAlive { time: r.i64()? },
+        ids::c::NEW_ACCOUNT => ClientMessage::NewAccount {
+            account: r.string()?,
+            password: r.string()?,
+            // 原协议还有 BirthDate(i64)、UserName、SecretQuestion、SecretAnswer、EMail。
+            // 这里只取用户名；其余字段按长度跳过即可保持兼容。
+            user_name: {
+                let _birth = r.i64()?;
+                r.string()?
+            },
+        },
+        ids::c::LOGIN => ClientMessage::Login {
+            account: r.string()?,
+            password: r.string()?,
+            nonce: r.string()?,
+        },
+        ids::c::NEW_CHARACTER => ClientMessage::NewCharacter {
+            name: r.string()?,
+            gender: r.u8()?,
+            class_id: r.u8()?,
+        },
+        ids::c::DELETE_CHARACTER => ClientMessage::DeleteCharacter { index: r.i32()? },
+        ids::c::START_GAME => ClientMessage::StartGame { index: r.i32()? },
+        ids::c::LOGOUT => ClientMessage::Logout,
+        ids::c::TURN => ClientMessage::Turn { direction: r.u8()? },
+        ids::c::WALK => ClientMessage::Walk { direction: r.u8()? },
+        ids::c::RUN => ClientMessage::Run { direction: r.u8()? },
+        ids::c::CHAT => {
+            let message = r.string()?;
+            // LinkedItems 数量，Rust 客户端固定发 0。
+            let _count = r.i32()?;
+            ClientMessage::Chat { message }
+        }
+        ids::c::ATTACK => ClientMessage::Attack {
+            direction: r.u8()?,
+            spell: r.u8()?,
+        },
+        ids::c::CALL_NPC => ClientMessage::CallNpc {
+            object_id: r.u32()?,
+            key: r.string()?,
+        },
+        // 纵切自定义 PickUp：带地面物品 object_id（原 C# PickUp 为空包）。
+        ids::c::PICK_UP => ClientMessage::PickUp { object_id: r.u32()? },
+        ids::c::USE_ITEM => ClientMessage::UseItem { unique_id: r.u64()? },
+        ids::c::DROP_ITEM => ClientMessage::DropItem {
+            unique_id: r.u64()?,
+            count: r.u16()?,
+        },
+        ids::c::EQUIP_ITEM => ClientMessage::EquipItem {
+            unique_id: r.u64()?,
+            slot: r.u8()?,
+        },
+        ids::c::REMOVE_ITEM => ClientMessage::RemoveItem { slot: r.u8()? },
+        ids::c::MAGIC => ClientMessage::Magic {
+            spell: r.u8()?,
+            direction: r.u8()?,
+            target_id: r.u32()?,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(msg))
+}
+
+pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, String> {
+    let mut r = PacketReader::new(body);
+    let msg = match id {
+        ids::s::CONNECTED => ServerMessage::Connected { nonce: r.string()? },
+        ids::s::CLIENT_VERSION => ServerMessage::ClientVersion { result: r.u8()? },
+        ids::s::DISCONNECT => ServerMessage::Disconnect { reason: r.u8()? },
+        ids::s::KEEP_ALIVE => ServerMessage::KeepAlive { time: r.i64()? },
+        ids::s::LOGIN => ServerMessage::Login { result: r.u8()? },
+        ids::s::NEW_ACCOUNT => ServerMessage::NewAccount { result: r.u8()? },
+        ids::s::LOGIN_SUCCESS => {
+            let count = r.i32()?;
+            if count < 0 || count > 512 {
+                return Err("角色数量非法".into());
+            }
+            let mut characters = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                characters.push(SelectInfo::decode(&mut r)?);
+            }
+            ServerMessage::LoginSuccess { characters }
+        }
+        ids::s::NEW_CHARACTER => ServerMessage::NewCharacter { result: r.u8()? },
+        ids::s::NEW_CHARACTER_SUCCESS => ServerMessage::NewCharacterSuccess {
+            info: SelectInfo::decode(&mut r)?,
+        },
+        ids::s::DELETE_CHARACTER => ServerMessage::DeleteCharacter { result: r.u8()? },
+        ids::s::DELETE_CHARACTER_SUCCESS => ServerMessage::DeleteCharacterSuccess { index: r.i32()? },
+        ids::s::START_GAME => ServerMessage::StartGame {
+            result: r.u8()?,
+            resolution: r.i32()?,
+            assist: r.bool()?,
+        },
+        ids::s::MAP_INFORMATION => {
+            let map_index = r.i32()?;
+            let file_name = r.string()?;
+            let title = r.string()?;
+            let mini_map = r.u16()?;
+            let big_map = r.u16()?;
+            let light = r.u8()?;
+            let flags = r.u8()?;
+            ServerMessage::MapInformation(MapInfoPacket {
+                map_index,
+                file_name,
+                title,
+                mini_map,
+                big_map,
+                light,
+                lightning: flags & 0x01 != 0,
+                fire: flags & 0x02 != 0,
+                dark_light: r.u8()?,
+                music: r.u16()?,
+                weather: r.u16()?,
+            })
+        }
+        ids::s::USER_INFORMATION => {
+            let object_id = r.u32()?;
+            let real_id = r.u32()?;
+            let name = r.string()?;
+            let _guild = r.string()?;
+            let _rank = r.string()?;
+            let _colour = r.i32()?;
+            let class_id = r.u8()?;
+            let gender = r.u8()?;
+            let level = r.u16()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let direction = r.u8()?;
+            let hair = r.u8()?;
+            let hp = r.i32()?;
+            let mp = r.i32()?;
+            let experience = r.i64()?;
+            let max_experience = r.i64()?;
+            // 后续字段（技能/物品等）由 Rust 客户端按需跳过；服务器固定发空表。
+            ServerMessage::UserInformation(UserInfoPacket {
+                object_id,
+                real_id,
+                name,
+                class_id,
+                gender,
+                level,
+                x,
+                y,
+                direction,
+                hair,
+                hp,
+                mp,
+                experience,
+                max_experience,
+                gold: 0,
+                credit: 0,
+            })
+        }
+        ids::s::USER_LOCATION => ServerMessage::UserLocation {
+            x: r.i32()?,
+            y: r.i32()?,
+            direction: r.u8()?,
+        },
+        ids::s::OBJECT_PLAYER => {
+            let object_id = r.u32()?;
+            let name = r.string()?;
+            let _guild = r.string()?;
+            let _rank = r.string()?;
+            let _colour = r.i32()?;
+            let class_id = r.u8()?;
+            let gender = r.u8()?;
+            let level = r.u16()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let direction = r.u8()?;
+            ServerMessage::ObjectPlayer(ObjectPlayerPacket {
+                object_id,
+                name,
+                class_id,
+                gender,
+                level,
+                x,
+                y,
+                direction,
+            })
+        }
+        ids::s::OBJECT_REMOVE => ServerMessage::ObjectRemove { object_id: r.u32()? },
+        ids::s::OBJECT_TURN => ServerMessage::ObjectTurn {
+            object_id: r.u32()?,
+            direction: r.u8()?,
+        },
+        ids::s::OBJECT_WALK => ServerMessage::ObjectWalk {
+            object_id: r.u32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            direction: r.u8()?,
+        },
+        ids::s::OBJECT_RUN => ServerMessage::ObjectRun {
+            object_id: r.u32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            direction: r.u8()?,
+        },
+        ids::s::CHAT => ServerMessage::Chat {
+            message: r.string()?,
+            chat_type: r.u8()?,
+        },
+        ids::s::OBJECT_MONSTER => ServerMessage::ObjectMonster(ObjectMonsterPacket {
+            object_id: r.u32()?,
+            name: r.string()?,
+            name_colour: r.i32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            image: r.u16()?,
+            direction: r.u8()?,
+            effect: r.u8()?,
+            ai: r.u8()?,
+            light: r.u8()?,
+            dead: r.bool()?,
+            skeleton: r.bool()?,
+            poison: r.u16()?,
+            hidden: r.bool()?,
+            shock_time: r.i64()?,
+            binding_shot_center: r.bool()?,
+            extra: r.bool()?,
+            extra_byte: r.u8()?,
+            master_id: r.u32()?,
+            rarity: r.u8()?,
+            buffs: {
+                let count = r.i32()?;
+                if !(0..=64).contains(&count) {
+                    return Err("怪物 Buff 数量非法".into());
+                }
+                let mut buffs = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    buffs.push(r.u8()?);
+                }
+                buffs
+            },
+        }),
+        ids::s::OBJECT_NPC => {
+            let object_id = r.u32()?;
+            let name = r.string()?;
+            let name_colour = r.i32()?;
+            let image = r.u16()?;
+            let colour = r.i32()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let direction = r.u8()?;
+            let count = r.i32()?;
+            if !(0..=128).contains(&count) {
+                return Err("NPC 任务数量非法".into());
+            }
+            let mut quest_ids = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                quest_ids.push(r.i32()?);
+            }
+            ServerMessage::ObjectNpc(ObjectNpcPacket {
+                object_id, name, name_colour, image, colour, x, y, direction, quest_ids,
+            })
+        }
+        ids::s::OBJECT_ATTACK => ServerMessage::ObjectAttack {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+            spell: r.u8()?, level: r.u8()?, kind: r.u8()?,
+        },
+        ids::s::STRUCK => ServerMessage::Struck { attacker_id: r.u32()? },
+        ids::s::OBJECT_STRUCK => ServerMessage::ObjectStruck {
+            object_id: r.u32()?, attacker_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::DAMAGE_INDICATOR => ServerMessage::DamageIndicator {
+            damage: r.i32()?, kind: r.u8()?, object_id: r.u32()?,
+        },
+        ids::s::HEALTH_CHANGED => ServerMessage::HealthChanged { hp: r.i32()?, mp: r.i32()? },
+        ids::s::DEATH => ServerMessage::Death,
+        ids::s::OBJECT_DIED => ServerMessage::ObjectDied {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?, kind: r.u8()?,
+        },
+        ids::s::GAIN_EXPERIENCE => ServerMessage::GainExperience { amount: r.u32()? },
+        ids::s::NPC_RESPONSE => {
+            let count = r.i32()?;
+            if !(0..=64).contains(&count) {
+                return Err("NPC 对话行数非法".into());
+            }
+            let mut lines = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                lines.push(r.string()?);
+            }
+            ServerMessage::NpcResponse { lines }
+        }
+        ids::s::MAP_CHANGED => {
+            let map_index = r.i32()?;
+            let file_name = r.string()?;
+            let title = r.string()?;
+            let mini_map = r.u16()?;
+            let big_map = r.u16()?;
+            let light = r.u8()?;
+            let flags = r.u8()?;
+            let info = MapInfoPacket {
+                map_index,
+                file_name,
+                title,
+                mini_map,
+                big_map,
+                light,
+                lightning: flags & 0x01 != 0,
+                fire: flags & 0x02 != 0,
+                dark_light: r.u8()?,
+                music: r.u16()?,
+                weather: r.u16()?,
+            };
+            ServerMessage::MapChanged {
+                info,
+                x: r.i32()?,
+                y: r.i32()?,
+                direction: r.u8()?,
+            }
+        }
+        ids::s::NEW_ITEM_INFO => ServerMessage::NewItemInfo(ItemInfoView {
+            item_index: r.i32()?,
+            name: r.string()?,
+            image: r.u16()?,
+            kind: r.u8()?,
+        }),
+        ids::s::OBJECT_ITEM => ServerMessage::ObjectItem(ObjectItemPacket {
+            object_id: r.u32()?,
+            name: r.string()?,
+            name_colour: r.i32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            image: r.u16()?,
+            grade: r.u8()?,
+            from_monster: r.bool()?,
+        }),
+        ids::s::GAINED_ITEM => ServerMessage::GainedItem(UserItemView::decode(&mut r)?),
+        ids::s::DELETE_ITEM => ServerMessage::DeleteItem {
+            unique_id: r.u64()?,
+            count: r.u16()?,
+        },
+        ids::s::NEW_MAGIC => ServerMessage::NewMagic(ClientMagicView::decode(&mut r)?),
+        ids::s::EQUIP_ITEM => ServerMessage::EquipResult {
+            unique_id: r.u64()?,
+            slot: r.u8()?,
+            success: r.bool()?,
+        },
+        ids::s::MAGIC_CAST => ServerMessage::MagicCast {
+            object_id: r.u32()?,
+            spell: r.u8()?,
+            target_id: r.u32()?,
+        },
+        ids::s::OBJECT_MAGIC => ServerMessage::ObjectMagic {
+            object_id: r.u32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            direction: r.u8()?,
+            spell: r.u8()?,
+            target_id: r.u32()?,
+        },
+        ids::s::CHARACTER_STATS => ServerMessage::CharacterStats(CharacterStatsView::decode(&mut r)?),
+        ids::s::GAIN_GOLD => ServerMessage::GainGold {
+            amount: r.u32()?, total: r.u32()?,
+        },
+        ids::s::OBJECT_GOLD => ServerMessage::ObjectGold {
+            object_id: r.u32()?, amount: r.u32()?, x: r.i32()?, y: r.i32()?,
+        },
+        ids::s::STATUS_EFFECT => ServerMessage::StatusEffect {
+            target_id: r.u32()?, effect: r.u8()?, duration_secs: r.u16()?, value: r.i32()?,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(msg))
+}
+
+impl ServerMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ServerMessage::Connected { nonce } => {
+                let mut w = PacketWriter::new();
+                w.string(nonce);
+                framed(ids::s::CONNECTED, w.into_inner())
+            }
+            ServerMessage::ClientVersion { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::CLIENT_VERSION, w.into_inner())
+            }
+            ServerMessage::Disconnect { reason } => {
+                let mut w = PacketWriter::new();
+                w.u8(*reason);
+                framed(ids::s::DISCONNECT, w.into_inner())
+            }
+            ServerMessage::KeepAlive { time } => {
+                let mut w = PacketWriter::new();
+                w.i64(*time);
+                framed(ids::s::KEEP_ALIVE, w.into_inner())
+            }
+            ServerMessage::Login { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::LOGIN, w.into_inner())
+            }
+            ServerMessage::NewAccount { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::NEW_ACCOUNT, w.into_inner())
+            }
+            ServerMessage::LoginSuccess { characters } => {
+                let mut w = PacketWriter::new();
+                w.i32(characters.len() as i32);
+                for c in characters {
+                    w.bytes(&c.encode());
+                }
+                framed(ids::s::LOGIN_SUCCESS, w.into_inner())
+            }
+            ServerMessage::NewCharacter { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::NEW_CHARACTER, w.into_inner())
+            }
+            ServerMessage::NewCharacterSuccess { info } => {
+                framed(ids::s::NEW_CHARACTER_SUCCESS, info.encode())
+            }
+            ServerMessage::DeleteCharacter { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::DELETE_CHARACTER, w.into_inner())
+            }
+            ServerMessage::DeleteCharacterSuccess { index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*index);
+                framed(ids::s::DELETE_CHARACTER_SUCCESS, w.into_inner())
+            }
+            ServerMessage::StartGame { result, resolution, assist } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                w.i32(*resolution);
+                w.bool(*assist);
+                framed(ids::s::START_GAME, w.into_inner())
+            }
+            ServerMessage::MapInformation(info) => {
+                let mut w = PacketWriter::new();
+                w.i32(info.map_index);
+                w.string(&info.file_name);
+                w.string(&info.title);
+                w.u16(info.mini_map);
+                w.u16(info.big_map);
+                w.u8(info.light);
+                let mut flags = 0u8;
+                if info.lightning { flags |= 1; }
+                if info.fire { flags |= 2; }
+                w.u8(flags);
+                w.u8(info.dark_light);
+                w.u16(info.music);
+                w.u16(info.weather);
+                framed(ids::s::MAP_INFORMATION, w.into_inner())
+            }
+            ServerMessage::UserInformation(u) => {
+                let mut w = PacketWriter::new();
+                w.u32(u.object_id);
+                w.u32(u.real_id);
+                w.string(&u.name);
+                w.string("");
+                w.string("");
+                w.i32(-1); // Color.FromArgb(白)
+                w.u8(u.class_id);
+                w.u8(u.gender);
+                w.u16(u.level);
+                w.i32(u.x);
+                w.i32(u.y);
+                w.u8(u.direction);
+                w.u8(u.hair);
+                w.i32(u.hp);
+                w.i32(u.mp);
+                w.i64(u.experience);
+                w.i64(u.max_experience);
+                w.u16(0); // LevelEffects
+                w.bool(false); // HasHero
+                w.u8(0); // HeroBehaviour
+                w.bool(false); // Inventory
+                w.bool(false); // Equipment
+                w.bool(false); // QuestInventory
+                w.u32(u.gold);
+                w.u32(u.credit);
+                w.bool(false); // HasExpandedStorage
+                w.bool(false); // HasStoragePassword
+                w.bool(false); // RequireStoragePassword
+                w.i64(0); // StoragePasswordLastSet = DateTime.MinValue.ToBinary()
+                w.i64(0); // ExpandedStorageExpiryTime
+                w.i32(0); // Magics
+                w.i32(0); // IntelligentCreatures
+                w.u8(0); // SummonedCreatureType
+                w.bool(false); // CreatureSummoned
+                w.bool(false); // AllowObserve
+                w.bool(false); // Observer
+                w.bool(true); // AccQuitGame
+                w.bool(false); // RightClickHeroBag
+                framed(ids::s::USER_INFORMATION, w.into_inner())
+            }
+            ServerMessage::UserLocation { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                framed(ids::s::USER_LOCATION, w.into_inner())
+            }
+            ServerMessage::ObjectPlayer(p) => {
+                let mut w = PacketWriter::new();
+                w.u32(p.object_id);
+                w.string(&p.name);
+                w.string("");
+                w.string("");
+                w.i32(-1);
+                w.u8(p.class_id);
+                w.u8(p.gender);
+                w.u16(p.level);
+                w.i32(p.x);
+                w.i32(p.y);
+                w.u8(p.direction);
+                w.u8(0); // Hair
+                w.u8(0); // Light
+                w.i16(0); // Weapon
+                w.i16(0); // WeaponEffect
+                w.i16(0); // Armour
+                w.u16(0); // Poison
+                w.bool(false); // Dead
+                w.bool(false); // Hidden
+                w.u8(0); // Effect
+                w.u8(0); // WingEffect
+                w.bool(false); // Extra
+                w.i16(0); // MountType
+                w.bool(false); // RidingMount
+                w.bool(false); // Fishing
+                w.i16(0); // TransformType
+                w.u32(0); // ElementOrbEffect
+                w.u32(0); // ElementOrbLvl
+                w.u32(0); // ElementOrbMax
+                w.i32(0); // Buffs
+                w.u16(0); // LevelEffects
+                framed(ids::s::OBJECT_PLAYER, w.into_inner())
+            }
+            ServerMessage::ObjectRemove { object_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                framed(ids::s::OBJECT_REMOVE, w.into_inner())
+            }
+            ServerMessage::ObjectTurn { object_id, direction } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u8(*direction);
+                framed(ids::s::OBJECT_TURN, w.into_inner())
+            }
+            ServerMessage::ObjectWalk { object_id, x, y, direction }
+            | ServerMessage::ObjectRun { object_id, x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                let id = match self {
+                    ServerMessage::ObjectWalk { .. } => ids::s::OBJECT_WALK,
+                    _ => ids::s::OBJECT_RUN,
+                };
+                framed(id, w.into_inner())
+            }
+            ServerMessage::Chat { message, chat_type } => {
+                let mut w = PacketWriter::new();
+                w.string(message);
+                w.u8(*chat_type);
+                framed(ids::s::CHAT, w.into_inner())
+            }
+            ServerMessage::ObjectMonster(m) => {
+                let mut w = PacketWriter::new();
+                w.u32(m.object_id);
+                w.string(&m.name);
+                w.i32(m.name_colour);
+                w.i32(m.x);
+                w.i32(m.y);
+                w.u16(m.image);
+                w.u8(m.direction);
+                w.u8(m.effect);
+                w.u8(m.ai);
+                w.u8(m.light);
+                w.bool(m.dead);
+                w.bool(m.skeleton);
+                w.u16(m.poison);
+                w.bool(m.hidden);
+                w.i64(m.shock_time);
+                w.bool(m.binding_shot_center);
+                w.bool(m.extra);
+                w.u8(m.extra_byte);
+                w.u32(m.master_id);
+                w.u8(m.rarity);
+                w.i32(m.buffs.len() as i32);
+                for buff in &m.buffs { w.u8(*buff); }
+                framed(ids::s::OBJECT_MONSTER, w.into_inner())
+            }
+            ServerMessage::ObjectNpc(n) => {
+                let mut w = PacketWriter::new();
+                w.u32(n.object_id);
+                w.string(&n.name);
+                w.i32(n.name_colour);
+                w.u16(n.image);
+                w.i32(n.colour);
+                w.i32(n.x);
+                w.i32(n.y);
+                w.u8(n.direction);
+                w.i32(n.quest_ids.len() as i32);
+                for id in &n.quest_ids { w.i32(*id); }
+                framed(ids::s::OBJECT_NPC, w.into_inner())
+            }
+            ServerMessage::ObjectAttack { object_id, x, y, direction, spell, level, kind } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                w.u8(*spell);
+                w.u8(*level);
+                w.u8(*kind);
+                framed(ids::s::OBJECT_ATTACK, w.into_inner())
+            }
+            ServerMessage::Struck { attacker_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*attacker_id);
+                framed(ids::s::STRUCK, w.into_inner())
+            }
+            ServerMessage::ObjectStruck { object_id, attacker_id, x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u32(*attacker_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                framed(ids::s::OBJECT_STRUCK, w.into_inner())
+            }
+            ServerMessage::DamageIndicator { damage, kind, object_id } => {
+                let mut w = PacketWriter::new();
+                w.i32(*damage);
+                w.u8(*kind);
+                w.u32(*object_id);
+                framed(ids::s::DAMAGE_INDICATOR, w.into_inner())
+            }
+            ServerMessage::HealthChanged { hp, mp } => {
+                let mut w = PacketWriter::new();
+                w.i32(*hp);
+                w.i32(*mp);
+                framed(ids::s::HEALTH_CHANGED, w.into_inner())
+            }
+            ServerMessage::Death => framed(ids::s::DEATH, Vec::new()),
+            ServerMessage::ObjectDied { object_id, x, y, direction, kind } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                w.u8(*kind);
+                framed(ids::s::OBJECT_DIED, w.into_inner())
+            }
+            ServerMessage::GainExperience { amount } => {
+                let mut w = PacketWriter::new();
+                w.u32(*amount);
+                framed(ids::s::GAIN_EXPERIENCE, w.into_inner())
+            }
+            ServerMessage::NpcResponse { lines } => {
+                let mut w = PacketWriter::new();
+                w.i32(lines.len() as i32);
+                for line in lines { w.string(line); }
+                framed(ids::s::NPC_RESPONSE, w.into_inner())
+            }
+            ServerMessage::MapChanged { info, x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(info.map_index);
+                w.string(&info.file_name);
+                w.string(&info.title);
+                w.u16(info.mini_map);
+                w.u16(info.big_map);
+                w.u8(info.light);
+                let mut flags = 0u8;
+                if info.lightning { flags |= 1; }
+                if info.fire { flags |= 2; }
+                w.u8(flags);
+                w.u8(info.dark_light);
+                w.u16(info.music);
+                w.u16(info.weather);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                framed(ids::s::MAP_CHANGED, w.into_inner())
+            }
+            ServerMessage::NewItemInfo(info) => {
+                let mut w = PacketWriter::new();
+                w.i32(info.item_index);
+                w.string(&info.name);
+                w.u16(info.image);
+                w.u8(info.kind);
+                framed(ids::s::NEW_ITEM_INFO, w.into_inner())
+            }
+            ServerMessage::ObjectItem(item) => {
+                let mut w = PacketWriter::new();
+                w.u32(item.object_id);
+                w.string(&item.name);
+                w.i32(item.name_colour);
+                w.i32(item.x);
+                w.i32(item.y);
+                w.u16(item.image);
+                w.u8(item.grade);
+                w.bool(item.from_monster);
+                framed(ids::s::OBJECT_ITEM, w.into_inner())
+            }
+            ServerMessage::GainedItem(item) => {
+                framed(ids::s::GAINED_ITEM, item.encode())
+            }
+            ServerMessage::DeleteItem { unique_id, count } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*count);
+                framed(ids::s::DELETE_ITEM, w.into_inner())
+            }
+            ServerMessage::NewMagic(magic) => {
+                framed(ids::s::NEW_MAGIC, magic.encode())
+            }
+            ServerMessage::EquipResult { unique_id, slot, success } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u8(*slot);
+                w.bool(*success);
+                framed(ids::s::EQUIP_ITEM, w.into_inner())
+            }
+            ServerMessage::MagicCast { object_id, spell, target_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u8(*spell);
+                w.u32(*target_id);
+                framed(ids::s::MAGIC_CAST, w.into_inner())
+            }
+            ServerMessage::ObjectMagic { object_id, x, y, direction, spell, target_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                w.u8(*spell);
+                w.u32(*target_id);
+                framed(ids::s::OBJECT_MAGIC, w.into_inner())
+            }
+            ServerMessage::CharacterStats(stats) => {
+                framed(ids::s::CHARACTER_STATS, stats.encode())
+            }
+            ServerMessage::GainGold { amount, total } => {
+                let mut w = PacketWriter::new();
+                w.u32(*amount); w.u32(*total);
+                framed(ids::s::GAIN_GOLD, w.into_inner())
+            }
+            ServerMessage::ObjectGold { object_id, amount, x, y } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.u32(*amount); w.i32(*x); w.i32(*y);
+                framed(ids::s::OBJECT_GOLD, w.into_inner())
+            }
+            ServerMessage::StatusEffect { target_id, effect, duration_secs, value } => {
+                let mut w = PacketWriter::new();
+                w.u32(*target_id); w.u8(*effect); w.u16(*duration_secs); w.i32(*value);
+                framed(ids::s::STATUS_EFFECT, w.into_inner())
+            }
+        }
+    }
+}
+
+impl ClientMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ClientMessage::ClientVersion { hash } => {
+                let mut w = PacketWriter::new();
+                w.i32(hash.len() as i32);
+                w.bytes(hash);
+                framed(ids::c::CLIENT_VERSION, w.into_inner())
+            }
+            ClientMessage::Disconnect => framed(ids::c::DISCONNECT, Vec::new()),
+            ClientMessage::KeepAlive { time } => {
+                let mut w = PacketWriter::new();
+                w.i64(*time);
+                framed(ids::c::KEEP_ALIVE, w.into_inner())
+            }
+            ClientMessage::NewAccount { account, password, user_name } => {
+                let mut w = PacketWriter::new();
+                w.string(account);
+                w.string(password);
+                w.i64(0);
+                w.string(user_name);
+                w.string("");
+                w.string("");
+                w.string("");
+                framed(ids::c::NEW_ACCOUNT, w.into_inner())
+            }
+            ClientMessage::Login { account, password, nonce } => {
+                let mut w = PacketWriter::new();
+                w.string(account);
+                w.string(password);
+                w.string(nonce);
+                framed(ids::c::LOGIN, w.into_inner())
+            }
+            ClientMessage::NewCharacter { name, gender, class_id } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                w.u8(*gender);
+                w.u8(*class_id);
+                framed(ids::c::NEW_CHARACTER, w.into_inner())
+            }
+            ClientMessage::DeleteCharacter { index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*index);
+                framed(ids::c::DELETE_CHARACTER, w.into_inner())
+            }
+            ClientMessage::StartGame { index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*index);
+                framed(ids::c::START_GAME, w.into_inner())
+            }
+            ClientMessage::Logout => framed(ids::c::LOGOUT, Vec::new()),
+            ClientMessage::Turn { direction }
+            | ClientMessage::Walk { direction }
+            | ClientMessage::Run { direction } => {
+                let mut w = PacketWriter::new();
+                w.u8(*direction);
+                let id = match self {
+                    ClientMessage::Turn { .. } => ids::c::TURN,
+                    ClientMessage::Walk { .. } => ids::c::WALK,
+                    _ => ids::c::RUN,
+                };
+                framed(id, w.into_inner())
+            }
+            ClientMessage::Chat { message } => {
+                let mut w = PacketWriter::new();
+                w.string(message);
+                w.i32(0); // LinkedItems
+                framed(ids::c::CHAT, w.into_inner())
+            }
+            ClientMessage::Attack { direction, spell } => {
+                let mut w = PacketWriter::new();
+                w.u8(*direction);
+                w.u8(*spell);
+                framed(ids::c::ATTACK, w.into_inner())
+            }
+            ClientMessage::CallNpc { object_id, key } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.string(key);
+                framed(ids::c::CALL_NPC, w.into_inner())
+            }
+            ClientMessage::PickUp { object_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                framed(ids::c::PICK_UP, w.into_inner())
+            }
+            ClientMessage::UseItem { unique_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                framed(ids::c::USE_ITEM, w.into_inner())
+            }
+            ClientMessage::DropItem { unique_id, count } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*count);
+                framed(ids::c::DROP_ITEM, w.into_inner())
+            }
+            ClientMessage::EquipItem { unique_id, slot } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u8(*slot);
+                framed(ids::c::EQUIP_ITEM, w.into_inner())
+            }
+            ClientMessage::RemoveItem { slot } => {
+                let mut w = PacketWriter::new();
+                w.u8(*slot);
+                framed(ids::c::REMOVE_ITEM, w.into_inner())
+            }
+            ClientMessage::Magic { spell, direction, target_id } => {
+                let mut w = PacketWriter::new();
+                w.u8(*spell);
+                w.u8(*direction);
+                w.u32(*target_id);
+                framed(ids::c::MAGIC, w.into_inner())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_packets_roundtrip() {
+        let mut buffer = Vec::new();
+        buffer.extend(ClientMessage::Login {
+            account: "测试账号".to_string(),
+            password: "pass123".to_string(),
+            nonce: "nonce-1".to_string(),
+        }.encode());
+        buffer.extend(ClientMessage::Walk { direction: 2 }.encode());
+
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 2);
+        match decode_client(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ClientMessage::Login { account, password, nonce } => {
+                assert_eq!(account, "测试账号");
+                assert_eq!(password, "pass123");
+                assert_eq!(nonce, "nonce-1");
+            }
+            other => panic!("登录包解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_client(frames[1].0, &frames[1].1).unwrap().unwrap(),
+            ClientMessage::Walk { direction: 2 }
+        ));
+    }
+
+    #[test]
+    fn combat_packets_roundtrip() {
+        let mut buffer = Vec::new();
+        buffer.extend(ClientMessage::Attack { direction: 2, spell: 0 }.encode());
+        buffer.extend(ClientMessage::CallNpc {
+            object_id: 42,
+            key: "@main".to_string(),
+        }.encode());
+        buffer.extend(ServerMessage::ObjectMonster(ObjectMonsterPacket {
+            object_id: 9,
+            name: "沃玛战士".to_string(),
+            image: 12,
+            x: 100,
+            y: 200,
+            direction: 3,
+            ..Default::default()
+        }).encode());
+        buffer.extend(ServerMessage::ObjectNpc(ObjectNpcPacket {
+            object_id: 10,
+            name: "比奇老兵".to_string(),
+            image: 15,
+            x: 288,
+            y: 616,
+            ..Default::default()
+        }).encode());
+        buffer.extend(ServerMessage::ObjectAttack {
+            object_id: 9, x: 100, y: 200, direction: 2, spell: 0, level: 1, kind: 0,
+        }.encode());
+        buffer.extend(ServerMessage::DamageIndicator { damage: 17, kind: 0, object_id: 9 }.encode());
+        buffer.extend(ServerMessage::NpcResponse { lines: vec!["你好".into(), "再见".into()] }.encode());
+
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 7);
+        match decode_client(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ClientMessage::Attack { direction, spell } => assert_eq!((direction, spell), (2, 0)),
+            other => panic!("攻击包解析错误：{other:?}"),
+        }
+        match decode_server(frames[2].0, &frames[2].1).unwrap().unwrap() {
+            ServerMessage::ObjectMonster(m) => {
+                assert_eq!(m.name, "沃玛战士");
+                assert_eq!((m.x, m.y), (100, 200));
+            }
+            other => panic!("怪物包解析错误：{other:?}"),
+        }
+        match decode_server(frames[3].0, &frames[3].1).unwrap().unwrap() {
+            ServerMessage::ObjectNpc(n) => assert_eq!(n.name, "比奇老兵"),
+            other => panic!("NPC 包解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_server(frames[6].0, &frames[6].1).unwrap().unwrap(),
+            ServerMessage::NpcResponse { lines } if lines.len() == 2
+        ));
+    }
+
+    #[test]
+    fn item_and_magic_packets_roundtrip() {
+        let mut buffer = Vec::new();
+        buffer.extend(ClientMessage::PickUp { object_id: 77 }.encode());
+        buffer.extend(ClientMessage::UseItem { unique_id: 9001 }.encode());
+        buffer.extend(ClientMessage::DropItem { unique_id: 9001, count: 3 }.encode());
+        buffer.extend(ClientMessage::EquipItem { unique_id: 9001, slot: 0 }.encode());
+        buffer.extend(ClientMessage::RemoveItem { slot: 0 }.encode());
+        buffer.extend(ClientMessage::Magic { spell: 31, direction: 2, target_id: 8 }.encode());
+        buffer.extend(ServerMessage::GainedItem(UserItemView {
+            unique_id: 9001, item_index: 658, name: "金创药(小)".into(),
+            image: 12, count: 3, current_dura: 20, max_dura: 20, grade: 2,
+        }).encode());
+        buffer.extend(ServerMessage::ObjectItem(ObjectItemPacket {
+            object_id: 77, name: "青铜剑".into(), name_colour: -1,
+            x: 300, y: 620, image: 54, grade: 2, from_monster: true,
+        }).encode());
+        buffer.extend(ServerMessage::NewMagic(ClientMagicView {
+            spell: 31, name: "火球术".into(), level: 1, experience: 0,
+            icon: 81, base_cost: 5, level_cost: 2, range: 9,
+        }).encode());
+        buffer.extend(ServerMessage::MagicCast {
+            object_id: 5, spell: 31, target_id: 8,
+        }.encode());
+        buffer.extend(ServerMessage::DeleteItem { unique_id: 9001, count: 3 }.encode());
+
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 11);
+        assert!(matches!(
+            decode_client(frames[0].0, &frames[0].1).unwrap().unwrap(),
+            ClientMessage::PickUp { object_id: 77 }
+        ));
+        assert!(matches!(
+            decode_client(frames[5].0, &frames[5].1).unwrap().unwrap(),
+            ClientMessage::Magic { spell: 31, direction: 2, target_id: 8 }
+        ));
+        match decode_server(frames[6].0, &frames[6].1).unwrap().unwrap() {
+            ServerMessage::GainedItem(item) => {
+                assert_eq!(item.unique_id, 9001);
+                assert_eq!(item.name, "金创药(小)");
+                assert_eq!(item.count, 3);
+            }
+            other => panic!("GainedItem 解析错误：{other:?}"),
+        }
+        match decode_server(frames[7].0, &frames[7].1).unwrap().unwrap() {
+            ServerMessage::ObjectItem(item) => {
+                assert_eq!(item.object_id, 77);
+                assert_eq!((item.x, item.y), (300, 620));
+                assert!(item.from_monster);
+            }
+            other => panic!("ObjectItem 解析错误：{other:?}"),
+        }
+        match decode_server(frames[8].0, &frames[8].1).unwrap().unwrap() {
+            ServerMessage::NewMagic(magic) => {
+                assert_eq!(magic.spell, 31);
+                assert_eq!(magic.name, "火球术");
+            }
+            other => panic!("NewMagic 解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_server(frames[9].0, &frames[9].1).unwrap().unwrap(),
+            ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 8 }
+        ));
+        assert!(matches!(
+            decode_server(frames[10].0, &frames[10].1).unwrap().unwrap(),
+            ServerMessage::DeleteItem { unique_id: 9001, count: 3 }
+        ));
+    }
+
+    #[test]
+    fn special_effect_packets_roundtrip() {
+        let mut buffer = Vec::new();
+        buffer.extend(ServerMessage::CharacterStats(CharacterStatsView {
+            max_hp: 180, max_mp: 140, min_dc: 5, max_dc: 12,
+            min_mc: 6, max_mc: 11, min_sc: 2, max_sc: 4,
+            min_ac: 3, max_ac: 7, luck: 2, crit: 8, lifesteal: 5, gold: 900,
+        }).encode());
+        buffer.extend(ServerMessage::GainGold { amount: 120, total: 1020 }.encode());
+        buffer.extend(ServerMessage::ObjectGold {
+            object_id: 88, amount: 120, x: 300, y: 620,
+        }.encode());
+        buffer.extend(ServerMessage::StatusEffect {
+            target_id: 77, effect: 1, duration_secs: 10, value: 4,
+        }.encode());
+
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 4);
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::CharacterStats(stats) => {
+                assert_eq!(stats.max_hp, 180);
+                assert_eq!(stats.luck, 2);
+                assert_eq!(stats.gold, 900);
+            }
+            other => panic!("角色属性包解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_server(frames[1].0, &frames[1].1).unwrap().unwrap(),
+            ServerMessage::GainGold { amount: 120, total: 1020 }
+        ));
+        match decode_server(frames[2].0, &frames[2].1).unwrap().unwrap() {
+            ServerMessage::ObjectGold { object_id, amount, .. } => {
+                assert_eq!((object_id, amount), (88, 120));
+            }
+            other => panic!("金币包解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_server(frames[3].0, &frames[3].1).unwrap().unwrap(),
+            ServerMessage::StatusEffect { target_id: 77, effect: 1, duration_secs: 10, value: 4 }
+        ));
+    }
+
+    #[test]
+    fn server_packets_roundtrip() {
+        let packet = ServerMessage::UserInformation(UserInfoPacket {
+            object_id: 7,
+            real_id: 1,
+            name: "测试侠".to_string(),
+            class_id: 0,
+            gender: 1,
+            level: 12,
+            x: 288,
+            y: 616,
+            direction: 3,
+            hair: 2,
+            hp: 120,
+            mp: 80,
+            experience: 100,
+            max_experience: 200,
+            gold: 0,
+            credit: 0,
+        });
+        let bytes = packet.encode();
+        let frames = take_frames(&mut bytes.clone()).unwrap();
+        assert_eq!(frames.len(), 1);
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::UserInformation(info) => {
+                assert_eq!(info.name, "测试侠");
+                assert_eq!((info.x, info.y), (288, 616));
+                assert_eq!(info.level, 12);
+            }
+            other => panic!("角色包解析错误：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_changed_roundtrip() {
+        let packet = ServerMessage::MapChanged {
+            info: MapInfoPacket {
+                map_index: 3,
+                file_name: "3".into(),
+                title: "盟重省".into(),
+                mini_map: 3,
+                big_map: 3,
+                light: 2,
+                lightning: true,
+                fire: false,
+                dark_light: 1,
+                music: 5,
+                weather: 32,
+            },
+            x: 330,
+            y: 330,
+            direction: 4,
+        };
+        let bytes = packet.encode();
+        let frames = take_frames(&mut bytes.clone()).unwrap();
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::MapChanged { info, x, y, direction } => {
+                assert_eq!(info.file_name, "3");
+                assert_eq!(info.title, "盟重省");
+                assert!(info.lightning);
+                assert_eq!((x, y, direction), (330, 330, 4));
+            }
+            other => panic!("换图包解析错误：{other:?}"),
+        }
+    }
+}
