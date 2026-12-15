@@ -38,19 +38,6 @@ Copy-Item (Join-Path $workspace "target\release\rustcrystal-server.exe") (Join-P
 Copy-Item (Join-Path $workspace "client\native\SDL3.dll") (Join-Path $clientDir "SDL3.dll") -Force
 
 $srcData = Join-Path $CrystalRoot "Data"
-$libs = @(
-    "ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib",
-    "Items.Lib", "StateItem.Lib", "MagIcon.Lib", "MagIcon2.Lib",
-    "MMap.Lib", "UI_32bit.Lib"
-)
-foreach ($lib in $libs) {
-    $src = Join-Path $srcData $lib
-    if (-not (Test-Path $src)) {
-        throw "Missing original library: $src"
-    }
-    Copy-Item $src (Join-Path $clientDir "Data") -Force
-}
-
 $buildDir = Split-Path -Parent (Split-Path -Parent $CrystalRoot)
 $fullDataCandidates = @(
     (Join-Path $buildDir "ClientData\Data"),
@@ -61,6 +48,25 @@ $fullDataDir = $fullDataCandidates | Where-Object { Test-Path (Join-Path $_ "Map
 if (-not $fullDataDir) {
     throw "Missing complete client data directory (ClientData\Data with Map\WemadeMir2\Tiles.Lib); use -CrystalRoot pointing to a full client data directory."
 }
+
+# UI 图库（Title/Prguse/Items/MagIcon/MMap/UI_32bit 等）优先从完整数据目录复制，
+# 因为 Release\Data 是微端稀疏目录，可能缺少 UI_32bit.Lib 等文件。
+$libs = @(
+    "ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib",
+    "Items.Lib", "StateItem.Lib", "MagIcon.Lib", "MagIcon2.Lib",
+    "MMap.Lib", "UI_32bit.Lib"
+)
+foreach ($lib in $libs) {
+    $src = Join-Path $fullDataDir $lib
+    if (-not (Test-Path $src)) {
+        $src = Join-Path $srcData $lib
+    }
+    if (-not (Test-Path $src)) {
+        throw "Missing original library: $lib (searched $fullDataDir and $srcData)"
+    }
+    Copy-Item $src (Join-Path $clientDir "Data") -Force
+}
+Write-Host "UI libraries copied from: $fullDataDir"
 
 # 实体图库（NPC / 怪物 / 尸体 / 地面物品与金币，以及特殊怪物的 Gate/Siege/Pet/Dragon）。
 $entityLibs = @("DNItems.Lib", "Dragon.Lib")
@@ -125,6 +131,13 @@ if (Test-Path $srcMap) {
 $srcSound = Join-Path $CrystalRoot "Sound"
 if (Test-Path $srcSound) {
     Copy-Item (Join-Path $srcSound "*") (Join-Path $clientDir "Sound") -Recurse -Force
+}
+
+$srcServerData = Join-Path $workspace "server\data"
+if (Test-Path $srcServerData) {
+    $dstServerData = Join-Path $serverDir "data"
+    New-Item -ItemType Directory -Force -Path $dstServerData | Out-Null
+    Copy-Item (Join-Path $srcServerData "*") $dstServerData -Recurse -Force
 }
 
 $font = Join-Path $env:WINDIR "Fonts\simhei.ttf"
