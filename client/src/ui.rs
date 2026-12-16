@@ -885,7 +885,7 @@ impl App {
 
         let (px, py) = (CHAR_PAGE_X, CHAR_PAGE_Y);
         match page {
-            0 => self.draw_character_page(canvas, px, py),
+            0 => self.draw_character_page(canvas, px, py, dx, dy),
             1 => self.draw_status_page(canvas, px, py),
             2 => self.draw_state_page(canvas, px, py),
             _ => self.draw_skill_page(canvas, px, py),
@@ -898,10 +898,12 @@ impl App {
             .collect()
     }
 
-    fn draw_character_page(&mut self, canvas: &mut Canvas<Window>, px: i32, py: i32) {
+    fn draw_character_page(&mut self, canvas: &mut Canvas<Window>, px: i32, py: i32, dx: i32, dy: i32) {
         let gender = self.game.gender;
         self.draw_image(canvas, "Prguse", if gender == 0 { 340 } else { 341 }, px, py, false);
 
+        // 原版 CharacterPage.AfterDraw 里未限定的 `DisplayLocation` 是 CharacterDialog 的原点
+        // （不是 CharacterPage 的 (8,90)），StateItem/翅膀/头发的帧偏移都相对对话框左上角叠加。
         let equips = self.equipped_items();
         let alive = |it: &UserItemView| it.current_dura > 0 || it.max_dura == 0;
         let armour = equips[1].as_ref().filter(|it| alive(it));
@@ -909,19 +911,19 @@ impl App {
         if wing == 1 || wing == 2 {
             let wing_off = if wing == 1 { 2 } else { 4 };
             let gender_off = if gender == 0 { 0 } else { 1 };
-            self.draw_image_add(canvas, "Prguse2", 1200 + wing_off + gender_off, px, py, true);
+            self.draw_image_add(canvas, "Prguse2", 1200 + wing_off + gender_off, dx, dy, true);
         }
         if let Some(it) = armour {
             let image = it.image as usize;
-            self.draw_image(canvas, "StateItem", image, px, py, true);
+            self.draw_image(canvas, "StateItem", image, dx, dy, true);
         }
         if let Some(it) = equips[0].as_ref() {
             let image = it.image as usize;
-            self.draw_image(canvas, "StateItem", image, px, py, true);
+            self.draw_image(canvas, "StateItem", image, dx, dy, true);
         }
         if let Some(it) = equips[2].as_ref() {
             let image = it.image as usize;
-            self.draw_image(canvas, "StateItem", image, px, py, true);
+            self.draw_image(canvas, "StateItem", image, dx, dy, true);
         } else {
             let mut hair = 441 + self.game.hair as i32
                 + if self.game.class_id == 3 { 20 } else { 0 }
@@ -932,7 +934,7 @@ impl App {
             } else {
                 (0, 0)
             };
-            self.draw_image(canvas, "Prguse", hair as usize, px + ox, py + oy, true);
+            self.draw_image(canvas, "Prguse", hair as usize, dx + ox, dy + oy, true);
         }
 
         // 14 个装备格
