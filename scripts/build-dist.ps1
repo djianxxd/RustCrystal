@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$CrystalRoot = ""
+    [string]$CrystalRoot = "",
+    [string]$ServerRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,9 +14,15 @@ if ([string]::IsNullOrWhiteSpace($CrystalRoot)) {
 
 Write-Host "Building release binaries..."
 Set-Location $workspace
-& cargo build --release -p rustcrystal-server -p rustcrystal-client
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed with exit code $LASTEXITCODE"
+# PowerShell 5.1 会把 native 命令的 stderr（cargo 的 Compiling 进度）当作 ErrorRecord，
+# 在 Stop 模式下会误中断；构建期间临时降级，仍用 $LASTEXITCODE 判定真正的失败。
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& cargo build --release -p rustcrystal-server -p rustcrystal-client 2>&1 | ForEach-Object { Write-Host $_ }
+$buildExit = $LASTEXITCODE
+$ErrorActionPreference = $previousPreference
+if ($buildExit -ne 0) {
+    throw "cargo build failed with exit code $buildExit"
 }
 
 $dist = Join-Path $workspace "dist"
@@ -27,7 +34,10 @@ $folders = @(
     (Join-Path $clientDir "Fonts"),
     (Join-Path $clientDir "Map"),
     (Join-Path $clientDir "Sound"),
-    $serverDir
+    $serverDir,
+    (Join-Path $serverDir "Configs"),
+    (Join-Path $serverDir "Envir"),
+    (Join-Path $serverDir "Maps")
 )
 foreach ($folder in $folders) {
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
@@ -138,6 +148,35 @@ if (Test-Path $srcServerData) {
     $dstServerData = Join-Path $serverDir "data"
     New-Item -ItemType Directory -Force -Path $dstServerData | Out-Null
     Copy-Item (Join-Path $srcServerData "*") $dstServerData -Recurse -Force
+}
+
+# 服务端独立发布：复制原版 Configs、GameData.db、MapInfo.txt 与 Envir/NPCs 脚本文档，
+# 否则 dist/server 启动时找不到 NPC 脚本，对话只能退化成固定问候。地图文件很大，
+# 只带客户端发布目录里可用的几张 .map，完整地图仍可用 --root 指向原版服务端目录。
+if ([string]::IsNullOrWhiteSpace($ServerRoot)) {
+    $ServerRoot = Join-Path $buildDir "Server\Release"
+}
+$dstServerConfigs = Join-Path $serverDir "Configs"
+$dstServerEnvir = Join-Path $serverDir "Envir"
+$dstServerMaps = Join-Path $serverDir "Maps"
+if (Test-Path (Join-Path $ServerRoot "Envir\GameData.db")) {
+    if (Test-Path (Join-Path $ServerRoot "Configs")) {
+        Copy-Item (Join-Path $ServerRoot "Configs\*") $dstServerConfigs -Recurse -Force
+    }
+    foreach ($file in @("GameData.db", "MapInfo.txt")) {
+        $src = Join-Path $ServerRoot "Envir\$file"
+        if (Test-Path $src) { Copy-Item $src $dstServerEnvir -Force }
+    }
+    $srcNpcScripts = Join-Path $ServerRoot "Envir\NPCs"
+    if (Test-Path $srcNpcScripts) {
+        Copy-Item $srcNpcScripts $dstServerEnvir -Recurse -Force
+    }
+    if (Test-Path (Join-Path $clientDir "Map")) {
+        Copy-Item (Join-Path $clientDir "Map\*.map") $dstServerMaps -Force
+    }
+    Write-Host "Server data and NPC scripts copied from: $ServerRoot"
+} else {
+    Write-Host "Warning: $ServerRoot has no GameData.db; dist/server keeps only executables. Use --root to point at a full server directory."
 }
 
 $font = Join-Path $env:WINDIR "Fonts\simhei.ttf"

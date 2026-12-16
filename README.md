@@ -46,7 +46,7 @@ cargo test  --workspace -- --nocapture
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 ```
 
-脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe` 与 `data/accounts.txt`。
+脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe`、`data/accounts.txt`，以及从原版服务端复制的 `Configs/`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/NPCs/*.txt` 和客户端已有的 `.map`，可直接独立加载 NPC 脚本。若原版服务端目录不在默认位置，可用 `-ServerRoot` 指定。
 
 也可手动指定原版客户端资源根目录：
 

@@ -483,6 +483,15 @@ fn parse_args() -> (PathBuf, PathBuf, String, u16) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
         .join("Crystal").join("Build").join("Server").join("Release");
+    // 独立发布的 dist/server 自带 Envir/GameData.db 与 NPCs 脚本，运行时优先用 exe 所在目录；
+    // 没带数据时仍回退到原版服务端目录，--root 参数始终优先。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("Envir").join("GameData.db").exists() {
+                root = dir.to_path_buf();
+            }
+        }
+    }
     let mut accounts = PathBuf::from("data").join("accounts.txt");
     let mut ip = "127.0.0.1".to_string();
     let mut port = 7000u16;

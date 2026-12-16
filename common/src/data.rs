@@ -1388,6 +1388,17 @@ mod tests {
     }
 
     #[test]
+    fn dist_server_carries_npc_scripts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("dist").join("server");
+        if !root.join("Envir/NPCs/传送员/传送员.txt").exists() { return; }
+        let entities = load_game_entities(&root).unwrap();
+        assert!(entities.scripts.len() > 100, "发布目录应带上 NPC 脚本文档");
+        assert!(crate::scripts::lookup(&entities.scripts, "传送员/传送员").is_some(),
+            "发布目录应能按数据库脚本字段找到传送员脚本");
+    }
+
+    #[test]
     fn query_game_data_table_reads_all_server_database_views() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
             .join("Crystal").join("Build").join("Server").join("Release");

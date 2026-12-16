@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCREEN_W: u32 = 1024;
 const SCREEN_H: u32 = 768;
@@ -50,6 +50,7 @@ const ACT_ATTACK1: u8 = 9;
 const ACT_ATTACK2: u8 = 10;
 const ACT_ATTACK3: u8 = 11;
 const ACT_ATTACK4: u8 = 12;
+const ACT_ATTACK_RANGE1: u8 = 14;
 const ACT_STRUCK: u8 = 18;
 const ACT_HARVEST: u8 = 19;
 const ACT_SPELL: u8 = 20;
@@ -87,6 +88,11 @@ const PLAYER_FRAMES: &[(u8, LibFrame)] = &[
     (ACT_ATTACK2, LibFrame::simple(184, 6, 0, 100)),
     (ACT_ATTACK3, LibFrame::simple(232, 8, 0, 100)),
     (ACT_ATTACK4, LibFrame::simple(416, 6, 0, 100)),
+    // C# Player.Add(AttackRange1)：弓手射击用 96 起 8 帧，特效层同段。
+    (ACT_ATTACK_RANGE1, LibFrame {
+        effect_start: 96, effect_count: 8, effect_interval: 100,
+        ..LibFrame::simple(96, 8, 0, 100)
+    }),
     (ACT_SPELL, LibFrame::simple(296, 6, 0, 100)),
     (ACT_HARVEST, LibFrame::simple(344, 2, 0, 300)),
     (ACT_STRUCK, LibFrame::simple(360, 3, 0, 100)),
@@ -261,10 +267,14 @@ struct MonsterView {
     /// C# `BaseImage`：怪物外观号（决定 `Data/Monster/*.Lib` 或 Gate/Siege/Pet/Dragon 图库）。
     image: u16,
     direction: u8,
+    /// C# `S.ObjectMonster.ExtraByte`：GrandFoxSpirit/HellLord 等特殊怪物的阶段。
+    stage: u8,
     dead: bool,
     /// 当前动作（C# `MirAction`）与开始时间：攻击/受击/行走播完自动回到 Standing。
     action: u8,
     action_at: Instant,
+    /// 站立动画的随机相位（C# `MonsterObject.Load` 中 `FrameIndex = Random.Next(Frame.Count)`）。
+    stand_phase_ms: u64,
     /// 行走/奔跑插值的起点格（收到 `ObjectWalk`/`ObjectRun` 前的位置）。
     move_from: (i32, i32),
 }
@@ -274,7 +284,7 @@ struct NpcView { name: String, x: i32, y: i32, image: u16, direction: u8 }
 
 /// 怪物死亡后的尸体：播完 Die 帧后停在最后一帧 / Dead 帧，超时移除。
 #[derive(Clone)]
-struct CorpseView { image: u16, x: i32, y: i32, direction: u8, died_at: Instant }
+struct CorpseView { image: u16, x: i32, y: i32, direction: u8, stage: u8, died_at: Instant }
 
 struct DamageEffect { x: i32, y: i32, text: String, at: Instant }
 
@@ -874,9 +884,10 @@ impl App {
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
                     name: m.name.clone(), x: m.x, y: m.y,
                     hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
-                    image: m.image, direction: m.direction, dead: m.dead,
+                    image: m.image, direction: m.direction, stage: m.extra_byte, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
-                    action_at: now, move_from: (m.x, m.y),
+                    action_at: now, stand_phase_ms: stand_phase(m.object_id),
+                    move_from: (m.x, m.y),
                 });
                 // 同一 object_id 从死亡状态重生：恢复站立动作，清掉旧的动作计时与满血。
                 if entry.dead && !m.dead {
@@ -888,6 +899,11 @@ impl App {
                 entry.image = m.image;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
+                if entry.stage != m.extra_byte {
+                    // 阶段变化会切换固定帧表（GreatFoxSpirit/HellLord），从新阶段首帧重播。
+                    entry.stage = m.extra_byte;
+                    entry.action_at = now;
+                }
                 entry.buffs = m.buffs;
                 // 实体包每次都带真实血量（进图满血、复活满血），以此为准刷新血条。
                 if m.max_hp > 0 {
@@ -904,15 +920,15 @@ impl App {
                 // 远程攻击动画：弓手举弓朝向目标，伤害/血条由 ObjectStruck 与 ObjectHealth 同步。
                 if let Some(m) = self.game.monsters.get_mut(&object_id) {
                     m.direction = direction;
-                    if !m.dead { m.action = ACT_ATTACK1; m.action_at = Instant::now(); }
+                    if !m.dead { m.action = ACT_ATTACK_RANGE1; m.action_at = Instant::now(); }
                 } else if let Some(p) = self.game.others.get_mut(&object_id) {
                     p.direction = direction;
-                    if !p.dead { p.action = ACT_ATTACK1; p.action_at = Instant::now(); }
+                    if !p.dead { p.action = ACT_ATTACK_RANGE1; p.action_at = Instant::now(); }
                 }
                 if object_id == self.game.object_id {
                     self.game.direction = direction;
                     self.game.self_anim = Some(AnimState {
-                        action: ACT_ATTACK1, at: Instant::now(), from: (self.game.x, self.game.y),
+                        action: ACT_ATTACK_RANGE1, at: Instant::now(), from: (self.game.x, self.game.y),
                     });
                 }
             }
@@ -989,7 +1005,7 @@ impl App {
                 // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
                 if let Some(m) = self.game.monsters.remove(&object_id) {
                     self.game.corpses.push(CorpseView {
-                        image: m.image, x, y, direction, died_at: Instant::now(),
+                        image: m.image, x, y, direction, stage: m.stage, died_at: Instant::now(),
                     });
                 }
                 self.game.npcs.remove(&object_id);
@@ -2187,13 +2203,14 @@ impl App {
                 marker: WorldMarker::Monster {
                     name: m.name.clone(), hp: m.hp, max_hp: m.max_hp,
                     buffs: m.buffs.clone(), targeted: target == Some(id),
-                    image: m.image, dir: m.direction, action, elapsed_ms, offset,
+                    image: m.image, dir: m.direction, stage: m.stage,
+                    phase_ms: m.stand_phase_ms, action, elapsed_ms, offset,
                 } });
         }
         for c in self.game.corpses.iter() {
             ents.push(WorldEntity { x: c.x, y: c.y, order: 3,
-                marker: WorldMarker::Corpse {
-                    image: c.image, dir: c.direction,
+                marker:             WorldMarker::Corpse {
+                    image: c.image, dir: c.direction, stage: c.stage,
                     elapsed_ms: now.saturating_duration_since(c.died_at).as_millis() as u64,
                 } });
         }
@@ -2468,18 +2485,21 @@ impl App {
 
     /// 按怪物外观号画当前动作帧（含特殊怪物固定帧表）；画不出返回 `None`。
     fn draw_monster_sprite(&mut self, canvas: &mut Canvas<Window>, image: u16, dir: u8,
-                           action: u8, elapsed_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
+                           stage: u8, phase_ms: u64, action: u8, elapsed_ms: u64,
+                           cell: (i32, i32)) -> Option<(i32, i32)> {
         let lib = gfx::monster_lib_name(image)?;
         let dir = (dir as i32).clamp(0, 7);
-        let def = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, action)?;
-        let index = def.start + def.offset() * dir + frame_index(&def, action, elapsed_ms);
+        // C# 在 MonsterObject.Load/SetAction 里随机化站立帧，避免同屏怪物整齐划一。
+        let tick = if action == ACT_STANDING { elapsed_ms + phase_ms } else { elapsed_ms };
+        let def = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, stage, action)?;
+        let index = def.start + def.offset() * dir + frame_index(&def, action, tick);
         if let Some(pos) = self.draw_entity_frame(canvas, &lib, index, cell, def.blend) {
             return Some(pos);
         }
         // 帧号越界/缺帧时退回站立帧，避免整只怪物消失。
-        let stand = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_STANDING)?;
+        let stand = resolve_frame_def(&mut self.gfx, &lib, image, false, dir as u8, stage, ACT_STANDING)?;
         let s_index = stand.start + stand.offset() * dir
-            + frame_index(&stand, ACT_STANDING, elapsed_ms);
+            + frame_index(&stand, ACT_STANDING, elapsed_ms + phase_ms);
         self.draw_entity_frame(canvas, &lib, s_index, cell, stand.blend)
     }
 
@@ -2488,7 +2508,7 @@ impl App {
                        anim_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
         let lib = gfx::npc_lib_name(image)?;
         let dir = (dir as i32).clamp(0, 7);
-        let def = resolve_frame_def(&mut self.gfx, &lib, image, true, dir as u8, ACT_STANDING)?;
+        let def = resolve_frame_def(&mut self.gfx, &lib, image, true, dir as u8, 0, ACT_STANDING)?;
         let index = def.start + def.offset() * dir
             + frame_index(&def, ACT_STANDING, anim_ms);
         self.draw_entity_frame(canvas, &lib, index, cell, def.blend)
@@ -2496,15 +2516,15 @@ impl App {
 
     /// 尸体：先播 Die 帧，播完后停在 Dead 帧（库没有 Dead 帧时停 Die 最后一帧）。
     fn draw_corpse_sprite(&mut self, canvas: &mut Canvas<Window>, image: u16, dir: u8,
-                          elapsed_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
+                          stage: u8, elapsed_ms: u64, cell: (i32, i32)) -> Option<(i32, i32)> {
         let lib = gfx::monster_lib_name(image)?;
         let dir = (dir as i32).clamp(0, 7);
-        let die = exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_DIE)?;
+        let die = exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, stage, ACT_DIE)?;
         let die_ms = die.count.max(1) as u64 * die.interval.max(1) as u64;
         let (def, idx) = if elapsed_ms < die_ms {
             (die, frame_index(&die, ACT_DIE, elapsed_ms))
         } else {
-            match exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, ACT_DEAD) {
+            match exact_frame_def(&mut self.gfx, &lib, image, false, dir as u8, stage, ACT_DEAD) {
                 Some(dead) => (dead, 0),
                 None => (die, die.count.max(1) - 1),
             }
@@ -2656,9 +2676,9 @@ impl App {
                 }
             }
             WorldMarker::Monster { name, hp, max_hp, buffs, targeted,
-                                   image, dir, action, elapsed_ms, .. } => {
+                                   image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
                 let sprite = self.draw_monster_sprite(
-                    canvas, *image, *dir, *action, *elapsed_ms, (sx, sy));
+                    canvas, *image, *dir, *stage, *phase_ms, *action, *elapsed_ms, (sx, sy));
                 let label_y = match sprite {
                     Some((_, top)) => top - 16,
                     None => {
@@ -2689,8 +2709,8 @@ impl App {
                         if *targeted { Color::RGB(255, 150, 120) } else { Color::RGB(255, 210, 170) });
                 }
             }
-            WorldMarker::Corpse { image, dir, elapsed_ms } => {
-                let _ = self.draw_corpse_sprite(canvas, *image, *dir, *elapsed_ms, (sx, sy));
+            WorldMarker::Corpse { image, dir, stage, elapsed_ms } => {
+                let _ = self.draw_corpse_sprite(canvas, *image, *dir, *stage, *elapsed_ms, (sx, sy));
             }
             WorldMarker::Player { name, looks, dir, action, elapsed_ms, .. } => {
                 let sprite = self.draw_player_sprite(
@@ -2999,22 +3019,42 @@ fn frame_in_set(set: &[(u8, LibFrame)], action: u8) -> Option<LibFrame> {
     set.iter().find(|(a, _)| *a == action).map(|(_, f)| *f)
 }
 
-/// 特殊怪物的固定帧表（对应 C# `MonsterObject.GetMonsterFrameSet` 里的几个硬编码 `FrameSet`）。
-fn special_monster_frame(image: u16, dir: u8, action: u8) -> Option<LibFrame> {
+/// 特殊怪物的固定帧表（对应 C# `MonsterObject.GetMonsterFrameSet` / `FrameSet` 的硬编码段）。
+/// `stage` 来自 `S.ObjectMonster.ExtraByte`，`dir` 对应 DragonStatue/CaveStatue 的方向帧组。
+fn special_monster_frame(image: u16, dir: u8, stage: u8, action: u8) -> Option<LibFrame> {
     match image {
-        // DragonStatue：FrameSet.DragonStatue[Direction]，单帧 1000ms。
+        // GreatFoxSpirit：FrameSet.GreatFoxSpirit[Stage]，每级站立/攻击起点相差 60 帧。
+        134 => {
+            let base = 60 * (stage as usize).min(4) as i32;
+            match action {
+                ACT_STANDING => Some(LibFrame::simple(base, 20, -20, 100)),
+                ACT_ATTACK1 => Some(LibFrame::simple(base + 22, 8, -8, 120)),
+                ACT_STRUCK => Some(LibFrame::simple(base + 20, 2, -2, 200)),
+                ACT_DIE => Some(LibFrame::simple(300, 18, -18, 120)),
+                ACT_DEAD => Some(LibFrame::simple(317, 1, -1, 1000)),
+                _ => None,
+            }
+        }
+        // DragonStatue：FrameSet.DragonStatue[Direction]，单帧；远程攻击 120ms 闪烁。
         902 => {
             const STARTS: [i32; 6] = [300, 301, 302, 320, 321, 322];
             let start = STARTS[(dir as usize).min(STARTS.len() - 1)];
-            Some(LibFrame::simple(start, 1, -1, 1000))
+            match action {
+                ACT_STANDING | ACT_STRUCK => Some(LibFrame::simple(start, 1, -1, 1000)),
+                ACT_ATTACK_RANGE1 => Some(LibFrame::simple(start, 1, -1, 120)),
+                _ => None,
+            }
         }
-        // CaveStatue：FrameSet.CaveStatue[Direction]。
-        321 => match action {
-            ACT_STANDING | ACT_STRUCK => Some(LibFrame::simple(0, 1, -1, 100)),
-            ACT_DIE => Some(LibFrame::simple(2, 8, -8, 100)),
-            ACT_DEAD => Some(LibFrame::simple(9, 1, -1, 100)),
-            _ => None,
-        },
+        // CaveStatue：FrameSet.CaveStatue[Direction]，原版两组分别以 0 / 18 帧起。
+        321 => {
+            let base = 18 * (dir as usize).min(1) as i32;
+            match action {
+                ACT_STANDING | ACT_STRUCK => Some(LibFrame::simple(base, 1, -1, 100)),
+                ACT_DIE => Some(LibFrame::simple(base + 2, 8, -8, 100)),
+                ACT_DEAD => Some(LibFrame::simple(base + 9, 1, -1, 100)),
+                _ => None,
+            }
+        }
         // HellBomb1..3：FrameSet.HellBomb[image - 903]，Blend=true。
         903..=905 => {
             let start = 52 + 18 * (image as i32 - 903);
@@ -3030,9 +3070,10 @@ fn special_monster_frame(image: u16, dir: u8, action: u8) -> Option<LibFrame> {
 }
 
 /// 只按「特殊固定帧表 → 库内嵌帧表 → 默认帧表」取指定动作，缺失时不兜底别的动作。
-fn exact_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool, dir: u8, action: u8) -> Option<LibFrame> {
+fn exact_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool,
+                   dir: u8, stage: u8, action: u8) -> Option<LibFrame> {
     if !npc {
-        if let Some(def) = special_monster_frame(image, dir, action) {
+        if let Some(def) = special_monster_frame(image, dir, stage, action) {
             return Some(def);
         }
     }
@@ -3044,11 +3085,12 @@ fn exact_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool, dir: u
 }
 
 /// 选帧（C# `Frames.TryGetValue(CurrentAction, out Frame)` 语义）：动作缺失时退回 Standing。
-fn resolve_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool, dir: u8, action: u8) -> Option<LibFrame> {
-    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, action) {
+fn resolve_frame_def(gfx: &mut Resources, lib: &str, image: u16, npc: bool,
+                     dir: u8, stage: u8, action: u8) -> Option<LibFrame> {
+    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, stage, action) {
         return Some(def);
     }
-    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, ACT_STANDING) {
+    if let Some(def) = exact_frame_def(gfx, lib, image, npc, dir, stage, ACT_STANDING) {
         return Some(def);
     }
     // 库自带帧表却连 Standing 都没有（异常数据）：退回默认帧表。
@@ -3099,6 +3141,15 @@ fn move_offset_px(from: (i32, i32), to: (i32, i32), elapsed_ms: u64,
     )
 }
 
+/// 站立动画随机相位（C# `MonsterObject.Load` 的 `FrameIndex = Random.Next(Frame.Count)`）。
+/// 用对象号与当前纳秒做哈希，范围 0..1600ms，绘制时对帧表取模，避免所有怪同帧站立。
+fn stand_phase(object_id: u32) -> u64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+    let mixed = (object_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos;
+    mixed % 1600
+}
+
 /// 怪物当前应显示的动作、动作内已播放毫秒数与行走插值像素偏移。
 /// 行走/奔跑播完回到 Standing；攻击/受击等一次性动作播完也回到 Standing（死亡则停在 Dead）。
 fn monster_anim_state(gfx: &mut Resources, m: &MonsterView, now: Instant) -> (u8, u64, (i32, i32)) {
@@ -3113,7 +3164,7 @@ fn monster_anim_state(gfx: &mut Resources, m: &MonsterView, now: Instant) -> (u8
         ACT_STANDING | ACT_DEAD => {}
         ACT_WALKING | ACT_RUNNING => {
             let (count, interval) = gfx::monster_lib_name(m.image)
-                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, action))
+                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, m.stage, action))
                 .map(|def| (def.count.max(1), def.interval.max(1) as u64))
                 .unwrap_or((6, 100));
             let duration = count as u64 * interval;
@@ -3126,7 +3177,7 @@ fn monster_anim_state(gfx: &mut Resources, m: &MonsterView, now: Instant) -> (u8
         }
         _ => {
             let duration = gfx::monster_lib_name(m.image)
-                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, action))
+                .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, m.stage, action))
                 .map(|def| def.count.max(1) as u64 * def.interval.max(1) as u64)
                 .unwrap_or(0);
             if duration > 0 && elapsed >= duration {
@@ -3208,9 +3259,10 @@ enum WorldMarker {
     Npc { name: String, image: u16, dir: u8 },
     Monster {
         name: String, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool,
-        image: u16, dir: u8, action: u8, elapsed_ms: u64, offset: (i32, i32),
+        image: u16, dir: u8, stage: u8, phase_ms: u64,
+        action: u8, elapsed_ms: u64, offset: (i32, i32),
     },
-    Corpse { image: u16, dir: u8, elapsed_ms: u64 },
+    Corpse { image: u16, dir: u8, stage: u8, elapsed_ms: u64 },
     Player {
         name: Option<String>, looks: PlayerLooks, dir: u8, action: u8, elapsed_ms: u64,
         offset: (i32, i32),
@@ -3557,13 +3609,17 @@ mod tests {
         assert_eq!(frame_index(&LibFrame::simple(0, 1, -1, 100), ACT_STANDING, 5_000), 0);
 
         // 特殊怪物固定帧表（C# FrameSet.DragonStatue / CaveStatue / HellBomb）。
-        assert_eq!(special_monster_frame(902, 0, ACT_STANDING).map(|f| f.start), Some(300));
-        assert_eq!(special_monster_frame(902, 3, ACT_STANDING).map(|f| f.start), Some(320));
-        assert_eq!(special_monster_frame(321, 0, ACT_DIE).map(|f| (f.start, f.count, f.skip)), Some((2, 8, -8)));
-        let bomb = special_monster_frame(905, 0, ACT_STANDING).unwrap();
+        assert_eq!(special_monster_frame(902, 0, 0, ACT_STANDING).map(|f| f.start), Some(300));
+        assert_eq!(special_monster_frame(902, 3, 0, ACT_STANDING).map(|f| f.start), Some(320));
+        assert_eq!(special_monster_frame(902, 0, 0, ACT_ATTACK_RANGE1).map(|f| f.interval), Some(120));
+        assert_eq!(special_monster_frame(321, 0, 0, ACT_DIE).map(|f| (f.start, f.count, f.skip)), Some((2, 8, -8)));
+        assert_eq!(special_monster_frame(321, 1, 0, ACT_DEAD).map(|f| f.start), Some(27));
+        assert_eq!(special_monster_frame(134, 0, 3, ACT_ATTACK1).map(|f| f.start), Some(202), "GreatFoxSpirit Stage3");
+        let bomb = special_monster_frame(905, 0, 0, ACT_STANDING).unwrap();
         assert_eq!((bomb.start, bomb.count, bomb.blend), (88, 9, true));
         assert_eq!(bomb.offset(), 0, "HellBomb 用 skip=-9：每方向只有 1 个帧位");
-        assert!(special_monster_frame(9, 0, ACT_STANDING).is_none());
+        assert!(special_monster_frame(9, 0, 0, ACT_STANDING).is_none());
+        assert!(stand_phase(42) < 1600, "站立相位落在帧表可取的毫秒范围内");
 
         // 原版逐帧位移：6 帧 ×100ms，每帧走 1/6 格并偶像素对齐（C# OffSetMove）。
         // 向右走 1 格（48px）：逐帧相对目标格偏移 -40/-32/-24/-16/-8/0。
@@ -3587,22 +3643,22 @@ mod tests {
         }
         let mut gfx = Resources::new(data_dir);
         // NPC：站立 4 帧 / 450ms，每方向占 (count + skip) = 4 帧。
-        let npc = resolve_frame_def(&mut gfx, "NPC/00", 0, true, 3, ACT_STANDING).expect("NPC 站立帧");
+        let npc = resolve_frame_def(&mut gfx, "NPC/00", 0, true, 3, 0, ACT_STANDING).expect("NPC 站立帧");
         assert_eq!((npc.start, npc.count, npc.offset(), npc.interval), (0, 4, 4, 450));
         // 怪物：Monster/003 即母鸡（Hen = 3），Die 帧从 144 起 10 帧，每 100ms 一帧。
-        let die = resolve_frame_def(&mut gfx, "Monster/003", 3, false, 2, ACT_DIE).expect("Hen Die");
+        let die = resolve_frame_def(&mut gfx, "Monster/003", 3, false, 2, 0, ACT_DIE).expect("Hen Die");
         assert_eq!((die.start, die.count, die.interval), (144, 10, 100));
         // 库自带帧表但缺动作（Monster/001 只有 Standing / Attack1）：退回该库的 Standing，不混用默认帧表。
-        let fallback = resolve_frame_def(&mut gfx, "Monster/001", 1, false, 0, ACT_WALKING).expect("fallback");
+        let fallback = resolve_frame_def(&mut gfx, "Monster/001", 1, false, 0, 0, ACT_WALKING).expect("fallback");
         assert_eq!((fallback.start, fallback.count), (0, 4));
         // 无帧表的库（DNItems）不算自带帧表，按 DefaultMonster 帧表兜底；不存在的库同样兜底。
         assert!(!gfx.has_frame_table("DNItems"));
-        let msg_default = exact_frame_def(&mut gfx, "DNItems", 0, false, 0, ACT_DIE).expect("默认帧表");
+        let msg_default = exact_frame_def(&mut gfx, "DNItems", 0, false, 0, 0, ACT_DIE).expect("默认帧表");
         assert_eq!((msg_default.start, msg_default.count), (144, 10));
-        assert!(resolve_frame_def(&mut gfx, "Monster/999", 999, false, 0, ACT_STANDING).is_some());
+        assert!(resolve_frame_def(&mut gfx, "Monster/999", 999, false, 0, 0, ACT_STANDING).is_some());
         // 特殊怪物走固定帧表，不读库内帧表。
-        let stone = resolve_frame_def(&mut gfx, "Monster/321", 321, false, 1, ACT_DIE).unwrap();
-        assert_eq!((stone.start, stone.count, stone.skip), (2, 8, -8));
+        let stone = resolve_frame_def(&mut gfx, "Monster/321", 321, false, 1, 0, ACT_DIE).unwrap();
+        assert_eq!((stone.start, stone.count, stone.skip), (20, 8, -8));
         // 地面物品库能取到金币帧尺寸（非透明包围盒 > 0）。
         let (w, h) = gfx.true_size(FLOOR_ITEMS_LIB, gfx::gold_item_frame(150));
         assert!(w > 0 && h > 0, "金币帧 {w}x{h}");
@@ -3614,8 +3670,8 @@ mod tests {
         let t0 = Instant::now();
         let mut m = MonsterView {
             name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![],
-            image: 9, direction: 2, dead: false,
-            action: ACT_WALKING, action_at: t0, move_from: (10, 10),
+            image: 9, direction: 2, stage: 0, dead: false,
+            action: ACT_WALKING, action_at: t0, stand_phase_ms: 0, move_from: (10, 10),
         };
         // 默认行走帧表 6 帧 × 100ms = 600ms；300ms 为第 4 帧，向右 1 格偏移 -16。
         let (action, elapsed, offset) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(300));
@@ -3663,6 +3719,11 @@ mod tests {
         assert_eq!(app.game.monsters.get(&7).map(|m| m.action), Some(ACT_ATTACK1));
         app.handle_event(Ok(ServerMessage::ObjectStruck { object_id: 7, attacker_id: 1, x: 6, y: 6, direction: 2 }));
         assert_eq!(app.game.monsters.get(&7).map(|m| m.action), Some(ACT_STRUCK));
+        app.handle_event(Ok(ServerMessage::ObjectRangeAttack {
+            object_id: 7, x: 6, y: 6, direction: 4, target_id: 1,
+            target_x: 6, target_y: 9, spell: 0,
+        }));
+        assert_eq!(app.game.monsters.get(&7).map(|m| m.action), Some(ACT_ATTACK_RANGE1));
 
         // 服务端同批发送 ObjectDied + ObjectRemove：怪物离场但留下播放死亡动画的尸体。
         app.handle_event(Ok(ServerMessage::ObjectDied { object_id: 7, x: 6, y: 6, direction: 2, kind: 0 }));
@@ -3929,8 +3990,8 @@ mod tests {
         app.game.x = 5; app.game.y = 5;
         app.game.monsters.insert(10, MonsterView {
             name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![],
-            image: 3, direction: 6, dead: false, action: ACT_STANDING,
-            action_at: Instant::now(), move_from: (6, 5),
+            image: 3, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
+            action_at: Instant::now(), stand_phase_ms: 0, move_from: (6, 5),
         });
         app.game.target = Some(10);
         let t0 = Instant::now();
