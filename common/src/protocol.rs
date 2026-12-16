@@ -27,6 +27,8 @@ pub mod ids {
         pub const DROP_ITEM: i16 = 23;
         pub const PICK_UP: i16 = 35;
         pub const ATTACK: i16 = 47;
+        /// 弓手远程攻击（C# `ClientPacketIds.RangeAttack`）。
+        pub const RANGE_ATTACK: i16 = 48;
         pub const CALL_NPC: i16 = 50;
         pub const MAGIC: i16 = 58;
         /// 组队（C# 包号 59..62）。
@@ -100,6 +102,8 @@ pub mod ids {
         pub const HEALTH_CHANGED: i16 = 77;
         /// 怪物血量百分比（C# 包号 139）。
         pub const OBJECT_HEALTH: i16 = 139;
+        /// 远程攻击动画（C# `ServerPacketIds.ObjectRangeAttack`，包号 143）。
+        pub const OBJECT_RANGE_ATTACK: i16 = 143;
         pub const DEATH: i16 = 80;
         pub const OBJECT_DIED: i16 = 81;
         pub const GAIN_EXPERIENCE: i16 = 85;
@@ -993,6 +997,15 @@ pub enum ClientMessage {
         direction: u8,
         spell: u8,
     },
+    /// 弓手远程攻击（C# `C.RangeAttack`：朝向、自身格、目标 object_id 与目标格）。
+    RangeAttack {
+        direction: u8,
+        x: i32,
+        y: i32,
+        target_id: u32,
+        target_x: i32,
+        target_y: i32,
+    },
     CallNpc {
         object_id: u32,
         key: String,
@@ -1084,6 +1097,17 @@ pub enum ServerMessage {
     ObjectMonster(ObjectMonsterPacket),
     ObjectNpc(ObjectNpcPacket),
     ObjectAttack { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, level: u8, kind: u8 },
+    /// 远程攻击动画（C# `S.ObjectRangeAttack` 的纵切字段）。
+    ObjectRangeAttack {
+        object_id: u32,
+        x: i32,
+        y: i32,
+        direction: u8,
+        target_id: u32,
+        target_x: i32,
+        target_y: i32,
+        spell: u8,
+    },
     Struck { attacker_id: u32 },
     ObjectStruck { object_id: u32, attacker_id: u32, x: i32, y: i32, direction: u8 },
     DamageIndicator { damage: i32, kind: u8, object_id: u32 },
@@ -1383,6 +1407,14 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::ATTACK => ClientMessage::Attack {
             direction: r.u8()?,
             spell: r.u8()?,
+        },
+        ids::c::RANGE_ATTACK => ClientMessage::RangeAttack {
+            direction: r.u8()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            target_id: r.u32()?,
+            target_x: r.i32()?,
+            target_y: r.i32()?,
         },
         ids::c::CALL_NPC => ClientMessage::CallNpc {
             object_id: r.u32()?,
@@ -1693,6 +1725,10 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::OBJECT_ATTACK => ServerMessage::ObjectAttack {
             object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
             spell: r.u8()?, level: r.u8()?, kind: r.u8()?,
+        },
+        ids::s::OBJECT_RANGE_ATTACK => ServerMessage::ObjectRangeAttack {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+            target_id: r.u32()?, target_x: r.i32()?, target_y: r.i32()?, spell: r.u8()?,
         },
         ids::s::STRUCK => ServerMessage::Struck { attacker_id: r.u32()? },
         ids::s::OBJECT_STRUCK => ServerMessage::ObjectStruck {
@@ -2153,6 +2189,12 @@ impl ServerMessage {
                 w.u8(*kind);
                 framed(ids::s::OBJECT_ATTACK, w.into_inner())
             }
+            ServerMessage::ObjectRangeAttack { object_id, x, y, direction, target_id, target_x, target_y, spell } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*direction);
+                w.u32(*target_id); w.i32(*target_x); w.i32(*target_y); w.u8(*spell);
+                framed(ids::s::OBJECT_RANGE_ATTACK, w.into_inner())
+            }
             ServerMessage::Struck { attacker_id } => {
                 let mut w = PacketWriter::new();
                 w.u32(*attacker_id);
@@ -2513,6 +2555,12 @@ impl ClientMessage {
                 w.u8(*spell);
                 framed(ids::c::ATTACK, w.into_inner())
             }
+            ClientMessage::RangeAttack { direction, x, y, target_id, target_x, target_y } => {
+                let mut w = PacketWriter::new();
+                w.u8(*direction); w.i32(*x); w.i32(*y);
+                w.u32(*target_id); w.i32(*target_x); w.i32(*target_y);
+                framed(ids::c::RANGE_ATTACK, w.into_inner())
+            }
             ClientMessage::CallNpc { object_id, key } => {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id);
@@ -2780,6 +2828,33 @@ mod tests {
             decode_server(frames[6].0, &frames[6].1).unwrap().unwrap(),
             ServerMessage::NpcResponse { lines } if lines.len() == 2
         ));
+    }
+
+    #[test]
+    fn range_attack_packets_roundtrip() {
+        let request = ClientMessage::RangeAttack {
+            direction: 2, x: 100, y: 200, target_id: 77, target_x: 105, target_y: 200,
+        };
+        let response = ServerMessage::ObjectRangeAttack {
+            object_id: 5, x: 100, y: 200, direction: 2,
+            target_id: 77, target_x: 105, target_y: 200, spell: 0,
+        };
+        let mut buffer = request.encode();
+        buffer.extend(response.encode());
+        let frames = take_frames(&mut buffer).unwrap();
+        assert_eq!(frames.len(), 2);
+        match decode_client(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ClientMessage::RangeAttack { direction, x, y, target_id, target_x, target_y } => {
+                assert_eq!((direction, x, y, target_id, target_x, target_y), (2, 100, 200, 77, 105, 200));
+            }
+            other => panic!("远程攻击请求解析错误：{other:?}"),
+        }
+        match decode_server(frames[1].0, &frames[1].1).unwrap().unwrap() {
+            ServerMessage::ObjectRangeAttack { object_id, x, y, target_id, target_x, target_y, .. } => {
+                assert_eq!((object_id, x, y, target_id, target_x, target_y), (5, 100, 200, 77, 105, 200));
+            }
+            other => panic!("远程攻击动画解析错误：{other:?}"),
+        }
     }
 
     #[test]

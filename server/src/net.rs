@@ -473,6 +473,11 @@ fn handle(
         ClientMessage::Attack { direction, spell } => {
             crate::world::player_attack(state, logs, session_id, direction, spell);
         }
+        ClientMessage::RangeAttack { direction, x, y, target_id, target_x, target_y } => {
+            crate::world::player_range_attack(
+                state, logs, session_id, direction, x, y, target_id, target_x, target_y,
+            );
+        }
         ClientMessage::CallNpc { object_id, key } => {
             crate::npc::call(state, logs, maps.clone(), session_id, object_id, &key);
         }
@@ -1370,6 +1375,64 @@ mod tests {
         }
         assert!(chatted, "聊天应收到广播");
 
+        // 弓手远程攻击：换上木弓，站在怪物 3 格外发 RangeAttack，应产生远程动画与伤害。
+        let ranged = {
+            let mut guard = state.lock().unwrap();
+            let grid = guard.grid.clone().expect("地图网格应已加载");
+            let positions: Vec<(u32, i32, i32)> = guard.world.monsters.values()
+                .map(|m| (m.object_id, m.x, m.y)).collect();
+            let mut chosen = None;
+            for (id, mx, my) in positions {
+                for (dx, dy) in [(3, 0), (0, 3), (-3, 0), (0, -3)] {
+                    let (px, py) = (mx + dx, my + dy);
+                    if grid.is_walkable(px, py) {
+                        chosen = Some((id, mx, my, px, py));
+                        break;
+                    }
+                }
+                if chosen.is_some() { break; }
+            }
+            let character = guard.accounts.get_mut("rusttest")
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
+                .expect("测试角色应存在");
+            character.class_id = 4;
+            if let Some(weapon) = character.equipment.first_mut().and_then(|e| e.as_mut()) {
+                weapon.item_index = 298; // 木弓，Shape=200 → 200/100=2
+            }
+            if let Some((_, _, _, px, py)) = chosen {
+                character.x = px;
+                character.y = py;
+            }
+            for session in guard.sessions.values_mut() {
+                if session.stage == Stage::Game { session.next_attack_at = None; }
+            }
+            chosen.expect("找不到 3 格外的可站位置")
+        };
+        peer.send(ClientMessage::RangeAttack {
+            direction: if ranged.3 < ranged.1 { 2 } else { 6 },
+            x: ranged.3, y: ranged.4,
+            target_id: ranged.0, target_x: ranged.1, target_y: ranged.2,
+        });
+        let response = peer.recv_until(|message| matches!(message,
+            ServerMessage::ObjectRangeAttack { .. }
+            | ServerMessage::DamageIndicator { .. }
+            | ServerMessage::GainExperience { .. }
+        ));
+        match response {
+            ServerMessage::ObjectRangeAttack { target_id, .. } => {
+                assert_eq!(target_id, ranged.0, "远程动画应指向锁定的怪物");
+            }
+            ServerMessage::DamageIndicator { .. } | ServerMessage::GainExperience { .. } => {}
+            other => panic!("期望远程攻击包，收到 {other:?}"),
+        }
+        {
+            let guard = state.lock().unwrap();
+            let cooling = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game)
+                .any(|s| s.next_attack_at.is_some());
+            assert!(cooling, "远程攻击后应进入攻速冷却");
+        }
+
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);
     }
@@ -1872,11 +1935,18 @@ mod tests {
         };
         assert_eq!(map, "3");
         assert_eq!(gold, 5000, "传送员脚本不应扣金币");
-        {
+        // AI 线程会逐图切换活动世界，等待它回到玩家所在地图后再断言。
+        let mut world_retained = false;
+        for _ in 0..50 {
             let guard = state.lock().unwrap();
-            assert!(guard.worlds.contains_key("0"), "原地图世界应保留");
-            assert_eq!(guard.current_map, "3");
+            if guard.current_map == "3" && guard.worlds.contains_key("0") {
+                world_retained = true;
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(world_retained, "原地图世界应保留且当前地图为 3");
 
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);

@@ -219,6 +219,8 @@ struct GameState {
     effects: Vec<DamageEffect>,
     exp: i64,
     gold: u32,
+    /// 当前攻击间隔（毫秒，来自角色属性面板公式 1400 - 攻速*60 - min(370, 等级*14)）。
+    attack_speed_ms: u32,
     target: Option<u32>,
     chat: Vec<String>,
     /// 与 `chat` 等长的消息类型（C# `ChatType`，0 普通 / 1 喊话 / 2 系统 / 3 提示）。
@@ -898,6 +900,22 @@ impl App {
                     name: n.name, x: n.x, y: n.y, image: n.image, direction: n.direction,
                 });
             }
+            ServerMessage::ObjectRangeAttack { object_id, direction, .. } => {
+                // 远程攻击动画：弓手举弓朝向目标，伤害/血条由 ObjectStruck 与 ObjectHealth 同步。
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.direction = direction;
+                    if !m.dead { m.action = ACT_ATTACK1; m.action_at = Instant::now(); }
+                } else if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.direction = direction;
+                    if !p.dead { p.action = ACT_ATTACK1; p.action_at = Instant::now(); }
+                }
+                if object_id == self.game.object_id {
+                    self.game.direction = direction;
+                    self.game.self_anim = Some(AnimState {
+                        action: ACT_ATTACK1, at: Instant::now(), from: (self.game.x, self.game.y),
+                    });
+                }
+            }
             ServerMessage::ObjectAttack { object_id, x, y, direction, .. } => {
                 if let Some(m) = self.game.monsters.get_mut(&object_id) {
                     m.x = x; m.y = y; m.direction = direction;
@@ -1041,6 +1059,10 @@ impl App {
                 self.game.gold = stats.gold;
                 self.game.max_hp = stats.max_hp;
                 self.game.max_mp = stats.max_mp;
+                // C# `UserObject.RefreshStats`：AttackSpeed = 1400 - (攻速*60 + min(370, 等级*14))，下限 550。
+                let level_bonus = (self.game.level as i32 * 14).min(370);
+                self.game.attack_speed_ms = (1400 - (stats.attack_speed * 60 + level_bonus))
+                    .max(550) as u32;
                 self.game.stats = Some(stats);
             }
             ServerMessage::StatusEffect { target_id, effect, duration_secs, value } => {
@@ -1565,25 +1587,49 @@ impl App {
         }
     }
 
-    /// 点击怪物：近身则锁定并立即砍一刀，远则沿本地 A* 寻路靠近（原版点怪追击）。
+    /// 当前攻击射程：弓手装备弓（Shape / ClassWeaponCount == 2）为原版 `Globals.MaxAttackRange`。
+    fn attack_range(&self) -> i32 {
+        let bow = self.game.class_id == 4
+            && self.game.equipment.first().and_then(|slot| slot.as_ref())
+                .map(|(_, item)| item.shape / 100 == 2)
+                .unwrap_or(false);
+        if bow { 9 } else { 1 }
+    }
+
+    /// 点击怪物：在射程内锁定并立即攻击，超出射程则沿 A* 寻路靠近（原版点怪追击）。
     pub(crate) fn attack_target(&mut self, object_id: u32, mx: i32, my: i32) {
         let (px, py) = (self.game.x, self.game.y);
         let direction = direction_from_cell_delta(mx - px, my - py).unwrap_or(self.game.direction);
         self.game.direction = direction;
         self.game.target = Some(object_id);
-        // 超过近战 1 格范围：寻路靠近，到达后由 update_auto_attack 接管连续攻击。
-        if (mx - px).abs().max((my - py).abs()) > 1 {
+        let range = self.attack_range();
+        let distance = (mx - px).abs().max((my - py).abs());
+        if distance > range {
             if let Some(grid) = self.game.grid.clone() {
                 if let Some(mut path) = find_path(&grid, (px, py), (mx, my)) {
-                    // 走到目标相邻格即可，最后一格是怪物本身不可站立。
-                    if path.len() > 1 { path.pop(); }
+                    // 走到射程边缘即可，不要站在怪物格上。
+                    for _ in 0..range { path.pop(); }
                     self.auto_path = path;
                 }
             }
             return;
         }
-        self.next_attack_at = Instant::now() + Duration::from_millis(MOVE_STEP_MS);
-        self.send(ClientMessage::Attack { direction, spell: 0 });
+        let cooldown = self.attack_cooldown();
+        self.next_attack_at = Instant::now() + cooldown;
+        if range > 1 {
+            self.send(ClientMessage::RangeAttack {
+                direction, x: px, y: py, target_id: object_id, target_x: mx, target_y: my,
+            });
+        } else {
+            self.send(ClientMessage::Attack { direction, spell: 0 });
+        }
+    }
+
+    /// 攻击节拍：原版 `AttackTime = CMain.Time + User.AttackSpeed`，远程动作额外 200ms。
+    fn attack_cooldown(&self) -> Duration {
+        let extra = if self.attack_range() > 1 { 200 } else { 0 };
+        let ms = (self.game.attack_speed_ms.max(550) + extra).max(MOVE_STEP_MS as u32);
+        Duration::from_millis(ms as u64)
     }
 
     /// 锁定目标后的连续近战攻击（原版 `GameScene.CheckInput` 中对 `TargetObject` 的持续攻击）：
@@ -1612,8 +1658,9 @@ impl App {
         }
         let (mx, my) = (monster.x, monster.y);
         let (px, py) = (self.game.x, self.game.y);
-        // 近战攻击范围为 1 格（切比雪夫距离），超出则放弃目标。
-        if (mx - px).abs().max((my - py).abs()) > 1 {
+        let range = self.attack_range();
+        // 近战 1 格 / 弓手 9 格（切比雪夫距离），超出则放弃目标。
+        if (mx - px).abs().max((my - py).abs()) > range {
             self.game.target = None;
             return;
         }
@@ -1622,9 +1669,16 @@ impl App {
             return;
         };
         if self.self_action_busy(now) || now < self.next_attack_at { return; }
+        let cooldown = self.attack_cooldown();
         self.game.direction = direction;
-        self.next_attack_at = now + Duration::from_millis(MOVE_STEP_MS);
-        self.send(ClientMessage::Attack { direction, spell: 0 });
+        self.next_attack_at = now + cooldown;
+        if range > 1 {
+            self.send(ClientMessage::RangeAttack {
+                direction, x: px, y: py, target_id, target_x: mx, target_y: my,
+            });
+        } else {
+            self.send(ClientMessage::Attack { direction, spell: 0 });
+        }
     }
 
     /// 鼠标按住移动（原版 `GameScene.CheckInput`）：左键按住走 1 格、右键按住跑 2 格，
@@ -3893,6 +3947,43 @@ mod tests {
         if let Some(m) = app.game.monsters.get_mut(&10) { m.dead = true; }
         app.update_auto_attack(t0 + Duration::from_millis(1400));
         assert_eq!(app.game.target, None);
+    }
+
+    #[test]
+    fn archer_uses_max_attack_range_and_ranged_cooldown() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.grid = Some(Arc::new(open_grid(20, 20)));
+        app.game.x = 5; app.game.y = 5;
+        app.game.class_id = 4;
+        app.game.equipment.push(Some((0, UserItemView {
+            name: "木弓".into(), item_index: 298, shape: 200, ..Default::default()
+        })));
+        assert_eq!(app.attack_range(), 9, "弓手装备弓应使用原版最大射程");
+        // 7 格远：直接远程攻击，不需要寻路靠近。
+        app.attack_target(11, 12, 5);
+        assert_eq!(app.game.target, Some(11));
+        assert!(app.auto_path.is_empty(), "射程内目标不应触发寻路");
+        assert!(app.next_attack_at > Instant::now());
+        // 战士仍为近战 1 格，超距时寻路。
+        app.game.class_id = 0;
+        assert_eq!(app.attack_range(), 1);
+        app.game.target = None;
+        app.next_attack_at = Instant::now();
+        app.attack_target(12, 12, 5);
+        assert!(!app.auto_path.is_empty());
+    }
+
+    #[test]
+    fn stats_packet_drives_attack_speed() {
+        let mut app = test_app();
+        app.game.level = 30;
+        app.handle_event(Ok(ServerMessage::CharacterStats(CharacterStatsView {
+            attack_speed: 5, ..Default::default()
+        })));
+        // 1400 - (5*60 + min(370, 30*14)) = 730ms
+        assert_eq!(app.game.attack_speed_ms, 730);
+        assert_eq!(app.attack_cooldown(), Duration::from_millis(730));
     }
 
     #[test]

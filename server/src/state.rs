@@ -218,6 +218,11 @@ pub struct Monster {
     pub spawn: SpawnInfo,
     pub respawn_at: Option<Instant>,
     pub last_attack: Option<Instant>,
+    /// 数据库攻击/移动间隔（毫秒，C# `MonsterInfo.AttackSpeed/MoveSpeed`）。
+    pub attack_speed_ms: u32,
+    pub move_speed_ms: u32,
+    /// 上次移动时间，用于按数据库移动速度节流（原版每 1800ms 一步）。
+    pub last_move: Option<Instant>,
     /// 1 中毒、2 麻痹、3 冰冻；客户端按字节显示图标。
     pub buffs: Vec<u8>,
     pub poison_damage: i32,

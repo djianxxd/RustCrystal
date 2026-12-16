@@ -273,6 +273,9 @@ pub struct MonsterInfo {
     pub min_dc: i32,
     pub max_dc: i32,
     pub max_hp: i32,
+    /// 数据库 `Monsters."攻击速度"` / `"移动速度"`（毫秒，C# `MonsterInfo` 默认 2500 / 1800）。
+    pub attack_speed: i32,
+    pub move_speed: i32,
 }
 
 /// GameData.db 中 NPC 表的展示相关字段。
@@ -602,7 +605,8 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
 
     let mut stmt = conn.prepare(
         "SELECT \"怪物编号\",\"怪物名称\",\"外观\",\"AI\",\"效果\",\"等级\",\"光照\",\"视野\",\"经验\", \
-         \"属性_最小防御\",\"属性_最大防御\",\"属性_最小攻击\",\"属性_最大攻击\",\"属性_生命上限\" FROM \"Monsters\""
+         \"属性_最小防御\",\"属性_最大防御\",\"属性_最小攻击\",\"属性_最大攻击\",\"属性_生命上限\", \
+         \"攻击速度\",\"移动速度\" FROM \"Monsters\""
     ).map_err(|e| format!("查询 Monsters 失败：{e}"))?;
     let rows = stmt.query_map([], |row| Ok(MonsterInfo {
         id: db_i64(row, 0) as i32,
@@ -619,6 +623,8 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         min_dc: db_i64(row, 11) as i32,
         max_dc: db_i64(row, 12) as i32,
         max_hp: db_i64(row, 13).max(1) as i32,
+        attack_speed: db_i64(row, 14) as i32,
+        move_speed: db_i64(row, 15) as i32,
     })).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;

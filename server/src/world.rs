@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 const WORLD_OBJECT_BASE: u32 = 100_000_000;
 const MONSTER_ATTACK_COOLDOWN: Duration = Duration::from_millis(1300);
-/// 玩家近战攻击间隔（对应 C# `GameScene.AttackTime` / `PlayerObject.AttackSpeed`）。
-pub const PLAYER_ATTACK_COOLDOWN: Duration = Duration::from_millis(540);
+/// 弓手最大射程（C# `Globals.MaxAttackRange`）。
+pub const MAX_ATTACK_RANGE: i32 = 9;
 
 /// 进图时构建该地图的怪物/NPC；同一张地图只构建一次。
 pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid) {
@@ -66,6 +66,9 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
                 spawn: spawn.clone(),
                 respawn_at: None,
                 last_attack: None,
+                attack_speed_ms: speed_or(info.attack_speed, 2500),
+                move_speed_ms: speed_or(info.move_speed, 1800),
+                last_move: None,
                 buffs: Vec::new(),
                 poison_damage: 0,
                 poison_ticks: 0,
@@ -152,6 +155,11 @@ pub fn npc_packet(npc: &Npc) -> ServerMessage {
     })
 }
 
+/// 数据库未配置或异常速度回退到 C# `MonsterInfo` 默认值（2500 / 1800 毫秒）。
+fn speed_or(value: i32, default: i32) -> u32 {
+    if value <= 0 { default as u32 } else { value.clamp(300, 8000) as u32 }
+}
+
 /// 已持有 state 锁时向同图玩家发包，避免重复加锁。
 pub fn broadcast_locked(
     guard: &RuntimeState,
@@ -216,22 +224,24 @@ pub fn player_attack(
             }
             (session.object_id, session.account.clone(), session.char_index)
         };
-        if let Some(session) = guard.sessions.get_mut(&session_id) {
-            session.next_attack_at = Some(Instant::now() + PLAYER_ATTACK_COOLDOWN);
-        }
-        if let Some(map) = guard.character_map(session_id) {
-            guard.activate_world(&map);
-        }
-        let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
-        let (px, py, level, _hp, _mp, exp, attack_range, effects) = {
+        let (px, py, level, exp, attack_range, effects) = {
             let Some(character) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
             else { return };
             let effects = guard.derived_stats(character);
-            (character.x, character.y, character.level, character.hp, character.mp,
-             character.exp, (effects.min_dc, effects.max_dc), effects)
+            (character.x, character.y, character.level, character.exp,
+             (effects.min_dc, effects.max_dc), effects)
         };
+        // 原版 `AttackTime = CMain.Time + User.AttackSpeed`，最低 550ms。
+        let cooldown = Duration::from_millis(effects.attack_speed_ms.max(550) as u64);
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.next_attack_at = Some(Instant::now() + cooldown);
+        }
+        if let Some(map) = guard.character_map(session_id) {
+            guard.activate_world(&map);
+        }
+        let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
         let max_hp = effects.max_hp;
         let (dx, dy) = step(direction);
         let (tx, ty) = (px + dx, py + dy);
@@ -349,6 +359,140 @@ pub fn player_attack(
     if let Some(line) = hit_name {
         push_log(logs, format!("[战斗] {line}"));
     }
+}
+
+/// 弓手远程攻击：射程 `Globals.MaxAttackRange`，伤害随距离线性衰减（C# `GetRangeAttackPower`）。
+/// 目标坐标以服务端怪物位置为准，避免客户端伪造命中。
+#[allow(clippy::too_many_arguments)]
+pub fn player_range_attack(
+    state: &SharedState,
+    logs: &SharedLog,
+    session_id: u64,
+    direction: u8,
+    _x: i32,
+    _y: i32,
+    target_id: u32,
+    _target_x: i32,
+    _target_y: i32,
+) {
+    if direction >= 8 { return; }
+    let mut to_session: Vec<(u64, ServerMessage)> = Vec::new();
+    let mut broadcast: Vec<ServerMessage> = Vec::new();
+    let mut kill_line = None;
+
+    {
+        let mut guard = state.lock().unwrap();
+        let (object_id, account, char_index) = {
+            let Some(session) = guard.sessions.get(&session_id) else { return };
+            if session.stage != Stage::Game { return; }
+            let now = Instant::now();
+            if !session.next_attack_at.map(|at| now >= at).unwrap_or(true) { return; }
+            (session.object_id, session.account.clone(), session.char_index)
+        };
+        let (px, py, level, min_dc, max_dc, luck, crit, attack_speed_ms, exp) = {
+            let Some(character) = account.as_ref()
+                .and_then(|name| guard.accounts.get(name))
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
+            else { return };
+            // C# `HumanObject.RangeAttack`：仅弓手且装备弓（Shape / ClassWeaponCount == 2）可远程。
+            if character.class_id != 4 { return; }
+            let bow = character.equipment.first().and_then(|e| e.as_ref())
+                .and_then(|item| guard.entities.items.get(&item.item_index))
+                .map(|info| info.shape / 100 == 2)
+                .unwrap_or(false);
+            if !bow { return; }
+            let d = guard.derived_stats(character);
+            (character.x, character.y, character.level, d.min_dc, d.max_dc,
+             d.luck, d.crit, d.attack_speed_ms, character.exp)
+        };
+
+        let (mx, my, monster_dir, defence, monster_level) = {
+            let Some(monster) = guard.world.monsters.get(&target_id) else { return };
+            if monster.respawn_at.is_some() { return; }
+            (monster.x, monster.y, monster.direction,
+             monster.min_ac.max(0).min(30), monster.level)
+        };
+        let distance = (mx - px).abs().max((my - py).abs());
+        if distance > MAX_ATTACK_RANGE { return; }
+        let cooldown = Duration::from_millis(attack_speed_ms.max(550) as u64 + 200);
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.next_attack_at = Some(Instant::now() + cooldown);
+        }
+        if let Some(character) = account.as_ref()
+            .and_then(|name| guard.accounts.get_mut(name))
+            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
+        {
+            character.direction = direction;
+        }
+        // 伤害：min -= floor(min / 9 * (9 - distance))，再掷 [min, max]。
+        let min_dc = min_dc - ((min_dc.max(0) as f32 / MAX_ATTACK_RANGE as f32)
+            * (MAX_ATTACK_RANGE - distance) as f32).floor() as i32;
+        let hit = if max_dc > min_dc && max_dc < 500 {
+            guard.rand_between(min_dc, max_dc)
+        } else { min_dc.max(1) };
+        let mut damage = (hit + 2 + level as i32 * 2 + guard.rand_between(0, 3) - defence).max(1);
+        if crit > 0 && guard.rand() as i32 % 100 < crit { damage *= 2; }
+        let _ = luck;
+        let (monster_hp, dead, monster_name, exp_gain) = {
+            let Some(monster) = guard.world.monsters.get_mut(&target_id) else { return };
+            monster.hp = (monster.hp - damage).max(0);
+            let dead = monster.hp <= 0;
+            if dead {
+                monster.respawn_at = Some(Instant::now()
+                    + Duration::from_secs(monster.spawn.interval.max(3) as u64));
+            }
+            (monster.hp, dead, monster.name.clone(), if dead { monster.exp } else { 0 })
+        };
+        let dir = direction_towards(mx - px, my - py);
+        broadcast.push(ServerMessage::ObjectTurn { object_id, direction: dir });
+        broadcast.push(ServerMessage::ObjectRangeAttack {
+            object_id, x: px, y: py, direction: dir,
+            target_id, target_x: mx, target_y: my, spell: 0,
+        });
+        if !dead {
+            let max_hp = guard.world.monsters.get(&target_id).map(|m| m.max_hp).unwrap_or(1);
+            broadcast.push(ServerMessage::ObjectHealth {
+                object_id: target_id,
+                percent: (monster_hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
+                expire: 0,
+            });
+        }
+        broadcast.push(ServerMessage::ObjectStruck {
+            object_id: target_id, attacker_id: object_id, x: mx, y: my, direction: dir,
+        });
+        broadcast.push(ServerMessage::DamageIndicator {
+            damage, kind: 0, object_id: target_id,
+        });
+        if dead {
+            broadcast.push(ServerMessage::ObjectDied {
+                object_id: target_id, x: mx, y: my, direction: monster_dir, kind: 0,
+            });
+            broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
+            crate::items::roll_drops(&mut guard, &monster_name, mx, my, luck, monster_level,
+                &mut broadcast);
+            to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+            let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
+            kill_line = Some(format!("[战斗] {player_name} 远程击杀了 {monster_name}，获得 {exp_gain} 经验"));
+        } else {
+            to_session.push((session_id, ServerMessage::Chat {
+                message: format!("远程命中 {monster_name}，造成 {damage} 伤害（剩余 {monster_hp}）"),
+                chat_type: 1,
+            }));
+        }
+        if let Some(character) = account.as_ref()
+            .and_then(|name| guard.accounts.get_mut(name))
+            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
+        {
+            character.exp = exp.saturating_add(exp_gain as i64);
+        }
+        broadcast_locked(&guard, broadcast, None);
+    }
+    for (id, message) in to_session {
+        if let Ok(guard) = state.lock() {
+            if let Some(session) = guard.sessions.get(&id) { let _ = session.tx.send(message.encode()); }
+        }
+    }
+    if let Some(line) = kill_line { push_log(logs, line); }
 }
 
 /// 怪物 AI：逐张地图切换活动世界，追击/攻击附近玩家，死亡后按 RESPAWN 间隔复活。
@@ -558,18 +702,23 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 let Some(m) = guard.world.monsters.get(&id) else { continue };
                 if m.respawn_at.is_some() || m.is_pet { continue; }
                 (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level,
-                 m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread)
+                 m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
+                 m.last_move, m.attack_speed_ms, m.move_speed_ms)
             };
-            let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, last_attack, sx, sy, spread) = snapshot;
+            let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, last_attack,
+                 sx, sy, spread, last_move, attack_speed_ms, move_speed_ms) = snapshot;
 
             let target = players.iter()
                 .filter(|(_, _, px, py)| (mx - *px).abs().max((my - *py).abs()) <= view)
                 .min_by_key(|(_, _, px, py)| (mx - *px).abs() + (my - *py).abs())
                 .copied();
 
+            let move_ready = last_move
+                .map(|last| now.duration_since(last) >= Duration::from_millis(move_speed_ms as u64))
+                .unwrap_or(true);
             let Some((session_id, player_object_id, px, py)) = target else {
-                // 无人时小幅巡逻，保持地图有生气。
-                if roll % 8 == 0 {
+                // 无人时按数据库移动速度小幅巡逻，保持地图有生气。
+                if move_ready && roll % 8 == 0 {
                     let direction = ((roll >> 3) % 8) as u8;
                     let (dx, dy) = step(direction);
                     let (nx, ny) = (mx + dx, my + dy);
@@ -579,6 +728,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             monster.direction = direction;
                             monster.x = nx;
                             monster.y = ny;
+                            monster.last_move = Some(now);
                         }
                         broadcast.push(ServerMessage::ObjectWalk {
                             object_id: id, x: nx, y: ny, direction,
@@ -596,7 +746,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
 
             if distance <= 1 {
                 let ready = last_attack
-                    .map(|last| now.duration_since(last) >= MONSTER_ATTACK_COOLDOWN)
+                    .map(|last| now.duration_since(last) >= Duration::from_millis(attack_speed_ms as u64))
                     .unwrap_or(true);
                 if !ready {
                     continue;
@@ -654,7 +804,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         hp: character.hp, mp: character.mp,
                     }));
                 }
-            } else {
+            } else if move_ready {
                 let (dx, dy) = step(direction);
                 let (nx, ny) = (mx + dx, my + dy);
                 let occupied = guard.monster_cell_taken(nx, ny)
@@ -663,6 +813,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     if let Some(monster) = guard.world.monsters.get_mut(&id) {
                         monster.x = nx;
                         monster.y = ny;
+                        monster.last_move = Some(now);
                     }
                     broadcast.push(ServerMessage::ObjectWalk {
                         object_id: id, x: nx, y: ny, direction,
