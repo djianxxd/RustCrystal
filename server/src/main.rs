@@ -7,7 +7,7 @@ mod state;
 mod world;
 
 use eframe::egui;
-use rustcrystal_common::data::LoadedData;
+use rustcrystal_common::data::{query_game_data_table, DataTableView, LoadedData, DATA_TABLES};
 use rustcrystal_common::ui::install_chinese_font;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,12 @@ struct ServerApp {
     logs: SharedLog,
     shared_state: SharedState,
     status: String,
+    /// 「数据库」菜单打开的数据表预览窗口。
+    data_view: Option<DataTableView>,
+    data_search: String,
+    data_window_open: bool,
+    /// 「账号」菜单打开的账号/角色列表窗口。
+    accounts_open: bool,
 }
 
 impl ServerApp {
@@ -57,7 +63,54 @@ impl ServerApp {
             logs,
             shared_state,
             status: "尚未加载数据".into(),
+            data_view: None,
+            data_search: String::new(),
+            data_window_open: false,
+            accounts_open: false,
         }
+    }
+
+    fn start_server(&mut self) {
+        if self.runtime.running() { return; }
+        if self.loaded.is_none() {
+            self.status = "请先加载数据".into();
+            return;
+        }
+        match self.runtime.start(&self.ip, self.port) {
+            Ok(address) => self.status = format!("服务运行中：{address}"),
+            Err(e) => {
+                push_log(&self.logs, format!("[网络] {e}"));
+                self.status = e;
+            }
+        }
+    }
+
+    fn stop_server(&mut self) {
+        if self.runtime.running() {
+            self.runtime.stop();
+            self.status = "服务已停止".into();
+        }
+    }
+
+    fn restart_server(&mut self) {
+        self.stop_server();
+        self.start_server();
+    }
+
+    fn open_data_window(&mut self, table: &str) {
+        self.data_search.clear();
+        let root = PathBuf::from(&self.root_text);
+        self.data_view = Some(query_game_data_table(&root, table, "", 500));
+        self.data_window_open = true;
+    }
+
+    fn refresh_data_view(&mut self) {
+        let (table, search) = match &self.data_view {
+            Some(view) => (view.table.clone(), self.data_search.clone()),
+            None => return,
+        };
+        let root = PathBuf::from(&self.root_text);
+        self.data_view = Some(query_game_data_table(&root, &table, &search, 500));
     }
 
     fn load_data(&mut self) {
@@ -114,26 +167,68 @@ impl ServerApp {
 
     fn toggle_server(&mut self) {
         if self.runtime.running() {
-            self.runtime.stop();
-            self.status = "服务已停止".into();
+            self.stop_server();
         } else {
-            if self.loaded.is_none() {
-                self.status = "请先加载数据".into();
-                return;
-            }
-            match self.runtime.start(&self.ip, self.port) {
-                Ok(address) => self.status = format!("服务运行中：{address}"),
-                Err(e) => {
-                    push_log(&self.logs, format!("[网络] {e}"));
-                    self.status = e;
-                }
-            }
+            self.start_server();
         }
     }
 }
 
 impl eframe::App for ServerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 原版 SMain 的顶部菜单：文件 / 控制 / 账号 / 数据库。
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("文件", |ui| {
+                    if ui.button("加载数据").clicked() {
+                        ui.close_menu();
+                        self.load_data();
+                    }
+                    if ui.button("退出").clicked() {
+                        ui.close_menu();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("控制", |ui| {
+                    let running = self.runtime.running();
+                    if ui.add_enabled(!running, egui::Button::new("启动服务器")).clicked() {
+                        ui.close_menu();
+                        self.start_server();
+                    }
+                    if ui.add_enabled(running, egui::Button::new("停止服务器")).clicked() {
+                        ui.close_menu();
+                        self.stop_server();
+                    }
+                    if ui.button("重启服务器").clicked() {
+                        ui.close_menu();
+                        self.restart_server();
+                    }
+                    if ui.button("清除日志").clicked() {
+                        ui.close_menu();
+                        self.logs.lock().unwrap().clear();
+                        push_log(&self.logs, "日志已清空");
+                    }
+                });
+                ui.menu_button("账号", |ui| {
+                    if ui.button("账号 / 角色列表").clicked() {
+                        ui.close_menu();
+                        self.accounts_open = true;
+                    }
+                    ui.separator();
+                    let mut guard = self.shared_state.lock().unwrap();
+                    ui.checkbox(&mut guard.allow_new_account, "允许首次登录自动建号");
+                });
+                ui.menu_button("数据库", |ui| {
+                    for (table, title) in DATA_TABLES {
+                        if ui.button(*title).clicked() {
+                            ui.close_menu();
+                            self.open_data_window(table);
+                        }
+                    }
+                });
+            });
+        });
+
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("RustCrystal 服务端");
@@ -258,6 +353,119 @@ impl eframe::App for ServerApp {
                 }
             });
         });
+
+        if self.accounts_open {
+            let accounts: Vec<(String, Vec<(i32, String, u8, u8, u16, String)>)> = {
+                let guard = self.shared_state.lock().unwrap();
+                guard.accounts.iter().map(|(name, account)| {
+                    (name.clone(), account.characters.iter().map(|c| {
+                        (c.index, c.name.clone(), c.gender, c.class_id, c.level, c.map.clone())
+                    }).collect())
+                }).collect()
+            };
+            egui::Window::new("账号 / 角色")
+                .open(&mut self.accounts_open)
+                .default_size((640.0, 420.0))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("accounts_view").striped(true).show(ui, |ui| {
+                            ui.strong("账号"); ui.strong("角色索引"); ui.strong("名称");
+                            ui.strong("性别"); ui.strong("职业"); ui.strong("等级"); ui.strong("地图");
+                            ui.end_row();
+                            for (name, characters) in &accounts {
+                                if characters.is_empty() {
+                                    ui.label(name); ui.label("-"); ui.label("-");
+                                    ui.label("-"); ui.label("-"); ui.label("-"); ui.label("-");
+                                    ui.end_row();
+                                    continue;
+                                }
+                                for (index, char_name, gender, class_id, level, map) in characters {
+                                    ui.label(name);
+                                    ui.label(index.to_string());
+                                    ui.label(char_name);
+                                    ui.label(if *gender == 1 { "男" } else if *gender == 2 { "女" } else { "-" });
+                                    ui.label(class_name(*class_id));
+                                    ui.label(level.to_string());
+                                    ui.label(map);
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
+        if self.data_window_open {
+            let mut refresh = false;
+            if let Some(view) = self.data_view.clone() {
+                let shown = preferred_columns(&view.table, &view.columns);
+                let shown = if shown.is_empty() {
+                    (0..view.columns.len().min(14)).collect::<Vec<_>>()
+                } else {
+                    shown
+                };
+                egui::Window::new(format!("{}（{}）", view.title, view.table))
+                    .open(&mut self.data_window_open)
+                    .default_size((1000.0, 560.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("搜索");
+                            if ui.text_edit_singleline(&mut self.data_search).changed() {
+                                refresh = true;
+                            }
+                            if ui.button("刷新").clicked() {
+                                refresh = true;
+                            }
+                            ui.label(format!("共 {} 条，预览 {} 条；显示 {} / {} 列",
+                                view.total, view.rows.len(), shown.len(), view.columns.len()));
+                        });
+                        if let Some(error) = &view.error {
+                            ui.colored_label(egui::Color32::RED, error);
+                        }
+                        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                            egui::Grid::new("database_preview").striped(true).show(ui, |ui| {
+                                for &index in &shown {
+                                    ui.strong(&view.columns[index]);
+                                }
+                                ui.end_row();
+                                for record in &view.rows {
+                                    for &index in &shown {
+                                        ui.label(record.get(index).map(String::as_str).unwrap_or(""));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    });
+            }
+            if refresh {
+                self.refresh_data_view();
+            }
+        }
+    }
+}
+
+/// 仿原版编辑器的数据列表优先列：只显示有代表性的字段，避免 119 列同时建控件。
+fn preferred_columns(table: &str, headers: &[String]) -> Vec<usize> {
+    let names: &[&str] = match table {
+        "Items" => &["物品编号", "物品名称", "分类", "品级", "图像编号", "外观", "效果",
+            "堆叠上限", "持久", "价格", "属性_最小攻击", "属性_最大攻击"],
+        "Monsters" => &["怪物编号", "怪物名称", "外观", "AI", "等级", "攻击速度", "移动速度",
+            "视野", "经验", "属性_最小攻击", "属性_最大攻击", "属性_生命上限"],
+        "Magics" => &["名称", "技能", "基础消耗", "每级消耗", "图标", "1级需求", "1级等级",
+            "2级需求", "2级等级", "基础延迟", "威力下限", "射程"],
+        "NPCs" => &["编号", "名称", "脚本文件", "地图文件名", "X坐标", "Y坐标", "外观",
+            "大地图显示", "可传送至"],
+        "Quests" => &["编号", "名称", "分组", "类型", "脚本文件", "最低等级", "最高等级",
+            "前置任务", "金币奖励", "经验奖励"],
+        _ => &[],
+    };
+    names.iter().filter_map(|name| headers.iter().position(|h| h == name)).collect()
+}
+
+fn class_name(class_id: u8) -> &'static str {
+    match class_id {
+        0 => "战士", 1 => "法师", 2 => "道士", 3 => "刺客", 4 => "弓手", _ => "未知",
     }
 }
 

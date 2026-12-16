@@ -2,7 +2,8 @@
 //! 这一层只读，不改动原项目任何数据。
 
 use crate::scripts::{load_scripts, NpcScript};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -872,6 +873,130 @@ pub fn load_all(root: &Path) -> Result<LoadedData, String> {
     Ok(LoadedData { config, stats, maps })
 }
 
+/// 服务端「数据库」菜单支持的表：表名 + 中文菜单标题（对应 C# `Server.MirForms/Database` 编辑器）。
+pub const DATA_TABLES: &[(&str, &str)] = &[
+    ("Items", "物品数据"),
+    ("Monsters", "怪物数据"),
+    ("Magics", "技能数据"),
+    ("NPCs", "NPC数据"),
+    ("Quests", "任务数据"),
+];
+
+/// 数据库只读预览：列名、总数与最多 `limit` 行文本值，供服务端窗体列表显示。
+#[derive(Clone, Debug, Default)]
+pub struct DataTableView {
+    pub table: String,
+    pub title: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total: i64,
+    pub error: Option<String>,
+}
+
+/// 从 `GameData.db` 读取一张表的列表。`search` 非空时对所有列做文本模糊匹配。
+/// 表名只允许来自 `DATA_TABLES`，避免菜单传参拼接出任意 SQL。
+pub fn query_game_data_table(root: &Path, table: &str, search: &str, limit: usize) -> DataTableView {
+    let Some((_, title)) = DATA_TABLES.iter().find(|(name, _)| *name == table) else {
+        return DataTableView {
+            table: table.to_string(),
+            error: Some(format!("不支持的数据表：{table}")),
+            ..Default::default()
+        };
+    };
+    let mut view = DataTableView {
+        table: table.to_string(),
+        title: title.to_string(),
+        ..Default::default()
+    };
+    let path = game_data_path(root);
+    let conn = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => conn,
+        Err(e) => {
+            view.error = Some(format!("打开 {} 失败：{e}", path.display()));
+            return view;
+        }
+    };
+    let pragma = format!("PRAGMA table_info(\"{table}\")");
+    let mut stmt = match conn.prepare(&pragma) {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            view.error = Some(e.to_string());
+            return view;
+        }
+    };
+    let columns = match stmt.query_map([], |row| row.get::<_, String>(1)) {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect::<Vec<_>>(),
+        Err(e) => {
+            view.error = Some(e.to_string());
+            return view;
+        }
+    };
+    drop(stmt);
+    if columns.is_empty() {
+        view.error = Some(format!("{table} 表没有可读字段"));
+        return view;
+    }
+    view.columns = columns.clone();
+
+    let pattern = format!("%{}%", search.trim());
+    let filtering = !search.trim().is_empty();
+    let where_clause = if filtering {
+        format!(
+            "WHERE {}",
+            columns.iter()
+                .map(|c| format!("CAST(\"{c}\" AS TEXT) LIKE ?1"))
+                .collect::<Vec<_>>().join(" OR ")
+        )
+    } else {
+        String::new()
+    };
+    let count_sql = format!("SELECT COUNT(*) FROM \"{table}\" {where_clause}");
+    view.total = if filtering {
+        conn.query_row(&count_sql, params![pattern], |row| row.get::<_, i64>(0)).unwrap_or(0)
+    } else {
+        conn.query_row(&count_sql, [], |row| row.get::<_, i64>(0)).unwrap_or(0)
+    };
+
+    let select = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let query = if filtering {
+        let sql = format!("SELECT {select} FROM \"{table}\" {where_clause} LIMIT ?2");
+        conn.prepare(&sql).and_then(|mut stmt| {
+            stmt.query(params![pattern, limit as i64])?.mapped(|row| {
+                (0..columns.len())
+                    .map(|i| row.get_ref(i).map(data_cell_string))
+                    .collect::<Result<Vec<_>, _>>()
+            }).collect::<Result<Vec<_>, _>>()
+        })
+    } else {
+        let sql = format!("SELECT {select} FROM \"{table}\" LIMIT ?1");
+        conn.prepare(&sql).and_then(|mut stmt| {
+            stmt.query(params![limit as i64])?.mapped(|row| {
+                (0..columns.len())
+                    .map(|i| row.get_ref(i).map(data_cell_string))
+                    .collect::<Result<Vec<_>, _>>()
+            }).collect::<Result<Vec<_>, _>>()
+        })
+    };
+    match query {
+        Ok(rows) => view.rows = rows,
+        Err(e) => view.error = Some(e.to_string()),
+    }
+    view
+}
+
+fn data_cell_string(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(v) => v.to_string(),
+        ValueRef::Real(v) => {
+            let text = format!("{v:.4}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Blob(_) => "<BLOB>".to_string(),
+    }
+}
+
 /// 地图格子的渲染字段，字段名与 C# `Client.MirObjects.CellInfo` 一致。
 /// 每格都保留原始图号/图库槽位，渲染时按 C# `MapControl` 的规则解出 Back/Middle/Front 图层。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1260,6 +1385,24 @@ mod tests {
         let bichuan = maps.iter().find(|m| m.file == "0").unwrap();
         assert!(!bichuan.spawns.is_empty(), "MapInfo.txt 应解析出 RESPAWN 刷怪点");
         assert!(bichuan.spawns.iter().all(|s| s.interval >= 1));
+    }
+
+    #[test]
+    fn query_game_data_table_reads_all_server_database_views() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        for (table, title) in DATA_TABLES {
+            let view = query_game_data_table(&root, table, "", 5);
+            assert!(view.error.is_none(), "{title} 查询失败：{:?}", view.error);
+            assert!(!view.columns.is_empty(), "{title} 应有列名");
+            assert!(view.total > 0, "{title} 应有数据");
+            assert!(!view.rows.is_empty(), "{title} 应返回预览行");
+            assert_eq!(view.rows[0].len(), view.columns.len());
+        }
+        let items = query_game_data_table(&root, "Items", "木剑", 20);
+        assert!(items.rows.iter().any(|row| row.iter().any(|v| v.contains("木剑"))));
+        let unknown = query_game_data_table(&root, "BadTable", "", 5);
+        assert!(unknown.error.is_some());
     }
 
     #[test]
