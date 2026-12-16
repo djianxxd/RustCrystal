@@ -105,3 +105,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - 服务端新模块 `server/src/gamedata.rs`：持锁快照 `GameEntities` 后分批发送，记录 `[数据库] #session 下发… 怪物/物品/刷怪点` 日志；`net.rs` 分发请求。
 - 客户端 `GameState` 新增 `monster_data` / `item_data` / `spawn_points` 三张本地表，`handle_event` 按批次合并（刷怪点首批次清空旧点以适配换图）；大地图 `draw_big_map_dots` 用橙色点标出当前地图刷怪点。
 - 测试：`game_data_packets_roundtrip`（编解码）、`request_game_data_sends_database_monsters_items_and_map_spawns`（真实 GameData.db 数量/名字/归属）、`client_loads_server_game_data_into_local_tables`（批次累加与刷新语义）。全量 96 项通过（client 57 / common 28 / server 11），release 更新 dist。
+
+## 下发数据可见化（阶段 23）
+- 背景：阶段 22 建好了下发管道，但 `monster_data`/`item_data` 存进客户端后没有被任何 UI 读取，用户运行后「看不到任何变化」。本阶段把三张本地表真正接到界面，四项全部可见：
+- ① 物品提示：`item_tooltip_text` 按 `item_index` 查 `item_data`，tooltip 显示真实攻击/防御/魔防/魔法/道术范围、需求等级与职业（支持多行绘制）；定义未到时回退实体包名字。
+- ② 刷怪点：小地图（`draw_minimap_panel`）与大地图（`draw_big_map_dots`）都用醒目的橙黄点标出服务端下发的当前地图 RESPAWN 坐标。
+- ③ 数据窗口：按 `D` 打开纵切扩展「服务端下发数据」窗口，三个页签（怪物定义/物品定义/刷怪点）列出名称、等级、血量、攻防、坐标等，支持翻页，Escape 逐层关闭，帮助页补充快捷键说明。
+- ④ 怪物名/外观：`ObjectMonster` 实体包到达时按名字查 `monster_data`，用下发定义覆盖 image 并记录 level，名字旁显示 `LvN`（守卫保持天蓝色纯名字）；定义晚到时 `GameData` 分支按名字回填已缓存怪物，保证第一波也自愈。
+- 测试：`monster_entity_picks_up_server_definition_image_and_level`（定义先到/后到两条路径）、`item_tooltip_shows_server_definition_stats`、`gamedata_window_tabs_and_paging_use_downloaded_tables`。全量 99 项通过（client 60 / common 28 / server 11），release 更新 dist。

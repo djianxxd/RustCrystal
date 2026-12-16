@@ -126,7 +126,7 @@ cargo run -p rustcrystal-client -- \
 ## 数据来源
 
 - `Configs/Setup.ini`：监听地址、端口等配置
-- `Envir/GameData.db`：物品、怪物、技能、NPC 表（只读）。服务端读取后经 `C.RequestGameData` / `S.GameData` 批量下发给客户端，客户端加载为本地怪物/物品数据表；`Envir/MapInfo.txt` 的 `RESPAWN(...)` 刷怪点按当前地图一并下发，用于大地图怪物分布标记
+- `Envir/GameData.db`：物品、怪物、技能、NPC 表（只读）。服务端读取后经 `C.RequestGameData` / `S.GameData` 批量下发给客户端，客户端加载为本地怪物/物品数据表；`Envir/MapInfo.txt` 的 `RESPAWN(...)` 刷怪点按当前地图一并下发。客户端内按 `D` 打开「服务端下发数据」窗口可浏览怪物/物品/刷怪点三张表，物品提示显示服务端下发的真实攻防属性，怪物名字旁显示下发等级，小地图与大地图用橙点标出当前地图刷怪点
 - `Envir/MapInfo.txt`：地图索引与 `RESPAWN(...)` 刷怪点
 - `Envir/Drops/<怪物名>.txt`：怪物掉落概率表
 - `Envir/NPCs/**/*.txt`：NPC 脚本文档

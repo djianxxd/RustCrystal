@@ -660,6 +660,14 @@ impl App {
                     for (x, y, dead) in mons {
                         if !dead { dot(canvas, x, y, Color::RGB(255, 0, 0)); }
                     }
+                    // 服务端下发的本图刷怪点：醒目的橙黄点（比实体点更亮），让怪物刷新分布可见。
+                    let current_file = self.game.map_file.clone();
+                    let spawns: Vec<(i32, i32)> = self.game.spawn_points.iter()
+                        .filter(|s| s.map_file == current_file)
+                        .map(|s| (s.x, s.y)).collect();
+                    for (x, y) in spawns {
+                        dot(canvas, x, y, Color::RGB(255, 170, 0));
+                    }
                 }
             }
         }
@@ -1262,13 +1270,54 @@ impl App {
     // 物品提示（Tooltip）
     // -----------------------------------------------------------------------
 
+    /// 按服务端下发的物品定义拼出提示文本（名字 + 真实攻防魔道属性 + 穿戴需求）。
+    /// 定义尚未下发（item_data 为空）时回退到实体包自带的名字，保证登录初期也有提示。
+    pub(crate) fn item_tooltip_text(&self, item: &UserItemView) -> String {
+        let mut lines = vec![item.name.clone()];
+        if let Some(def) = self.game.item_data.get(&item.item_index) {
+            let mut attrs: Vec<String> = Vec::new();
+            if def.max_dc > 0 || def.min_dc > 0 {
+                attrs.push(if def.min_dc == def.max_dc {
+                    format!("攻击 {}", def.max_dc)
+                } else {
+                    format!("攻击 {}-{}", def.min_dc, def.max_dc)
+                });
+            }
+            if def.max_ac > 0 || def.min_ac > 0 {
+                attrs.push(format!("防御 {}-{}", def.min_ac, def.max_ac));
+            }
+            if def.max_mac > 0 || def.min_mac > 0 {
+                attrs.push(format!("魔防 {}-{}", def.min_mac, def.max_mac));
+            }
+            if def.max_mc > 0 || def.min_mc > 0 {
+                attrs.push(format!("魔法 {}-{}", def.min_mc, def.max_mc));
+            }
+            if def.max_sc > 0 || def.min_sc > 0 {
+                attrs.push(format!("道术 {}-{}", def.min_sc, def.max_sc));
+            }
+            if !attrs.is_empty() {
+                lines.push(attrs.join("  "));
+            }
+            if def.required_level > 0 {
+                lines.push(format!("需要等级 {}", def.required_level));
+            }
+            if def.required_class > 0 {
+                let cls = match def.required_class {
+                    1 => "战士", 2 => "法师", 3 => "道士", 4 => "弓手", 5 => "刺客", _ => "",
+                };
+                if !cls.is_empty() { lines.push(format!("需要职业 {cls}")); }
+            }
+        }
+        lines.join("\n")
+    }
+
     fn item_tooltip_at(&self, ix: i32, iy: i32) -> Option<String> {
         if self.show_character && self.char_page == 0 {
             for slot in 0..14usize {
                 let (sx, sy) = EQUIP_SLOTS[slot];
                 if in_rect(ix, iy, CHAR_PAGE_X + sx, CHAR_PAGE_Y + sy, 36, 32) {
                     if let Some(it) = self.game.equipment.get(slot).and_then(|e| e.as_ref()) {
-                        return Some(it.1.name.clone());
+                        return Some(self.item_tooltip_text(&it.1));
                     }
                 }
             }
@@ -1279,7 +1328,7 @@ impl App {
                 let (cx, cy) = inventory_cell_pos((i % 8) as i32, (i / 8) as i32);
                 if in_rect(ix, iy, cx, cy, 36, 32) {
                     if let Some(it) = self.game.inventory.get(inventory_page_slot(page, i)) {
-                        return Some(it.name.clone());
+                        return Some(self.item_tooltip_text(it));
                     }
                 }
             }
@@ -1289,7 +1338,7 @@ impl App {
                 let (cx, cy) = self.belt_cell_origin(i);
                 if in_rect(ix, iy, cx, cy, 32, 32) {
                     if let Some(it) = self.game.inventory.get(i) {
-                        return Some(it.name.clone());
+                        return Some(self.item_tooltip_text(it));
                     }
                 }
             }
@@ -1297,19 +1346,27 @@ impl App {
         None
     }
 
-    fn draw_tooltip(&mut self, canvas: &mut Canvas<Window>, name: &str) {
-        let (tw, th) = self.text_metrics(name, 12, Color::WHITE);
-        let w = tw + 12;
-        let h = th + 8;
+    fn draw_tooltip(&mut self, canvas: &mut Canvas<Window>, text: &str) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let line_h = 15i32;
+        let mut w = 0i32;
+        for line in &lines {
+            let (tw, _) = self.text_metrics(line, 12, Color::WHITE);
+            w = w.max(tw);
+        }
+        let h = (line_h * lines.len() as i32).max(line_h) + 8;
         let mut x = self.mouse.0 as i32 + 14;
         let mut y = self.mouse.1 as i32 + 12;
-        if x + w > W - 2 { x = W - w - 2; }
+        if x + w + 12 > W - 2 { x = W - w - 14; }
         if y + h > H - 2 { y = H - h - 2; }
         if x < 2 { x = 2; }
         if y < 2 { y = 2; }
-        self.ui_fill(canvas, x, y, w, h, Color::RGBA(10, 10, 10, 235));
-        self.ui_stroke(canvas, x, y, w, h, Color::RGB(210, 190, 140));
-        self.draw_text(canvas, name, x + 4, y + 1, 12, Color::WHITE);
+        self.ui_fill(canvas, x, y, w + 12, h, Color::RGBA(10, 10, 10, 235));
+        self.ui_stroke(canvas, x, y, w + 12, h, Color::RGB(210, 190, 140));
+        for (i, line) in lines.iter().enumerate() {
+            let colour = if i == 0 { Color::RGB(255, 235, 150) } else { Color::WHITE };
+            self.draw_text(canvas, line, x + 5, y + 2 + i as i32 * line_h, 12, colour);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1969,6 +2026,13 @@ const MAIL_H: i32 = 444;
 const MAIL_LETTER_W: i32 = 236;
 const MAIL_LETTER_H: i32 = 300;
 
+// 服务端下发数据查看窗口（纵切扩展）
+const GAMEDATA_W: i32 = 560;
+const GAMEDATA_H: i32 = 420;
+const GAMEDATA_ROWS: usize = 18;
+
+pub(crate) fn gamedata_origin() -> (i32, i32) { ((W - GAMEDATA_W) / 2, (H - GAMEDATA_H) / 2) }
+
 pub(crate) fn mail_origin() -> (i32, i32) { (W - MAIL_W - 150, 5) }
 pub(crate) fn mail_letter_origin() -> (i32, i32) { (100, 100) }
 
@@ -2011,6 +2075,7 @@ pub(crate) fn help_shortcuts(page: usize) -> Vec<(&'static str, &'static str)> {
             ("Space", "普通攻击"), ("滚轮", "滚动聊天 / 大地图列表"),
             ("B(大地图按钮)", "显示区域地图"), ("~ + F1-F8", "~ 技能模式第二栏"),
             ("Ctrl + F1-F8", "Ctrl 技能模式第二栏"), ("Esc", "逐层关闭窗口"),
+            ("D", "打开/关闭服务端数据窗口（怪物/物品/刷怪点）"),
         ],
         _ => vec![
             ("/(名字)", "向其他人发送私聊"), ("!(文字)", "向附近玩家喊话"),
@@ -2105,6 +2170,7 @@ impl App {
             (self.show_mail_compose || self.mail_read.is_some(),
              mail_letter_origin().0, mail_letter_origin().1, MAIL_LETTER_W, MAIL_LETTER_H),
             (self.show_mail, mail_origin().0, mail_origin().1, MAIL_W, MAIL_H),
+            (self.show_game_data, gamedata_origin().0, gamedata_origin().1, GAMEDATA_W, GAMEDATA_H),
         ];
         for &(show, x, y, w, h) in &rects {
             if show && in_rect(ix, iy, x, y, w, h) { return true; }
@@ -2122,6 +2188,7 @@ impl App {
         if self.show_mentor { self.draw_mentor_dialog(canvas); }
         if self.show_relationship { self.draw_relationship_dialog(canvas); }
         if self.show_guild { self.draw_guild_dialog(canvas); }
+        if self.show_game_data { self.draw_gamedata_dialog(canvas); }
         if self.show_mail { self.draw_mail_dialog(canvas); }
         if self.show_mail_compose || self.mail_read.is_some() { self.draw_mail_letter(canvas); }
         if let Some(state) = self.input_box.clone() { self.draw_input_box(canvas, &state); }
@@ -2272,6 +2339,78 @@ impl App {
     }
 
     /// 帮助（原版 `HelpDialog`）。
+    /// 服务端下发数据查看窗口：按当前页签列出怪物定义 / 物品定义 / 本图刷怪点。
+    pub(crate) fn gamedata_rows(&self) -> Vec<String> {
+        match self.game_data_tab {
+            0 => {
+                let mut rows: Vec<_> = self.game.monster_data.values().collect();
+                rows.sort_by_key(|m| m.id);
+                rows.into_iter().map(|m| format!(
+                    "{:>5}  {:<14} Lv{:<4} HP{:<6} 图{:<5}",
+                    m.id, m.name, m.level, m.max_hp, m.image)).collect()
+            }
+            1 => {
+                let mut rows: Vec<_> = self.game.item_data.values().collect();
+                rows.sort_by_key(|i| i.id);
+                rows.into_iter().map(|i| format!(
+                    "{:>5}  {:<14} 攻{}-{:<3} 防{}-{:<3} 需{:<3}",
+                    i.id, i.name, i.min_dc, i.max_dc, i.min_ac, i.max_ac, i.required_level)).collect()
+            }
+            _ => {
+                let mut rows = self.game.spawn_points.clone();
+                rows.sort_by_key(|s| (s.x, s.y));
+                rows.into_iter().map(|s| format!(
+                    "图{:<4} ({:>4},{:>4}) 怪{:<5} ×{:<3} 间隔{}ms",
+                    s.map_file, s.x, s.y, s.monster_id, s.count, s.interval)).collect()
+            }
+        }
+    }
+
+    fn draw_gamedata_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = gamedata_origin();
+        self.ui_fill(canvas, dx, dy, GAMEDATA_W, GAMEDATA_H, Color::RGBA(18, 20, 24, 248));
+        self.ui_stroke(canvas, dx, dy, GAMEDATA_W, GAMEDATA_H, Color::RGB(200, 180, 130));
+        self.draw_centered(canvas, "服务端下发数据（按 D 开关）", dx, dy + 6, GAMEDATA_W, 20, 12,
+                           Color::RGB(255, 230, 160));
+        // 关闭按钮
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + GAMEDATA_W - 26, dy + 4, 22, 20);
+        // 三个页签
+        let tabs = ["怪物定义", "物品定义", "刷怪点"];
+        for (i, label) in tabs.iter().enumerate() {
+            let tx = dx + 8 + i as i32 * 108;
+            let active = i as u8 == self.game_data_tab;
+            self.ui_fill(canvas, tx, dy + 30, 104, 22,
+                         if active { Color::RGB(90, 70, 40) } else { Color::RGB(40, 42, 48) });
+            self.ui_stroke(canvas, tx, dy + 30, 104, 22, Color::RGB(150, 130, 90));
+            self.draw_centered(canvas, label, tx, dy + 31, 104, 20, 10,
+                               if active { Color::RGB(255, 235, 170) } else { Color::RGB(210, 210, 210) });
+        }
+        let rows = self.gamedata_rows();
+        let header = match self.game_data_tab {
+            0 => "  ID    名字            等级  血量   外观",
+            1 => "  ID    名字            攻击      防御      需求",
+            _ => " 地图   坐标            怪物  数量  间隔",
+        };
+        self.draw_left_vcenter(canvas, header, dx + 10, dy + 58, GAMEDATA_W - 20, 16, 9,
+                               Color::RGB(180, 220, 255));
+        let max_page = rows.len().saturating_sub(1) / GAMEDATA_ROWS;
+        if self.game_data_page > max_page { self.game_data_page = max_page; }
+        if rows.is_empty() {
+            self.draw_centered(canvas, "暂无数据（进图后由服务端下发）", dx, dy + 180,
+                               GAMEDATA_W, 20, 11, Color::RGB(200, 160, 120));
+        } else {
+            for (i, row) in rows.iter().skip(self.game_data_page * GAMEDATA_ROWS)
+                .take(GAMEDATA_ROWS).enumerate() {
+                self.draw_text(canvas, row, dx + 12, dy + 78 + i as i32 * 16, 9, Color::WHITE);
+            }
+        }
+        self.draw_centered(canvas,
+                           &format!("共 {} 条  第 {}/{} 页", rows.len(), self.game_data_page + 1, max_page + 1),
+                           dx + 60, dy + GAMEDATA_H - 26, 300, 20, 10, Color::RGB(230, 230, 230));
+        self.draw_ui_button(canvas, "Prguse2", 240, 241, 242, dx + GAMEDATA_W - 70, dy + GAMEDATA_H - 28, 20, 18);
+        self.draw_ui_button(canvas, "Prguse2", 243, 244, 245, dx + GAMEDATA_W - 36, dy + GAMEDATA_H - 28, 20, 18);
+    }
+
     fn draw_help_dialog(&mut self, canvas: &mut Canvas<Window>) {
         let (dx, dy) = help_origin();
         self.draw_image(canvas, "Prguse", 920, dx, dy, false);
@@ -2782,7 +2921,8 @@ impl App {
             return self.mail_click(ix, iy);
         }
         // 2. 其余面板按绘制逆序（最上层优先）判定，只有点进面板矩形才处理。
-        let panel_rects: [(bool, i32, i32, i32, i32, usize); 8] = [
+        let panel_rects: [(bool, i32, i32, i32, i32, usize); 9] = [
+            (self.show_game_data, gamedata_origin().0, gamedata_origin().1, GAMEDATA_W, GAMEDATA_H, 8),
             (self.show_guild, guild_origin().0, guild_origin().1, GUILD_W, GUILD_H, 7),
             (self.show_relationship, rel_origin().0, rel_origin().1, REL_W, REL_H, 6),
             (self.show_mentor, mentor_origin().0, mentor_origin().1, MENTOR_W, MENTOR_H, 5),
@@ -2796,6 +2936,7 @@ impl App {
             if !in_rect(ix, iy, dx, dy, w, h) { continue; }
             if !show { continue; }
             return match which {
+                8 => self.gamedata_click(ix, iy),
                 7 => self.guild_click(ix, iy),
                 6 => self.relationship_click(ix, iy),
                 5 => self.mentor_click(ix, iy),
@@ -2840,6 +2981,25 @@ impl App {
             };
         }
         false
+    }
+
+    pub(crate) fn gamedata_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = gamedata_origin();
+        if in_rect(ix, iy, dx + GAMEDATA_W - 26, dy + 4, 22, 20) {
+            self.show_game_data = false;
+        } else if in_rect(ix, iy, dx + 8, dy + 30, 104, 22) {
+            self.game_data_tab = 0; self.game_data_page = 0;
+        } else if in_rect(ix, iy, dx + 116, dy + 30, 104, 22) {
+            self.game_data_tab = 1; self.game_data_page = 0;
+        } else if in_rect(ix, iy, dx + 224, dy + 30, 104, 22) {
+            self.game_data_tab = 2; self.game_data_page = 0;
+        } else if in_rect(ix, iy, dx + GAMEDATA_W - 70, dy + GAMEDATA_H - 28, 20, 18) {
+            self.game_data_page = self.game_data_page.saturating_sub(1);
+        } else if in_rect(ix, iy, dx + GAMEDATA_W - 36, dy + GAMEDATA_H - 28, 20, 18) {
+            let max_page = self.gamedata_rows().len().saturating_sub(1) / GAMEDATA_ROWS;
+            self.game_data_page = (self.game_data_page + 1).min(max_page);
+        }
+        true
     }
 
     fn help_click(&mut self, ix: i32, iy: i32) -> bool {

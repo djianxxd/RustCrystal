@@ -273,6 +273,8 @@ struct DialogPart { text: String, key: Option<String> }
 #[derive(Clone)]
 struct MonsterView {
     name: String, x: i32, y: i32, hp: i32, max_hp: i32, buffs: Vec<u8>,
+    /// 服务端下发的怪物定义里的等级（用于名字旁的 Lv 标记）；0 表示定义尚未到达。
+    level: u16,
     /// C# `BaseImage`：怪物外观号（决定 `Data/Monster/*.Lib` 或 Gate/Siege/Pet/Dragon 图库）。
     image: u16,
     /// 原版数据库 AI：6/57/58/113 为中立城镇守卫（不可攻击、无血条、天蓝色名字）。
@@ -569,6 +571,11 @@ struct App {
     mail_compose_text: String,
     show_mail_compose: bool,
     mail_read: Option<u64>,
+    /// 服务端下发数据查看窗口（怪物/物品/刷怪点）：纵切扩展，对应原版数据库浏览体验。
+    show_game_data: bool,
+    /// 0 怪物 / 1 物品 / 2 刷怪点。
+    game_data_tab: u8,
+    game_data_page: usize,
 }
 
 impl App {
@@ -630,6 +637,7 @@ impl App {
             show_mail: false, mails: Vec::new(), mail_selected: None, mail_page: 0,
             mail_cost: 0, mail_compose_to: String::new(),
             mail_compose_text: String::new(), show_mail_compose: false, mail_read: None,
+            show_game_data: false, game_data_tab: 0, game_data_page: 0,
         }
     }
 
@@ -909,10 +917,16 @@ impl App {
             }
             ServerMessage::ObjectMonster(m) => {
                 let now = Instant::now();
+                // 优先用服务端下发并缓存的怪物定义覆盖名字/外观/等级（对应原版 MonsterInfoList 查表）。
+                // 实体包里的 name/image 本就来自同一份数据库，这里显式接上本地表，便于重载后自愈。
+                let db = self.game.monster_data.values()
+                    .find(|d| d.name == m.name)
+                    .map(|d| (d.name.clone(), d.image, d.level));
+                let (db_name, db_image, db_level) = db.unwrap_or_else(|| (m.name.clone(), m.image, 0));
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
-                    name: m.name.clone(), x: m.x, y: m.y,
+                    name: db_name.clone(), x: m.x, y: m.y,
                     hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
-                    image: m.image, ai: m.ai, direction: m.direction,
+                    image: db_image, level: db_level, ai: m.ai, direction: m.direction,
                     stage: m.extra_byte, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
                     action_at: now, stand_phase_ms: stand_phase(m.object_id),
@@ -924,8 +938,9 @@ impl App {
                     entry.action_at = now;
                     entry.hp = m.hp.max(0);
                 }
-                entry.name = m.name; entry.x = m.x; entry.y = m.y;
-                entry.image = m.image;
+                entry.name = db_name; entry.x = m.x; entry.y = m.y;
+                entry.image = db_image;
+                entry.level = db_level;
                 entry.ai = m.ai;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
@@ -1296,6 +1311,16 @@ impl App {
                         for m in data.monsters {
                             self.game.monster_data.insert(m.id, m);
                         }
+                        // 定义可能晚于实体包到达：按名字回填已缓存怪物的外观与等级，
+                        // 保证第一波怪物也能立刻用上服务端下发数据。
+                        for mv in self.game.monsters.values_mut() {
+                            if let Some(d) = self.game.monster_data.values()
+                                .find(|d| d.name == mv.name)
+                            {
+                                mv.image = d.image;
+                                mv.level = d.level;
+                            }
+                        }
                     }
                     game_data_kind::ITEMS => {
                         for i in data.items {
@@ -1472,6 +1497,7 @@ impl App {
             "relationship" => { self.show_relationship = !self.show_relationship; self.show_relationship }
             "guild" => { self.show_guild = !self.show_guild; self.show_guild }
             "mail" => { self.show_mail = !self.show_mail; self.show_mail }
+            "gamedata" => { self.show_game_data = !self.show_game_data; self.show_game_data }
             _ => false,
         };
         if open {
@@ -1629,6 +1655,8 @@ impl App {
                 Keycode::T => { self.toggle_panel("mentor"); return; }
                 Keycode::V => { self.toggle_panel("bigmap"); return; }
                 Keycode::M => { self.toggle_panel("mail"); return; }
+                // 纵切扩展：D 打开服务端下发数据查看窗口（怪物/物品/刷怪点）。
+                Keycode::D => { self.toggle_panel("gamedata"); return; }
                 _ => {}
             }
         }
@@ -1941,6 +1969,8 @@ impl App {
                 self.show_relationship = false;
             } else if self.show_guild {
                 self.show_guild = false;
+            } else if self.show_game_data {
+                self.show_game_data = false;
             } else if self.game.npc_dialog.is_some() {
                 self.game.npc_dialog = None;
             } else if self.show_option {
@@ -2295,7 +2325,7 @@ impl App {
             let (action, elapsed_ms, offset) = monster_anim_state(&mut self.gfx, m, now);
             ents.push(WorldEntity { x: m.x, y: m.y, order: 3,
                 marker: WorldMarker::Monster {
-                    name: m.name.clone(), hp: m.hp, max_hp: m.max_hp,
+                    name: m.name.clone(), level: m.level, hp: m.hp, max_hp: m.max_hp,
                     buffs: m.buffs.clone(), targeted: target == Some(id),
                     neutral: is_guard_ai(m.ai),
                     image: m.image, dir: m.direction, stage: m.stage,
@@ -2770,7 +2800,7 @@ impl App {
                     let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
                 }
             }
-            WorldMarker::Monster { name, hp, max_hp, buffs, targeted, neutral,
+            WorldMarker::Monster { name, level, hp, max_hp, buffs, targeted, neutral,
                                    image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
                 let sprite = self.draw_monster_sprite(
                     canvas, *image, *dir, *stage, *phase_ms, *action, *elapsed_ms, (sx, sy));
@@ -2800,7 +2830,14 @@ impl App {
                         self.draw_text(canvas, &icons, centered(&icons, 11), label_y - 16, 11,
                             Color::RGB(180, 240, 180));
                     }
-                    let label = if *neutral { name.clone() } else { format!("{} {}", name, hp) };
+                    let label = if *neutral {
+                        name.clone()
+                    } else if *level > 0 {
+                        // 服务端下发定义带等级时一并显示（对应原版怪物名旁的 Lv 信息）。
+                        format!("{} Lv{} {}", name, level, hp)
+                    } else {
+                        format!("{} {}", name, hp)
+                    };
                     let color = if *neutral {
                         Color::RGB(135, 206, 235) // C# Color.SkyBlue
                     } else if *targeted {
@@ -3360,7 +3397,7 @@ enum WorldMarker {
     GroundItem { name: String, image: u16 },
     Npc { name: String, image: u16, dir: u8 },
     Monster {
-        name: String, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool, neutral: bool,
+        name: String, level: u16, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool, neutral: bool,
         image: u16, dir: u8, stage: u8, phase_ms: u64,
         action: u8, elapsed_ms: u64, offset: (i32, i32),
     },
@@ -3596,7 +3633,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustcrystal_common::protocol::{GameData, ObjectMonsterPacket};
+    use rustcrystal_common::protocol::{
+        game_data_kind, GameData, ItemDataView, MonsterDataView, ObjectMonsterPacket, SpawnPointView,
+        UserItemView,
+    };
 
     fn test_app() -> App {
         App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."))
@@ -3645,6 +3685,105 @@ mod tests {
             ..Default::default()
         })));
         assert_eq!(app.game.spawn_points.len(), 1, "新同步应从第一批清空旧地图刷怪点");
+    }
+
+    #[test]
+    fn monster_entity_picks_up_server_definition_image_and_level() {
+        let mut app = test_app();
+        // 定义先到：稻草人外观 247、等级 7。
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
+            monsters: vec![MonsterDataView {
+                id: 101, name: "稻草人".into(), image: 247, level: 7, max_hp: 260, ..Default::default()
+            }],
+            ..Default::default()
+        })));
+        // 随后实体包到达（外观字段故意给不同值，验证用下发定义覆盖）。
+        let mut pkt = ObjectMonsterPacket::default();
+        pkt.object_id = 9;
+        pkt.name = "稻草人".into();
+        pkt.image = 3;
+        pkt.max_hp = 260;
+        app.handle_event(Ok(ServerMessage::ObjectMonster(pkt)));
+        let mv = app.game.monsters.get(&9).unwrap();
+        assert_eq!(mv.image, 247, "外观应取服务端下发的怪物定义");
+        assert_eq!(mv.level, 7, "等级应取服务端下发的怪物定义");
+
+        // 反过来：实体包先到、定义后到，也要回填。
+        let mut pkt2 = ObjectMonsterPacket::default();
+        pkt2.object_id = 10;
+        pkt2.name = "鹿".into();
+        pkt2.image = 5;
+        app.handle_event(Ok(ServerMessage::ObjectMonster(pkt2)));
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
+            monsters: vec![MonsterDataView {
+                id: 102, name: "鹿".into(), image: 120, level: 3, ..Default::default()
+            }],
+            ..Default::default()
+        })));
+        let deer = app.game.monsters.get(&10).unwrap();
+        assert_eq!(deer.image, 120, "定义晚到时也应回填外观");
+        assert_eq!(deer.level, 3, "定义晚到时也应回填等级");
+    }
+
+    #[test]
+    fn item_tooltip_shows_server_definition_stats() {
+        let mut app = test_app();
+        let mut item = UserItemView::default();
+        item.unique_id = 1;
+        item.item_index = 7;
+        item.name = "裁决之杖".into();
+        app.game.inventory.push(item);
+        // 定义未到：只显示名字。
+        assert_eq!(app.item_tooltip_text(&app.game.inventory[0]), "裁决之杖");
+        // 定义到达后显示真实攻防与需求。
+        app.game.item_data.insert(7, ItemDataView {
+            id: 7, name: "裁决之杖".into(), min_dc: 10, max_dc: 30,
+            min_ac: 0, max_ac: 0, required_level: 30, required_class: 1, ..Default::default()
+        });
+        let tip = app.item_tooltip_text(&app.game.inventory[0]);
+        assert!(tip.starts_with("裁决之杖\n"), "首行应为名字：{tip}");
+        assert!(tip.contains("攻击 10-30"), "应含服务端下发的攻击范围：{tip}");
+        assert!(tip.contains("需要等级 30"), "应含穿戴需求：{tip}");
+        assert!(tip.contains("需要职业 战士"), "应含职业需求：{tip}");
+    }
+
+    #[test]
+    fn gamedata_window_tabs_and_paging_use_downloaded_tables() {
+        let mut app = test_app();
+        for id in 1..=40 {
+            app.game.monster_data.insert(id, MonsterDataView {
+                id, name: format!("怪{id}"), ..Default::default()
+            });
+        }
+        app.game.spawn_points.push(SpawnPointView {
+            map_file: "0".into(), x: 288, y: 616, monster_id: 101, ..Default::default()
+        });
+        // D 打开窗口，默认怪物页。
+        app.toggle_panel("gamedata");
+        assert!(app.show_game_data);
+        let (dx, dy) = crate::ui::gamedata_origin();
+        // 切到物品页。
+        app.gamedata_click(dx + 116 + 2, dy + 30 + 2);
+        assert_eq!(app.game_data_tab, 1);
+        // 切到刷怪点页并确认列出刚收到的点。
+        app.gamedata_click(dx + 224 + 2, dy + 30 + 2);
+        assert_eq!(app.game_data_tab, 2);
+        let rows = app.gamedata_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("288"), "刷怪点行应含坐标：{}", rows[0]);
+        // 怪物页翻页（rows 为全量，绘制时按页切片）。
+        app.game_data_tab = 0;
+        let page0_first = app.gamedata_rows()[0].clone();
+        app.gamedata_click(dx + 560 - 36 + 2, dy + 420 - 28 + 2);
+        assert_eq!(app.game_data_page, 1);
+        let rows = app.gamedata_rows();
+        let page1_first = rows[app.game_data_page * 18].clone();
+        assert_ne!(page1_first, page0_first, "翻页后当前页首行应变化");
+        // 关闭。
+        app.gamedata_click(dx + 560 - 26 + 2, dy + 4 + 2);
+        assert!(!app.show_game_data);
     }
 
     #[test]
@@ -3825,7 +3964,7 @@ mod tests {
         let mut gfx = Resources::new(PathBuf::from("."));
         let t0 = Instant::now();
         let mut m = MonsterView {
-            name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![],
+            name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![], level: 0,
             image: 9, ai: 29, direction: 2, stage: 0, dead: false,
             action: ACT_WALKING, action_at: t0, stand_phase_ms: 0, move_from: (10, 10),
         };
@@ -4145,7 +4284,7 @@ mod tests {
         app.screen = Screen::Game;
         app.game.x = 5; app.game.y = 5;
         app.game.monsters.insert(10, MonsterView {
-            name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![],
+            name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![], level: 0,
             image: 3, ai: 9, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
             action_at: Instant::now(), stand_phase_ms: 0, move_from: (6, 5),
         });
