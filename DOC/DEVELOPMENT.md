@@ -98,3 +98,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - 双重修复：① 把客户端已有的 7 张 `.map`（含与服务端完全一致的 `0.map`）复制到 `dist/server/Maps`，与构建脚本既有逻辑对齐；② `net.rs` 地图加载失败时改用 `MapGrid::spawn_fallback(start, spawns)` 按出生点+刷怪点范围造全可走网格并打警告日志，绝不再用 1×1 假格子掩盖问题。
 - 新增回归测试 `dist_server_has_maps_and_spawns_monsters`（校验 dist 地图齐全且真实 0.map 能刷出怪）与 `spawn_fallback_covers_spawn_points_and_start`；全量 93 项通过（client 56 / common 27 / server 10），release 打包并更新 dist exe。
 - 排查要点：若独立发布仍无怪，先看服务端日志 `[进游戏] ... 怪物 N / NPC M` 与 `[地图] ... 加载失败` 两行即可定位是刷怪还是地图文件问题。
+
+## 服务端数据下发与客户端加载（阶段 22）
+- 诉求：服务端读取的怪物/物品数据、刷怪点要让客户端也加载，避免客户端自带数据库或只靠进图实体包。
+- 协议新增 `C.RequestGameData(157)` / `S.GameData(269)`：客户端进图/换图时带地图文件名请求；服务端按 kind 0=怪物 / 1=物品 / 2=刷怪点分批下发（每批 ≤128 条，单帧 <60KB），怪物/物品定义全量、刷怪点只发当前地图的 RESPAWN（避免一次发 6000+ 点）。对应原版逐条 `NewMonsterInfo`/`NewItemInfo` 的纵切合并版本。
+- 服务端新模块 `server/src/gamedata.rs`：持锁快照 `GameEntities` 后分批发送，记录 `[数据库] #session 下发… 怪物/物品/刷怪点` 日志；`net.rs` 分发请求。
+- 客户端 `GameState` 新增 `monster_data` / `item_data` / `spawn_points` 三张本地表，`handle_event` 按批次合并（刷怪点首批次清空旧点以适配换图）；大地图 `draw_big_map_dots` 用橙色点标出当前地图刷怪点。
+- 测试：`game_data_packets_roundtrip`（编解码）、`request_game_data_sends_database_monsters_items_and_map_spawns`（真实 GameData.db 数量/名字/归属）、`client_loads_server_game_data_into_local_tables`（批次累加与刷新语义）。全量 96 项通过（client 57 / common 28 / server 11），release 更新 dist。

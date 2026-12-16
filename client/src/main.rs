@@ -14,7 +14,8 @@ use rustcrystal_common::data::{is_guard_ai, MapGrid};
 use rustcrystal_common::library::LibFrame;
 use rustcrystal_common::protocol::{
     self, CharacterStatsView, ClientMagicView, ClientMessage, FriendView, GuildRankView,
-    GuildStatusView, MailView, MapInfoPacket, MapRecordView, ObjectItemPacket, SelectInfo,
+    game_data_kind, GuildStatusView, ItemDataView, MailView, MapInfoPacket,
+    MapRecordView, MonsterDataView, ObjectItemPacket, SelectInfo, SpawnPointView,
     ServerMessage, UserItemView, WorldMapIconView,
 };
 use sdl3::event::Event;
@@ -243,6 +244,12 @@ struct GameState {
     selected_item: Option<u64>,
     npc_dialog: Option<NpcDialog>,
     last_npc_object_id: Option<u32>,
+    /// 服务端下发的怪物定义（服务端从 GameData.db 读取，客户端本地缓存）。
+    monster_data: HashMap<i32, MonsterDataView>,
+    /// 服务端下发的物品完整定义（客户端物品提示/穿戴需求展示用）。
+    item_data: HashMap<i32, ItemDataView>,
+    /// 当前地图的 RESPAWN 刷怪点（服务端下发，供大地图标记怪物分布）。
+    spawn_points: Vec<SpawnPointView>,
 }
 
 impl GameState {
@@ -787,10 +794,14 @@ impl App {
             ServerMessage::MapInformation(info) => {
                 let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
                 self.apply_map_info(&info, x, y, direction);
+                // 进图后请求服务端下发它读取的怪物/物品定义与本图刷怪点。
+                self.send(ClientMessage::RequestGameData { map_file: info.file_name.clone() });
             }
             ServerMessage::MapChanged { info, x, y, direction } => {
                 self.apply_map_info(&info, x, y, direction);
                 self.game.push_chat(format!("传送到地图「{}」", info.title), 3);
+                // 换图后刷新本图刷怪点（定义已缓存，仍全量下发便于重载后自愈）。
+                self.send(ClientMessage::RequestGameData { map_file: info.file_name.clone() });
             }
             ServerMessage::UserInformation(info) => {
                 self.game.object_id = info.object_id;
@@ -1278,6 +1289,27 @@ impl App {
                 }
             }
             ServerMessage::MailCost { cost } => self.mail_cost = cost,
+            ServerMessage::GameData(data) => {
+                // 服务端下发它读取的怪物/物品定义与当前地图刷怪点；按批次合并进本地表。
+                match data.kind {
+                    game_data_kind::MONSTERS => {
+                        for m in data.monsters {
+                            self.game.monster_data.insert(m.id, m);
+                        }
+                    }
+                    game_data_kind::ITEMS => {
+                        for i in data.items {
+                            self.game.item_data.insert(i.id, i);
+                        }
+                    }
+                    game_data_kind::SPAWNS => {
+                        // 首个批次清空旧地图的点，后续批次追加。
+                        if data.chunk == 0 { self.game.spawn_points.clear(); }
+                        self.game.spawn_points.extend(data.spawns);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -3564,10 +3596,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustcrystal_common::protocol::ObjectMonsterPacket;
+    use rustcrystal_common::protocol::{GameData, ObjectMonsterPacket};
 
     fn test_app() -> App {
         App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."))
+    }
+
+    #[test]
+    fn client_loads_server_game_data_into_local_tables() {
+        let mut app = test_app();
+        // 怪物定义批次
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
+            monsters: vec![MonsterDataView {
+                id: 101, name: "稻草人".into(), image: 101, ai: 11, max_hp: 260,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })));
+        // 物品定义批次
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::ITEMS, chunk: 0, chunks: 1,
+            items: vec![ItemDataView {
+                id: 1, name: "木剑".into(), kind: 1, max_dc: 5, ..Default::default()
+            }],
+            ..Default::default()
+        })));
+        // 刷怪点两批：第二批应追加而非覆盖。
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::SPAWNS, chunk: 0, chunks: 2,
+            spawns: vec![SpawnPointView { map_file: "0".into(), x: 10, y: 20, monster_id: 101, ..Default::default() }],
+            ..Default::default()
+        })));
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::SPAWNS, chunk: 1, chunks: 2,
+            spawns: vec![SpawnPointView { map_file: "0".into(), x: 30, y: 40, monster_id: 101, ..Default::default() }],
+            ..Default::default()
+        })));
+
+        assert_eq!(app.game.monster_data.len(), 1);
+        assert_eq!(app.game.monster_data.get(&101).unwrap().name, "稻草人");
+        assert_eq!(app.game.item_data.get(&1).unwrap().max_dc, 5);
+        assert_eq!(app.game.spawn_points.len(), 2, "两个批次应累加");
+        // 重新同步第一批应清空旧点。
+        app.handle_event(Ok(ServerMessage::GameData(GameData {
+            kind: game_data_kind::SPAWNS, chunk: 0, chunks: 1,
+            spawns: vec![SpawnPointView { map_file: "0".into(), x: 1, y: 1, monster_id: 101, ..Default::default() }],
+            ..Default::default()
+        })));
+        assert_eq!(app.game.spawn_points.len(), 1, "新同步应从第一批清空旧地图刷怪点");
     }
 
     #[test]

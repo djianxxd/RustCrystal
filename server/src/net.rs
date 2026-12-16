@@ -551,6 +551,10 @@ fn handle(
         ClientMessage::TeleportTo { x, y } => {
             crate::mapinfo::teleport_to(state, logs, maps.clone(), session_id, x, y);
         }
+        ClientMessage::RequestGameData { map_file } => {
+            // 客户端只取当前地图的刷怪点；怪物/物品定义全量下发，由客户端本地缓存。
+            crate::gamedata::handle_request(&map_file, session_id, state, logs, maps);
+        }
         ClientMessage::RequestMapInfo { map_index } => {
             crate::mapinfo::request(state, session_id, map_index, maps);
         }

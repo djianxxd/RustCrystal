@@ -52,6 +52,7 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 127 | `StatusEffect` | Rust 扩展：Buff / Debuff 图标与持续时间 |
 | 139 / 143 | `ObjectHealth` / `ObjectRangeAttack` | 怪物血量百分比 / 远程攻击动画 |
 | 268 | `PlaySound` | C# 原版：服务端触发音效（`sound: i32`，NPC 脚本 `PLAYSOUND`） |
+| 157 / 269 | `RequestGameData` / `GameData` | Rust 扩展：客户端请求服务端下发它从 GameData.db 读取的怪物/物品定义与指定地图刷怪点；`GameData` 按 `kind`（0 怪物 / 1 物品 / 2 刷怪点）分批下发，客户端合并进本地表 |
 
 > 标注为 Rust 扩展的包字段顺序与 C# 原版不完全一致，仅在本项目的服务端/客户端之间使用。
 
@@ -61,4 +62,4 @@ NPC 脚本文本中的 `<文字/@KEY>` 由客户端解析为按钮，点击后�
 
 ## 测试覆盖
 
-`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。
+`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。

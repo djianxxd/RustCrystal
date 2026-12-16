@@ -2248,6 +2248,13 @@ impl App {
                 dot(self, canvas, npc.x, npc.y, Color::RGB(0, 230, 0));
             }
         }
+        // 服务端下发的刷怪点：用小橙点标出怪物分布，只在查看当前地图时有意义。
+        let current_file = self.game.map_file.clone();
+        for s in &self.game.spawn_points {
+            if s.map_file == current_file {
+                dot(self, canvas, s.x, s.y, Color::RGB(200, 120, 30));
+            }
+        }
         for m in self.game.monsters.values() {
             dot(self, canvas, m.x, m.y, Color::RGB(230, 40, 40));
         }

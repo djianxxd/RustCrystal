@@ -1,3 +1,4 @@
+mod gamedata;
 mod items;
 mod mapinfo;
 mod net;

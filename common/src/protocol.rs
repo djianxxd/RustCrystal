@@ -65,6 +65,9 @@ pub mod ids {
         pub const DELETE_MAIL: i16 = 120;
         pub const LOCK_MAIL: i16 = 121;
         pub const MAIL_COST: i16 = 123;
+        /// 纵切扩展：请求服务端下发它从 GameData.db 读取的怪物/物品定义与指定地图刷怪点
+        /// （对应原版 `RequestMonsterInfo` / `RequestAllItemInfo`，这里合并为一次批量同步）。
+        pub const REQUEST_GAME_DATA: i16 = 157;
         /// 好友（C# 包号 127..130）。
         pub const ADD_FRIEND: i16 = 127;
         pub const REMOVE_FRIEND: i16 = 128;
@@ -158,6 +161,8 @@ pub mod ids {
         pub const MAIL_SENT: i16 = 234;
         pub const PARCEL_COLLECTED: i16 = 235;
         pub const MAIL_COST: i16 = 236;
+        /// 纵切扩展：服务端批量下发它从 GameData.db 读取的数据（原版逐条 NewMonsterInfo/NewItemInfo）。
+        pub const GAME_DATA: i16 = 269;
     }
 }
 
@@ -361,6 +366,147 @@ pub struct ItemInfoView {
     pub name: String,
     pub image: u16,
     pub kind: u8,
+}
+
+/// 纵切扩展：服务端从 GameData.db 读取后下发的怪物定义（对应原版 `ClientMonsterInfo`）。
+/// 客户端据此在怪物名字/图鉴/大地图刷怪点提示中展示，无需自带数据库。
+#[derive(Clone, Debug, Default)]
+pub struct MonsterDataView {
+    pub id: i32,
+    pub name: String,
+    pub image: u16,
+    pub ai: u8,
+    pub effect: u8,
+    pub level: u16,
+    pub view: i32,
+    pub exp: u32,
+    pub max_hp: i32,
+    pub attack_speed: i32,
+    pub move_speed: i32,
+}
+
+/// 纵切扩展：服务端下发的物品完整定义（客户端物品提示/穿戴需求展示用，对应原版 `ItemInfo`）。
+#[derive(Clone, Debug, Default)]
+pub struct ItemDataView {
+    pub id: i32,
+    pub name: String,
+    pub kind: u8,
+    pub grade: u8,
+    pub image: u16,
+    pub shape: u16,
+    pub effect: u16,
+    pub stack_size: u16,
+    pub durability: u16,
+    pub price: u32,
+    pub required_type: u8,
+    pub required_gender: u8,
+    pub required_class: u8,
+    pub required_level: i32,
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub min_mac: i32,
+    pub max_mac: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+    pub min_mc: i32,
+    pub max_mc: i32,
+    pub min_sc: i32,
+    pub max_sc: i32,
+}
+
+/// 纵切扩展：MapInfo.txt 的 RESPAWN 刷怪点，服务端下发供客户端在大地图标记怪物分布。
+#[derive(Clone, Debug, Default)]
+pub struct SpawnPointView {
+    pub map_file: String,
+    pub x: i32,
+    pub y: i32,
+    pub monster_id: i32,
+    pub count: i32,
+    pub spread: i32,
+    pub interval: u32,
+    pub direction: u8,
+    pub index: i32,
+}
+
+/// 纵切扩展：`S.GameData` 单批数据载荷，配合 `game_data_kind` 标记本批类型。
+#[derive(Clone, Debug, Default)]
+pub struct GameData {
+    pub kind: u8,
+    pub chunk: u16,
+    pub chunks: u16,
+    pub monsters: Vec<MonsterDataView>,
+    pub items: Vec<ItemDataView>,
+    pub spawns: Vec<SpawnPointView>,
+}
+
+/// 纵切扩展：`S.GameData` 一次性数据的种类标记（与 `ServerMessage::GameData` 配套）。
+pub mod game_data_kind {
+    pub const MONSTERS: u8 = 0;
+    pub const ITEMS: u8 = 1;
+    pub const SPAWNS: u8 = 2;
+}
+
+impl MonsterDataView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.id); w.string(&self.name); w.u16(self.image);
+        w.u8(self.ai); w.u8(self.effect); w.u16(self.level);
+        w.i32(self.view); w.u32(self.exp); w.i32(self.max_hp);
+        w.i32(self.attack_speed); w.i32(self.move_speed);
+        w.into_inner()
+    }
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            id: r.i32()?, name: r.string()?, image: r.u16()?,
+            ai: r.u8()?, effect: r.u8()?, level: r.u16()?,
+            view: r.i32()?, exp: r.u32()?, max_hp: r.i32()?,
+            attack_speed: r.i32()?, move_speed: r.i32()?,
+        })
+    }
+}
+
+impl ItemDataView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.id); w.string(&self.name); w.u8(self.kind); w.u8(self.grade);
+        w.u16(self.image); w.u16(self.shape); w.u16(self.effect);
+        w.u16(self.stack_size); w.u16(self.durability); w.u32(self.price);
+        w.u8(self.required_type); w.u8(self.required_gender); w.u8(self.required_class);
+        w.i32(self.required_level);
+        w.i32(self.min_ac); w.i32(self.max_ac); w.i32(self.min_mac); w.i32(self.max_mac);
+        w.i32(self.min_dc); w.i32(self.max_dc); w.i32(self.min_mc); w.i32(self.max_mc);
+        w.i32(self.min_sc); w.i32(self.max_sc);
+        w.into_inner()
+    }
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            id: r.i32()?, name: r.string()?, kind: r.u8()?, grade: r.u8()?,
+            image: r.u16()?, shape: r.u16()?, effect: r.u16()?,
+            stack_size: r.u16()?, durability: r.u16()?, price: r.u32()?,
+            required_type: r.u8()?, required_gender: r.u8()?, required_class: r.u8()?,
+            required_level: r.i32()?,
+            min_ac: r.i32()?, max_ac: r.i32()?, min_mac: r.i32()?, max_mac: r.i32()?,
+            min_dc: r.i32()?, max_dc: r.i32()?, min_mc: r.i32()?, max_mc: r.i32()?,
+            min_sc: r.i32()?, max_sc: r.i32()?,
+        })
+    }
+}
+
+impl SpawnPointView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.string(&self.map_file); w.i32(self.x); w.i32(self.y);
+        w.i32(self.monster_id); w.i32(self.count); w.i32(self.spread);
+        w.u32(self.interval); w.u8(self.direction); w.i32(self.index);
+        w.into_inner()
+    }
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            map_file: r.string()?, x: r.i32()?, y: r.i32()?,
+            monster_id: r.i32()?, count: r.i32()?, spread: r.i32()?,
+            interval: r.u32()?, direction: r.u8()?, index: r.i32()?,
+        })
+    }
 }
 
 /// 客户端技能栏里的一项（对应 C# ClientMagic）。
@@ -1070,6 +1216,8 @@ pub enum ClientMessage {
     DeleteMail { mail_id: u64 },
     LockMail { mail_id: u64, lock: bool },
     MailCost { gold: u32, items_idx: Vec<u64>, stamped: bool },
+    /// 纵切扩展：请求服务端下发它读取的怪物/物品定义与指定地图刷怪点。
+    RequestGameData { map_file: String },
 }
 
 /// 服务端 -> 客户端。
@@ -1118,6 +1266,10 @@ pub enum ServerMessage {
     ObjectHealth { object_id: u32, percent: u8, expire: u8 },
     /// 服务端触发音效（C# `S.PlaySound`，body 为 int sound）。
     PlaySound { sound: i32 },
+    /// 纵切扩展：服务端批量下发它从 GameData.db/MapInfo.txt 读取的数据。
+    /// `kind` 取 `game_data_kind::{MONSTERS,ITEMS,SPAWNS}`；`chunk/chunks` 描述分批进度，
+    /// 每批只有对应类型的 vec 非空。客户端收到后合并进本地数据表。
+    GameData(GameData),
     Death,
     ObjectDied { object_id: u32, x: i32, y: i32, direction: u8, kind: u8 },
     GainExperience { amount: u32 },
@@ -1464,6 +1616,7 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             index: r.i32()?,
             memo: r.string()?,
         },
+        ids::c::REQUEST_GAME_DATA => ClientMessage::RequestGameData { map_file: r.string()? },
         ids::c::REQUEST_MAP_INFO => ClientMessage::RequestMapInfo { map_index: r.i32()? },
         ids::c::SEARCH_MAP => ClientMessage::SearchMap { text: r.string()? },
         ids::c::REQUEST_GUILD_INFO => ClientMessage::RequestGuildInfo { kind: r.u8()? },
@@ -1746,6 +1899,24 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             object_id: r.u32()?, percent: r.u8()?, expire: r.u8()?,
         },
         ids::s::PLAY_SOUND => ServerMessage::PlaySound { sound: r.i32()? },
+        ids::s::GAME_DATA => {
+            let kind = r.u8()?;
+            let chunk = r.u16()?;
+            let chunks = r.u16()?;
+            let mcount = r.i32()?;
+            if !(0..=1024).contains(&mcount) { return Err("怪物数据批次过大".into()); }
+            let mut monsters = Vec::with_capacity(mcount as usize);
+            for _ in 0..mcount { monsters.push(MonsterDataView::decode(&mut r)?); }
+            let icount = r.i32()?;
+            if !(0..=1024).contains(&icount) { return Err("物品数据批次过大".into()); }
+            let mut items = Vec::with_capacity(icount as usize);
+            for _ in 0..icount { items.push(ItemDataView::decode(&mut r)?); }
+            let scount = r.i32()?;
+            if !(0..=1024).contains(&scount) { return Err("刷怪点批次过大".into()); }
+            let mut spawns = Vec::with_capacity(scount as usize);
+            for _ in 0..scount { spawns.push(SpawnPointView::decode(&mut r)?); }
+            ServerMessage::GameData(GameData { kind, chunk, chunks, monsters, items, spawns })
+        }
         ids::s::DEATH => ServerMessage::Death,
         ids::s::OBJECT_DIED => ServerMessage::ObjectDied {
             object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?, kind: r.u8()?,
@@ -2239,6 +2410,17 @@ impl ServerMessage {
                 w.i32(*sound);
                 framed(ids::s::PLAY_SOUND, w.into_inner())
             }
+            ServerMessage::GameData(data) => {
+                let mut w = PacketWriter::new();
+                w.u8(data.kind); w.u16(data.chunk); w.u16(data.chunks);
+                w.i32(data.monsters.len() as i32);
+                for m in &data.monsters { w.bytes(&m.encode()); }
+                w.i32(data.items.len() as i32);
+                for i in &data.items { w.bytes(&i.encode()); }
+                w.i32(data.spawns.len() as i32);
+                for s in &data.spawns { w.bytes(&s.encode()); }
+                framed(ids::s::GAME_DATA, w.into_inner())
+            }
             ServerMessage::Death => framed(ids::s::DEATH, Vec::new()),
             ServerMessage::ObjectDied { object_id, x, y, direction, kind } => {
                 let mut w = PacketWriter::new();
@@ -2671,6 +2853,11 @@ impl ClientMessage {
                 framed(ids::c::REMOVE_FRIEND, w.into_inner())
             }
             ClientMessage::RefreshFriends => framed(ids::c::REFRESH_FRIENDS, Vec::new()),
+            ClientMessage::RequestGameData { map_file } => {
+                let mut w = PacketWriter::new();
+                w.string(map_file);
+                framed(ids::c::REQUEST_GAME_DATA, w.into_inner())
+            }
             ClientMessage::AddMemo { index, memo } => {
                 let mut w = PacketWriter::new();
                 w.i32(*index);
@@ -2876,6 +3063,80 @@ mod tests {
         match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
             ServerMessage::PlaySound { sound } => assert_eq!(sound, 10156),
             other => panic!("PlaySound 包解析错误：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn game_data_packets_roundtrip() {
+        // 请求包
+        let req = ClientMessage::RequestGameData { map_file: "0".into() }.encode();
+        let frames = take_frames(&mut req.clone()).unwrap();
+        assert_eq!(frames[0].0, ids::c::REQUEST_GAME_DATA);
+        match decode_client(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ClientMessage::RequestGameData { map_file } => assert_eq!(map_file, "0"),
+            other => panic!("请求数据包解析错误：{other:?}"),
+        }
+
+        // 三类下发批次
+        let monster = MonsterDataView {
+            id: 101, name: "稻草人".into(), image: 101, ai: 11, effect: 0,
+            level: 7, view: 9, exp: 120, max_hp: 260, attack_speed: 2500, move_speed: 1800,
+        };
+        let monster_frame = ServerMessage::GameData(GameData {
+            kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
+            monsters: vec![monster], items: vec![], spawns: vec![],
+        }).encode();
+        let frames = take_frames(&mut monster_frame.clone()).unwrap();
+        assert_eq!(frames[0].0, ids::s::GAME_DATA);
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::GameData(data) => {
+                assert_eq!(data.kind, game_data_kind::MONSTERS);
+                assert_eq!(data.monsters.len(), 1);
+                assert_eq!(data.monsters[0].name, "稻草人");
+                assert_eq!(data.monsters[0].max_hp, 260);
+            }
+            other => panic!("怪物数据包解析错误：{other:?}"),
+        }
+
+        let item = ItemDataView {
+            id: 1, name: "木剑".into(), kind: 1, grade: 0, image: 10, shape: 1,
+            effect: 0, stack_size: 1, durability: 5, price: 100,
+            required_type: 0, required_gender: 0, required_class: 0, required_level: 1,
+            min_ac: 0, max_ac: 0, min_mac: 0, max_mac: 0,
+            min_dc: 2, max_dc: 5, min_mc: 0, max_mc: 0, min_sc: 0, max_sc: 0,
+        };
+        let item_frame = ServerMessage::GameData(GameData {
+            kind: game_data_kind::ITEMS, chunk: 0, chunks: 2,
+            monsters: vec![], items: vec![item], spawns: vec![],
+        }).encode();
+        let frames = take_frames(&mut item_frame.clone()).unwrap();
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::GameData(data) => {
+                assert_eq!(data.kind, game_data_kind::ITEMS);
+                assert_eq!(data.chunks, 2);
+                assert_eq!(data.items[0].name, "木剑");
+                assert_eq!(data.items[0].max_dc, 5);
+            }
+            other => panic!("物品数据包解析错误：{other:?}"),
+        }
+
+        let spawn = SpawnPointView {
+            map_file: "0".into(), x: 100, y: 200, monster_id: 101, count: 5,
+            spread: 8, interval: 20000, direction: 4, index: 1,
+        };
+        let spawn_frame = ServerMessage::GameData(GameData {
+            kind: game_data_kind::SPAWNS, chunk: 0, chunks: 1,
+            monsters: vec![], items: vec![], spawns: vec![spawn],
+        }).encode();
+        let frames = take_frames(&mut spawn_frame.clone()).unwrap();
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::GameData(data) => {
+                assert_eq!(data.kind, game_data_kind::SPAWNS);
+                assert_eq!(data.spawns[0].x, 100);
+                assert_eq!(data.spawns[0].monster_id, 101);
+                assert_eq!(data.spawns[0].interval, 20000);
+            }
+            other => panic!("刷怪点数据包解析错误：{other:?}"),
         }
     }
 
