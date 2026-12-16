@@ -12,8 +12,8 @@ use rustcrystal_common::data::MapGrid;
 use rustcrystal_common::library::LibFrame;
 use rustcrystal_common::protocol::{
     self, CharacterStatsView, ClientMagicView, ClientMessage, FriendView, GuildRankView,
-    GuildStatusView, MapInfoPacket, MapRecordView, ObjectItemPacket, SelectInfo, ServerMessage,
-    UserItemView,
+    GuildStatusView, MailView, MapInfoPacket, MapRecordView, ObjectItemPacket, SelectInfo,
+    ServerMessage, UserItemView, WorldMapIconView,
 };
 use sdl3::event::Event;
 use sdl3::keyboard::{Keycode, Mod};
@@ -335,6 +335,11 @@ pub(crate) enum InputAction {
     GuildName,
     EditNotice,
     BigMapSearch,
+    /// 纵切扩展的求婚输入（原 C# 由当前选中目标决定，弹输入框更易用）。
+    MarriageRequest,
+    /// 邮件：先输入收件人，再输入正文（正文动作携带收件人）。
+    MailRecipient,
+    MailBody(String),
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +356,13 @@ pub(crate) enum ConfirmAction {
     CancelMentor,
     Divorce,
     GroupInvite(bool),
+    /// 大地图传送到 NPC（携带 NPC 的 object_id）。
+    TeleportToNpc(u32),
+    MarriageInvite,
+    DivorceInvite,
+    MentorInvite,
+    DeleteMail(u64),
+    CollectParcel(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -473,6 +485,11 @@ struct App {
     big_map_selected: Option<usize>,
     big_map_world: bool,
     big_map_search: String,
+    /// 世界地图图标（来自 `S.WorldMapSetupInfo`）与当前查看的目标地图索引。
+    world_map_icons: Vec<WorldMapIconView>,
+    big_map_target: i32,
+    /// 搜索结果先于地图记录到达时暂存待选中的 NPC。
+    big_map_pending_npc: Option<u32>,
     /// 鼠标悬停在地图视口上时换算出的地图坐标。
     big_map_hover: Option<(i32, i32)>,
     big_map_teleport_cost: i32,
@@ -505,6 +522,18 @@ struct App {
     guild_ranks: Vec<GuildRankView>,
     input_box: Option<InputBoxState>,
     confirm_box: Option<ConfirmState>,
+    /// 邮件系统（原版 `MailListDialog` / `MailComposeLetterDialog` / `MailRead*Dialog`）。
+    show_mail: bool,
+    /// 收件箱、选中邮件、当前页（每页 10 封）与邮费。
+    mails: Vec<MailView>,
+    mail_selected: Option<u64>,
+    mail_page: usize,
+    mail_cost: u32,
+    /// 撰写窗口（收件人已确定时显示）与正在阅读的邮件 id。
+    mail_compose_to: String,
+    mail_compose_text: String,
+    show_mail_compose: bool,
+    mail_read: Option<u64>,
 }
 
 impl App {
@@ -547,6 +576,7 @@ impl App {
             show_big_map: false, big_map_records: HashMap::new(), big_map_scroll: 0,
             big_map_selected: None, big_map_world: false, big_map_search: String::new(),
             big_map_hover: None, big_map_teleport_cost: 0,
+            world_map_icons: Vec::new(), big_map_target: 0, big_map_pending_npc: None,
             show_help: false, help_page: 0,
             show_friend: false, friend_blacklist: false, friend_page: 0,
             friend_selected: None, friends: Vec::new(), show_memo: false,
@@ -558,6 +588,9 @@ impl App {
             show_guild: false, guild_tab: 0, guild_status: GuildStatusView::default(),
             guild_notice: Vec::new(), guild_ranks: Vec::new(),
             input_box: None, confirm_box: None,
+            show_mail: false, mails: Vec::new(), mail_selected: None, mail_page: 0,
+            mail_cost: 0, mail_compose_to: String::new(),
+            mail_compose_text: String::new(), show_mail_compose: false, mail_read: None,
         }
     }
 
@@ -1023,24 +1056,41 @@ impl App {
             }
             // ---- 大地图 ----
             ServerMessage::NewMapInfo { map_index, info } => {
-                self.big_map_records.insert(map_index, info);
-                if self.show_big_map {
+                let pending = self.big_map_pending_npc.take();
+                if map_index == self.big_map_target {
                     self.big_map_selected = None;
                     self.big_map_scroll = 0;
                 }
+                self.big_map_records.insert(map_index, info.clone());
+                if let Some(npc_index) = pending {
+                    if let Some(idx) = info.npcs.iter().position(|n| n.object_id == npc_index) {
+                        self.big_map_selected = Some(idx);
+                        self.big_map_scroll = (idx / 18) * 18;
+                        self.game.push_chat(format!("找到 NPC：{}", info.npcs[idx].name), 3);
+                    }
+                }
             }
-            ServerMessage::WorldMapSetupInfo { setup: _, teleport_to_npc_cost } => {
+            ServerMessage::WorldMapSetupInfo { setup, teleport_to_npc_cost } => {
                 self.big_map_teleport_cost = teleport_to_npc_cost;
+                self.world_map_icons = setup.icons;
+                if self.big_map_target <= 0 { self.big_map_target = self.game.map_index; }
             }
             ServerMessage::SearchMapResult { map_index, npc_index } => {
                 if map_index < 0 {
                     self.game.push_chat("未找到匹配的地图或 NPC".into(), 3);
-                } else if let Some(info) = self.big_map_records.get(&map_index) {
-                    if let Some(idx) = info.npcs.iter().position(|n| n.object_id == npc_index) {
-                        self.big_map_selected = Some(idx);
-                        self.big_map_scroll = (idx / 18) * 18;
-                        let name = info.npcs[idx].name.clone();
-                        self.game.push_chat(format!("找到 NPC：{name}"), 3);
+                } else {
+                    self.big_map_target = map_index;
+                    self.big_map_world = false;
+                    let cached = self.big_map_records.get(&map_index).cloned();
+                    self.request_map_record(map_index);
+                    if let Some(info) = cached {
+                        if let Some(idx) = info.npcs.iter().position(|n| n.object_id == npc_index) {
+                            self.big_map_selected = Some(idx);
+                            self.big_map_scroll = (idx / 18) * 18;
+                            self.game.push_chat(format!("找到 NPC：{}", info.npcs[idx].name), 3);
+                        }
+                    } else if npc_index > 0 {
+                        self.big_map_pending_npc = Some(npc_index);
                     }
                 }
                 self.on_chat_message();
@@ -1086,6 +1136,56 @@ impl App {
             ServerMessage::GuildNameRequest => {
                 self.open_input_box("请输入行会名称", "", InputAction::GuildName);
             }
+            // ---- 婚姻 / 师徒邀请（原版 GameScene 的 YesNo 确认框）----
+            ServerMessage::MarriageRequest { name } => {
+                self.confirm_box = Some(ConfirmState {
+                    text: format!("「{name}」向你求婚，是否同意？"),
+                    action: ConfirmAction::MarriageInvite,
+                });
+            }
+            ServerMessage::DivorceRequest { name } => {
+                self.confirm_box = Some(ConfirmState {
+                    text: format!("「{name}」申请离婚，是否同意？"),
+                    action: ConfirmAction::DivorceInvite,
+                });
+            }
+            ServerMessage::MentorRequest { name, level } => {
+                self.confirm_box = Some(ConfirmState {
+                    text: format!("{level} 级的「{name}」想拜你为师，是否同意？"),
+                    action: ConfirmAction::MentorInvite,
+                });
+            }
+            // ---- 邮件 ----
+            ServerMessage::ReceiveMail { mails } => {
+                self.mails = mails;
+                let max_page = self.mails.len().saturating_sub(1) / 10;
+                if self.mail_page > max_page { self.mail_page = max_page; }
+                if self.mail_selected.map(|id| !self.mails.iter().any(|m| m.mail_id == id)).unwrap_or(false) {
+                    self.mail_selected = None;
+                }
+            }
+            ServerMessage::MailSendRequest => {
+                self.show_mail = true;
+                self.open_input_box("请输入收件人名称", "", InputAction::MailRecipient);
+            }
+            ServerMessage::MailSent { result } => {
+                if result == 0 {
+                    self.show_mail_compose = false;
+                    self.mail_compose_text.clear();
+                    self.game.push_chat("邮件发送成功".into(), 3);
+                } else {
+                    self.game.push_chat("邮件发送失败，请检查收件人、金币与附件".into(), 3);
+                }
+            }
+            ServerMessage::ParcelCollected { result } => {
+                if result == 0 {
+                    self.mail_read = None;
+                    self.game.push_chat("附件领取成功".into(), 3);
+                } else {
+                    self.game.push_chat("附件领取失败或已领取".into(), 3);
+                }
+            }
+            ServerMessage::MailCost { cost } => self.mail_cost = cost,
             _ => {}
         }
     }
@@ -1137,6 +1237,20 @@ impl App {
                 self.big_map_search = value.clone();
                 self.send(ClientMessage::SearchMap { text: value });
             }
+            InputAction::MarriageRequest => {
+                self.send(ClientMessage::MarriageRequest { name: value });
+            }
+            InputAction::MailRecipient => {
+                self.mail_compose_to = value;
+                self.mail_compose_text.clear();
+                self.show_mail_compose = true;
+            }
+            InputAction::MailBody(to) => {
+                self.mail_compose_to = to;
+                self.mail_compose_text = value;
+                self.show_mail = true;
+                self.show_mail_compose = true;
+            }
         }
     }
 
@@ -1157,6 +1271,24 @@ impl App {
             ConfirmAction::GroupInvite(accept) => {
                 self.send(ClientMessage::GroupInvite { accept: accept && yes });
             }
+            ConfirmAction::TeleportToNpc(object_id) => {
+                if yes { self.send(ClientMessage::TeleportToNpc { object_id }); }
+            }
+            ConfirmAction::MarriageInvite => {
+                self.send(ClientMessage::MarriageReply { accept: yes });
+            }
+            ConfirmAction::DivorceInvite => {
+                self.send(ClientMessage::DivorceReply { accept: yes });
+            }
+            ConfirmAction::MentorInvite => {
+                self.send(ClientMessage::MentorReply { accept: yes });
+            }
+            ConfirmAction::DeleteMail(mail_id) => {
+                if yes { self.send(ClientMessage::DeleteMail { mail_id }); }
+            }
+            ConfirmAction::CollectParcel(mail_id) => {
+                if yes { self.send(ClientMessage::CollectParcel { mail_id }); }
+            }
         }
     }
 
@@ -1171,6 +1303,7 @@ impl App {
             "bigmap" => None, // 由 request_map_record 按需请求（同原版 SetTargetMap）
             "friend" => Some(ClientMessage::RefreshFriends),
             "guild" => Some(ClientMessage::RequestGuildInfo { kind: 0 }),
+            "mail" => Some(ClientMessage::MailCost { gold: 0, items_idx: Vec::new(), stamped: true }),
             _ => None,
         };
         let open = match panel {
@@ -1181,6 +1314,7 @@ impl App {
             "mentor" => { self.show_mentor = !self.show_mentor; self.show_mentor }
             "relationship" => { self.show_relationship = !self.show_relationship; self.show_relationship }
             "guild" => { self.show_guild = !self.show_guild; self.show_guild }
+            "mail" => { self.show_mail = !self.show_mail; self.show_mail }
             _ => false,
         };
         if open {
@@ -1337,6 +1471,7 @@ impl App {
                 Keycode::G => { self.toggle_panel("guild"); return; }
                 Keycode::T => { self.toggle_panel("mentor"); return; }
                 Keycode::V => { self.toggle_panel("bigmap"); return; }
+                Keycode::M => { self.toggle_panel("mail"); return; }
                 _ => {}
             }
         }
@@ -1481,6 +1616,12 @@ impl App {
                 self.focus = InputFocus::None;
             } else if self.confirm_box.is_some() {
                 self.confirm_box = None;
+            } else if self.show_mail_compose {
+                self.show_mail_compose = false;
+            } else if self.mail_read.is_some() {
+                self.mail_read = None;
+            } else if self.show_mail {
+                self.show_mail = false;
             } else if self.show_big_map {
                 self.show_big_map = false;
                 self.big_map_hover = None;

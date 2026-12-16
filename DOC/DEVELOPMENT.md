@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 69 项测试全部通过（client 43、common 20、server 6）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 72 项测试全部通过（client 45、common 21、server 6）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -65,6 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - **系统设置与主菜单**：`OptionDialog`（`Title/411` 260×356 居中，`(W-260)/2,(H-356)/2`）的开关按钮按原版 `OptionPanel_BeforeDraw` 切帧（`option_row_frames`：技能模式 450/452..455、技能栏/特效/掉落/名字 456/458/459/461、HP 文本 462..467、新移动 `Title/848/850-853`）；音量条 `Prguse2/468` 裁剪宽 `(76-2)*pct/100`，滑块 `Prguse/20` 在 `159+宽` 处，`volume_drag` 模拟原版 `ActiveControl` 拖动；缩放档位为 100/125/150/200%（x=140 起每 30px）。`MenuDialog`（`Title/567` 36×282，`(W-36, MAIN_Y-282+15)`）按钮 32×18、x=3、y 依次 12/31/50/69/88/126/145/164/183/202/221/240/259（107 处的 Crafting 原版隐藏）；退出直接结束进程，登出发 `ClientMessage::Logout` 并由服务端 `Disconnect` 回到登录界面。设置开关作用点：`skill_bar` 控制技能栏绘制/点击/界面判定，`name_view` 控制 NPC/怪物/其他玩家名字与血条，`drop_view` 控制地面物品/金币名字，`effect` 控制飘字特效，`hp_view` 切换主界面 HP/MP 文本与经典分栏（`TopLabel` 两行 + `BottomLabel`）。技能模式 `skill_mode` 对应原版 `Settings.SkillMode`：false 为 Ctrl 模式（F=栏 1、Ctrl+F=栏 2），true 为 ~ 模式（F=栏 1、按住 `~`+F=栏 2、Ctrl+F 不触发）。
 
 - **大地图 / 帮助 / 社交面板**：`BigMapDialog`（`Title/820` 760×500 居中）用 `MMap/{big_map}` 帧等比缩放到 568×380 视口，按地图宽高换算坐标与彩点；NPC 名按 `_` 分段格式化，列表每页 18 行并可滚动，另有世界地图、我的位置、搜索框、传送到 NPC 按钮。`HelpDialog`（`Prguse/920` 536×509）共 45 页：前 3 页快捷键表格、后 42 页 `Help.Lib` 帧 0..41。好友/组队/师徒/婚姻/行会面板与 `MirInputBox`/`MirMessageBox` 均按 C# 坐标与帧号绘制；`panel_click()` 按绘制逆序（最上层优先）判定，只有落在面板矩形内才处理，`escape_pressed()` 统一逐层关闭。服务端 `social.rs` 实现好友持久化（账号文件第 4 列）、在线队伍、行会内存表；`mapinfo.rs` 由 `MapInfo.txt` + 地图网格 + NPC 表生成 `S.NewMapInfo`、`S.WorldMapSetupInfo` 与 `S.SearchMapResult`。注意 `MapInfo.txt` 中 `[0 比奇省]` 的 `INDEX(1)` 与文件名字面上的 `0` 不同，客户端缓存 key 用 `MapInfoPacket.map_index`。`scripts/build-dist.ps1` 已加入 `Help.Lib`（脚本需 UTF-8 BOM 才能被 Windows 脚本宿主正确解析中文注释）。
+- **剩余协议与邮件**：`C.TeleportToNPC(40)` 由 `mapinfo::teleport_to_npc` 校验 NPC 可传送标记与金币，扣费后传送到 NPC 朝向前方；注意该函数持有 `state` 锁时只能用 `send_now(&mut guard, ...)` 回包，调用 `send(state, ...)` 会二次加锁死锁。邮件链路为 `C.SendMail/ReadMail/CollectParcel/DeleteMail/LockMail/MailCost` 与 `S.ReceiveMail/MailSent/MailCost/ParcelCollected`，账号文件第 5 列持久化邮件（基础64 编码物品），邮费按是否挂号与附件数量计算，不能给自己发信；婚姻/师徒由 `social.rs` 用会话 `marriage_invite/divorce_invite/mentor_invite` 记录待回复请求，双方在线时推送 `S.MarriageRequest/DivorceRequest/MentorRequest`，回复后更新 `Character.lover_index/mentor_index`。
 
 ## 当前边界与后续方向
 

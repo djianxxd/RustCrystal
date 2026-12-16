@@ -286,6 +286,10 @@ pub struct NpcInfo {
     pub y: i32,
     pub name: String,
     pub image: u16,
+    /// NPCs."大地图显示" / "大地图图标" / "可传送至"（C# NPCInfo.ShowOnBigMap/BigMapIcon/CanTeleportTo）。
+    pub show_on_big_map: bool,
+    pub big_map_icon: i32,
+    pub can_teleport_to: bool,
 }
 
 /// GameData.db 中 Items 表的战斗/展示相关字段。
@@ -622,7 +626,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     }
 
     let mut stmt = conn.prepare(
-        "SELECT \"编号\",\"脚本文件\",\"地图编号\",\"地图文件名\",\"X坐标\",\"Y坐标\",\"名称\",\"外观\" FROM \"NPCs\""
+        "SELECT \"编号\",\"脚本文件\",\"地图编号\",\"地图文件名\",\"X坐标\",\"Y坐标\",\"名称\",\"外观\",\"大地图显示\",\"大地图图标\",\"可传送至\" FROM \"NPCs\""
     ).map_err(|e| format!("查询 NPCs 失败：{e}"))?;
     let rows = stmt.query_map([], |row| Ok(NpcInfo {
         id: db_i64(row, 0) as i32,
@@ -633,6 +637,9 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         y: db_i64(row, 5) as i32,
         name: db_str(row, 6),
         image: db_i64(row, 7) as u16,
+        show_on_big_map: db_i64(row, 8) != 0,
+        big_map_icon: db_i64(row, 9) as i32,
+        can_teleport_to: db_i64(row, 10) != 0,
     })).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;

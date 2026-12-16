@@ -1,12 +1,13 @@
 //! 大地图 / 地图搜索：按 C# `PlayerObject.CheckMapInfo` / `SearchMap` 生成
 //! `S.NewMapInfo`、`S.WorldMapSetupInfo` 与 `S.SearchMapResult`。
 
-use crate::net::{send, SharedLog, SharedState};
+use crate::net::{send, send_now, SharedLog, SharedState};
 use crate::state::RuntimeState;
 use rustcrystal_common::data::MapInfoEntry;
 use rustcrystal_common::protocol::{
-    MapNpcView, MapRecordView, ServerMessage, WorldMapSetupView,
+    MapNpcView, MapRecordView, ServerMessage, WorldMapIconView, WorldMapSetupView,
 };
+use std::sync::Arc;
 
 /// 传送到 NPC 的金币费用（原版 `Settings.TeleportToNPCCost`，当前 NPC 均不可传送）。
 pub const TELEPORT_TO_NPC_COST: i32 = 1000;
@@ -46,11 +47,11 @@ pub fn map_info_message(
             y,
             image: info.image,
             rate: 100,
-            show_on_big_map: true,
-            big_map_icon: 0,
+            show_on_big_map: info.show_on_big_map,
+            big_map_icon: info.big_map_icon,
             object_id,
             icon: 0,
-            can_teleport_to: false,
+            can_teleport_to: info.can_teleport_to,
         });
     }
 
@@ -68,18 +69,99 @@ pub fn map_info_message(
 }
 
 /// 下发 `S.WorldMapSetupInfo`（每个会话只发一次）。
-pub fn maybe_send_world_setup(guard: &mut RuntimeState, session_id: u64) {
+///
+/// 原版从 `Configs/WorldMap.ini` 的 `[Layout] ButtonN*` 读图标；本数据目录未配置
+/// Layout，因此按 `MapInfo.txt` 中带 `BIGMAP` 的地图生成等价图标，让世界地图可导航。
+pub fn maybe_send_world_setup(guard: &mut RuntimeState, session_id: u64, maps: &[MapInfoEntry]) {
     let Some(session) = guard.sessions.get_mut(&session_id) else { return };
     if session.world_map_setup_sent {
         return;
     }
     session.world_map_setup_sent = true;
-    let setup = WorldMapSetupView { enabled: false, icons: Vec::new() };
-    crate::net::send_now(
+    let icons: Vec<WorldMapIconView> = maps.iter()
+        .filter(|m| m.big_map > 0)
+        .enumerate()
+        .map(|(i, m)| WorldMapIconView {
+            image_index: i as i32,
+            title: m.title.clone(),
+            map_index: m.index,
+        })
+        .collect();
+    let setup = WorldMapSetupView { enabled: !icons.is_empty(), icons };
+    send_now(
         guard,
         session_id,
         ServerMessage::WorldMapSetupInfo { setup, teleport_to_npc_cost: TELEPORT_TO_NPC_COST },
     );
+}
+
+/// 处理 `C.TeleportToNPC`：校验 NPC 的可传送标记与金币，扣费后传送到 NPC 前方
+/// （对应 C# `PlayerObject.TeleportToNPC`）。
+pub fn teleport_to_npc(
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: Arc<Vec<MapInfoEntry>>,
+    session_id: u64,
+    object_id: u32,
+) {
+    let plan = {
+        let mut guard = state.lock().unwrap();
+        let Some(account_name) = guard.sessions.get(&session_id)
+            .and_then(|s| s.account.clone()) else { return };
+        let Some(map) = guard.character_map(session_id) else { return };
+        let npc = if guard.current_map == map {
+            guard.world.npcs.get(&object_id).cloned()
+        } else {
+            guard.worlds.get(&map).and_then(|w| w.npcs.get(&object_id).cloned())
+        };
+        let Some(npc) = npc else {
+            crate::net::send_now(&mut guard, session_id, ServerMessage::Chat {
+                message: "找不到该 NPC".into(), chat_type: 1,
+            });
+            return;
+        };
+        let can_teleport = guard.entities.npcs.get(&npc.info_id)
+            .map(|i| i.can_teleport_to).unwrap_or(false);
+        if !can_teleport {
+            crate::net::send_now(&mut guard, session_id, ServerMessage::Chat {
+                message: "该 NPC 不支持传送".into(), chat_type: 1,
+            });
+            return;
+        }
+        let index = guard.sessions.get(&session_id).and_then(|s| s.char_index);
+        let gold = guard.accounts.get(&account_name)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+            .map(|c| c.gold).unwrap_or(0);
+        if gold < TELEPORT_TO_NPC_COST as u32 {
+            crate::net::send_now(&mut guard, session_id, ServerMessage::Chat {
+                message: "金币不足，无法传送到该 NPC".into(), chat_type: 1,
+            });
+            return;
+        }
+        const DIRS: [(i32, i32); 8] = [
+            (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1),
+        ];
+        let (dx, dy) = DIRS.get(npc.direction as usize).copied().unwrap_or((0, 1));
+        (account_name, index, map, npc.x + dx, npc.y + dy)
+    };
+    let (account_name, index, map, x, y) = plan;
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(character) = guard.accounts.get_mut(&account_name)
+            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+        {
+            character.gold = character.gold.saturating_sub(TELEPORT_TO_NPC_COST as u32);
+        }
+        guard.save();
+        if let Some(character) = guard.accounts.get(&account_name)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+        {
+            let stats = crate::items::stats_message(&guard, character);
+            send_now(&mut guard, session_id, ServerMessage::CharacterStats(stats));
+        }
+    }
+    crate::net::push_log(logs, format!("[大地图] #{session_id} 花费 {TELEPORT_TO_NPC_COST} 传送到 NPC #{object_id}"));
+    crate::net::teleport_player(state, logs, maps, session_id, &map, x, y);
 }
 
 /// 处理 `C.RequestMapInfo`。

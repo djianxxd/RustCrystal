@@ -59,6 +59,16 @@ pub struct Character {
     pub magics: Vec<CharacterMagic>,
     /// 临时 Buff 不写账号库，进图后由技能产生并在世界 tick 中过期。
     pub buffs: Vec<CharacterBuff>,
+    /// 配偶角色索引（0 = 未婚）与结婚时间（Unix 秒）。
+    pub lover_index: i32,
+    pub lover_date: i64,
+    /// 师父角色索引（0 = 无师父）；自己是师父时由徒弟的该字段反查。
+    pub mentor_index: i32,
+    /// 累计获得的徒弟经验（展示在师徒面板）。
+    pub mentee_exp: i64,
+    /// 是否允许求婚 / 拜师（对应 C# `AllowMarriage` / `AllowMentor`）。
+    pub allow_marriage: bool,
+    pub allow_mentor: bool,
 }
 
 impl Character {
@@ -81,6 +91,21 @@ pub struct FriendRecord {
     pub name: String,
     pub memo: String,
     pub blocked: bool,
+}
+
+/// 账号邮箱中的一封邮件（对应 C# `MailInfo` / `ClientMail` 的纵切字段）。
+#[derive(Clone, Debug, Default)]
+pub struct MailRecord {
+    pub mail_id: u64,
+    pub sender_name: String,
+    pub message: String,
+    pub opened: bool,
+    pub locked: bool,
+    pub can_reply: bool,
+    pub collected: bool,
+    pub date_sent: i64,
+    pub gold: u32,
+    pub items: Vec<CharacterItem>,
 }
 
 /// 行会职位/成员（简化版：仅保存显示与权限所需字段，行会数据保存在内存中）。
@@ -111,6 +136,8 @@ pub struct Account {
     pub password_hash: u64,
     pub characters: Vec<Character>,
     pub friends: Vec<FriendRecord>,
+    /// 账号级收件箱（纵切简化：邮件按账号而非角色存放）。
+    pub mails: Vec<MailRecord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +172,10 @@ pub struct Session {
     pub allow_group: bool,
     /// 当前收到的组队邀请发起者 session id（原版 `GroupInvitation`）。
     pub group_invite: Option<u64>,
+    /// 待应答的求婚 / 离婚 / 拜师邀请发起者 session id。
+    pub marriage_invite: Option<u64>,
+    pub divorce_invite: Option<u64>,
+    pub mentor_invite: Option<u64>,
     /// 本次会话是否已经下发过 `S.WorldMapSetupInfo`（原版 `Connection.WorldMapSetupSent`）。
     pub world_map_setup_sent: bool,
     pub tx: Sender<Vec<u8>>,
@@ -333,6 +364,7 @@ pub struct RuntimeState {
     pub rng: u64,
     pub monster_cap: usize,
     pub next_item_unique_id: u64,
+    pub next_mail_id: u64,
     /// 各等级升级所需经验（`Configs/ExpList.ini` 的 `[Exp] LevelN`，索引 N-1）。
     pub exp_table: Vec<i64>,
 }
@@ -341,6 +373,10 @@ impl RuntimeState {
     pub fn new(root: &Path, accounts_path: PathBuf, allow_new_account: bool) -> Self {
         let accounts = load_accounts(&accounts_path);
         let next_item_unique_id = load_max_item_id(&accounts) + 1;
+        let next_mail_id = accounts.values()
+            .flat_map(|a| a.mails.iter().map(|m| m.mail_id))
+            .max()
+            .unwrap_or(0) + 1;
         let next_character_id = accounts.values()
             .flat_map(|a| a.characters.iter().map(|c| c.index))
             .max()
@@ -368,6 +404,7 @@ impl RuntimeState {
             rng: 0x9E3779B97F4A7C15,
             monster_cap: 180,
             next_item_unique_id,
+            next_mail_id,
             exp_table,
         }
     }
@@ -770,7 +807,16 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
             continue;
         }
         let Ok(hash) = u64::from_str_radix(fields[1], 16) else { continue };
-        let mut account = Account { password_hash: hash, characters: Vec::new(), friends: Vec::new() };
+        let mut account = Account {
+            password_hash: hash,
+            characters: Vec::new(),
+            friends: Vec::new(),
+            mails: Vec::new(),
+        };
+        if let Some(raw) = fields.get(4) {
+            account.mails = raw.split(';').filter(|s| !s.is_empty())
+                .filter_map(decode_mail).collect();
+        }
         if let Some(raw) = fields.get(3) {
             for entry in raw.split(';').filter(|s| !s.is_empty()) {
                 let parts: Vec<&str> = entry.split('|').collect();
@@ -835,6 +881,12 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     equipment,
                     magics,
                     buffs: Vec::new(),
+                    lover_index: parts.get(16).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    lover_date: parts.get(17).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    mentor_index: parts.get(18).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    mentee_exp: parts.get(19).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    allow_marriage: parts.get(20).map(|v| *v == "1").unwrap_or(true),
+                    allow_mentor: parts.get(21).map(|v| *v == "1").unwrap_or(true),
                 });
             }
         }
@@ -862,6 +914,52 @@ fn unescape_friend(raw: &str) -> String {
     raw.replace("%7C", "|").replace("%3B", ";").replace("%25", "%")
 }
 
+/// 邮件正文可能含制表符/换行/逗号，写入 accounts.txt 第 5 列前统一百分号转义。
+fn escape_field(raw: &str) -> String {
+    escape_friend(raw)
+        .replace('\t', "%09").replace('\n', "%0A").replace('\r', "%0D")
+        .replace(',', "%2C")
+}
+
+fn unescape_field(raw: &str) -> String {
+    unescape_friend(raw)
+        .replace("%2C", ",").replace("%0D", "\r")
+        .replace("%0A", "\n").replace("%09", "\t")
+}
+
+fn encode_mail(mail: &MailRecord) -> String {
+    let items = mail.items.iter().map(encode_item).collect::<Vec<_>>().join("~");
+    format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        mail.mail_id,
+        escape_field(&mail.sender_name),
+        escape_field(&mail.message),
+        if mail.opened { 1 } else { 0 },
+        if mail.locked { 1 } else { 0 },
+        if mail.can_reply { 1 } else { 0 },
+        if mail.collected { 1 } else { 0 },
+        mail.date_sent,
+        mail.gold,
+        items)
+}
+
+fn decode_mail(raw: &str) -> Option<MailRecord> {
+    let p: Vec<&str> = raw.split('|').collect();
+    if p.len() < 10 { return None; }
+    Some(MailRecord {
+        mail_id: p[0].parse().ok()?,
+        sender_name: unescape_field(p[1]),
+        message: unescape_field(p[2]),
+        opened: p[3] == "1",
+        locked: p[4] == "1",
+        can_reply: p[5] == "1",
+        collected: p[6] == "1",
+        date_sent: p[7].parse().ok()?,
+        gold: p[8].parse().ok()?,
+        items: p[9].split('~').filter(|s| !s.is_empty())
+            .filter_map(decode_item).collect(),
+    })
+}
+
 fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -879,15 +977,21 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
             let mag = c.magics.iter()
                 .map(|m| format!("{}:{}:{}:{}", m.spell, m.level, m.experience, m.key))
                 .collect::<Vec<_>>().join("|");
-            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", c.index, c.name,
+            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
-                inv, equ, mag, c.gold)
+                inv, equ, mag, c.gold,
+                c.lover_index, c.lover_date, c.mentor_index, c.mentee_exp,
+                if c.allow_marriage { 1 } else { 0 },
+                if c.allow_mentor { 1 } else { 0 })
         }).collect::<Vec<_>>().join(";");
         let friends = account.friends.iter().map(|f| {
             format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },
                 escape_friend(&f.memo), escape_friend(&f.name))
         }).collect::<Vec<_>>().join(";");
-        lines.push(format!("{}\t{:016x}\t{}\t{}", name, account.password_hash, chars, friends));
+        let mails = account.mails.iter().map(encode_mail).collect::<Vec<_>>().join(";");
+        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}",
+            name, account.password_hash, chars, friends, mails));
     }
     fs::write(path, lines.join("\n")).map_err(|e| e.to_string())
 }

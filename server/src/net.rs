@@ -200,6 +200,9 @@ fn serve_client(
             npc_page: String::new(),
             allow_group: true,
             group_invite: None,
+            marriage_invite: None,
+            divorce_invite: None,
+            mentor_invite: None,
             world_map_setup_sent: false,
             tx: tx.clone(),
         });
@@ -309,6 +312,7 @@ fn handle(
                         password_hash: hash_password(&password),
                         characters: Vec::new(),
                         friends: Vec::new(),
+                        mails: Vec::new(),
                     });
                     guard.save();
                     8
@@ -342,6 +346,7 @@ fn handle(
                             password_hash: hash_password(&password),
                             characters: Vec::new(),
                             friends: Vec::new(),
+                            mails: Vec::new(),
                         });
                         let chars: Vec<_> = {
                             if let Some(session) = guard.sessions.get_mut(&session_id) {
@@ -415,6 +420,12 @@ fn handle(
                         equipment,
                         magics,
                         buffs: Vec::new(),
+                        lover_index: 0,
+                        lover_date: 0,
+                        mentor_index: 0,
+                        mentee_exp: 0,
+                        allow_marriage: true,
+                        allow_mentor: true,
                     };
                     let derived = guard.derived_stats(&character);
                     character.hp = derived.max_hp;
@@ -502,10 +513,12 @@ fn handle(
         | ClientMessage::AddMember { .. }
         | ClientMessage::DelMember { .. }
         | ClientMessage::GroupInvite { .. }
-        | ClientMessage::MarriageRequest
-        | ClientMessage::MarriageReply { .. }
+        | ClientMessage::MarriageRequest { .. }
         | ClientMessage::ChangeMarriage
         | ClientMessage::DivorceRequest
+        | ClientMessage::MarriageReply { .. }
+        | ClientMessage::DivorceReply { .. }
+        | ClientMessage::MentorReply { .. }
         | ClientMessage::AddMentor { .. }
         | ClientMessage::AllowMentor
         | ClientMessage::CancelMentor
@@ -515,8 +528,17 @@ fn handle(
         | ClientMessage::AddMemo { .. }
         | ClientMessage::RequestGuildInfo { .. }
         | ClientMessage::GuildNameReturn { .. }
-        | ClientMessage::EditGuildNotice { .. } => {
+        | ClientMessage::EditGuildNotice { .. }
+        | ClientMessage::SendMail { .. }
+        | ClientMessage::ReadMail { .. }
+        | ClientMessage::CollectParcel { .. }
+        | ClientMessage::DeleteMail { .. }
+        | ClientMessage::LockMail { .. }
+        | ClientMessage::MailCost { .. } => {
             crate::social::handle(message, session_id, state, logs);
+        }
+        ClientMessage::TeleportToNpc { object_id } => {
+            crate::mapinfo::teleport_to_npc(state, logs, maps.clone(), session_id, object_id);
         }
         ClientMessage::RequestMapInfo { map_index } => {
             crate::mapinfo::request(state, session_id, map_index, maps);
@@ -563,6 +585,9 @@ fn enter_game(
             session.char_index = Some(index);
             session.allow_group = true;
             session.group_invite = None;
+            session.marriage_invite = None;
+            session.divorce_invite = None;
+            session.mentor_invite = None;
             session.world_map_setup_sent = false;
         }
         (character, guard.sessions.get(&session_id).unwrap().object_id,
@@ -715,7 +740,7 @@ fn enter_game(
     crate::items::send_loadout(state, session_id);
     {
         let mut guard = state.lock().unwrap();
-        crate::mapinfo::maybe_send_world_setup(&mut guard, session_id);
+        crate::mapinfo::maybe_send_world_setup(&mut guard, session_id, maps);
         crate::social::send_initial(&mut guard, session_id);
     }
 
@@ -1051,7 +1076,9 @@ mod tests {
                 | ServerMessage::GuildMemberChange { .. }
                 | ServerMessage::LoverUpdate { .. }
                 | ServerMessage::MentorUpdate { .. }
-                | ServerMessage::GuildNameRequest)
+                | ServerMessage::GuildNameRequest
+                | ServerMessage::MailCost { .. }
+                | ServerMessage::ReceiveMail { .. })
         }
 
         fn recv_raw(&mut self) -> ServerMessage {
@@ -1929,6 +1956,30 @@ mod tests {
         peer.send(ClientMessage::SearchMap { text: "比奇".into() });
         let result = peer.recv_where(|m| matches!(m, ServerMessage::SearchMapResult { .. }));
         assert!(matches!(result, ServerMessage::SearchMapResult { map_index, .. } if map_index == 1));
+
+        // 邮件：发给自己失败；无收件人时也返回失败结果包
+        peer.send(ClientMessage::SendMail {
+            name: "社交测试".into(), message: "测试".into(), gold: 0,
+            items_idx: Vec::new(), stamped: false,
+        });
+        let sent = peer.recv_where(|m| matches!(m, ServerMessage::MailSent { .. }));
+        assert!(matches!(sent, ServerMessage::MailSent { result: 1 }), "不能给自己发邮件");
+        peer.send(ClientMessage::SendMail {
+            name: "不存在的人".into(), message: "测试".into(), gold: 0,
+            items_idx: Vec::new(), stamped: false,
+        });
+        let sent = peer.recv_where(|m| matches!(m, ServerMessage::MailSent { .. }));
+        assert!(matches!(sent, ServerMessage::MailSent { result: 1 }));
+        peer.send(ClientMessage::ReadMail { mail_id: 999 });
+        peer.send(ClientMessage::DeleteMail { mail_id: 999 });
+        peer.send(ClientMessage::CollectParcel { mail_id: 999 });
+        let collected = peer.recv_where(|m| matches!(m, ServerMessage::ParcelCollected { .. }));
+        assert!(matches!(collected, ServerMessage::ParcelCollected { result: 1 }));
+
+        // 传送到 NPC：目标不存在时给出提示且不换图
+        peer.send(ClientMessage::TeleportToNpc { object_id: 999999 });
+        let chat = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(chat, ServerMessage::Chat { ref message, .. } if message.contains("找不到")));
     }
 
 }

@@ -1743,7 +1743,7 @@ impl App {
             if in_rect(ix, iy, MINIMAP_X + 109, 3, 16, 15) {
                 self.minimap_small = !self.minimap_small;
             } else if in_rect(ix, iy, MINIMAP_X + 4, footer_y, 20, 20) {
-                self.push_hint("邮件暂未开放");
+                self.toggle_panel("mail");
             } else if in_rect(ix, iy, MINIMAP_X + 25, footer_y, 20, 20) {
                 self.toggle_panel("bigmap");
             }
@@ -1961,6 +1961,14 @@ const INPUT_W: i32 = 288;
 const INPUT_H: i32 = 156;
 const MESSAGE_W: i32 = 456;
 const MESSAGE_H: i32 = 190;
+/// 邮件列表 `Title/670`（312x444），撰写/读信 `Title/671|672|675`（236x300）。
+const MAIL_W: i32 = 312;
+const MAIL_H: i32 = 444;
+const MAIL_LETTER_W: i32 = 236;
+const MAIL_LETTER_H: i32 = 300;
+
+pub(crate) fn mail_origin() -> (i32, i32) { (W - MAIL_W - 150, 5) }
+pub(crate) fn mail_letter_origin() -> (i32, i32) { (100, 100) }
 
 pub(crate) fn bigmap_origin() -> (i32, i32) { ((W - BIGMAP_W) / 2, (H - BIGMAP_H) / 2) }
 pub(crate) fn help_origin() -> (i32, i32) { ((W - HELP_W) / 2, (H - HELP_H) / 2) }
@@ -2027,13 +2035,17 @@ pub(crate) fn format_npc_name(name: &str) -> String {
 impl App {
     /// 当前地图的大地图记录（克隆，避免绘制时长时间借用 self）。
     pub(crate) fn big_map_current(&self) -> Option<MapRecordView> {
-        self.big_map_records.get(&self.game.map_index).cloned()
+        let index = if self.big_map_target > 0 { self.big_map_target } else { self.game.map_index };
+        self.big_map_records.get(&index).cloned()
     }
 
     /// 大地图视口：返回 (屏幕 x, y, 宽, 高, 地图宽, 地图高)。
     pub(crate) fn big_map_viewport(&mut self) -> (i32, i32, i32, i32, i32, i32) {
         let (dx, dy) = bigmap_origin();
-        let (iw0, ih0) = self.gfx.true_size("MMap", self.game.big_map as usize);
+        let record = self.big_map_current();
+        let frame = record.as_ref().map(|r| r.big_map as usize)
+            .unwrap_or(self.game.big_map as usize);
+        let (iw0, ih0) = self.gfx.true_size("MMap", frame);
         // 图库帧缺失时退化成完整视口，避免只画出 1x1 的角落。
         let (iw, ih) = if iw0 <= 0 || ih0 <= 0 { (568, 380) } else { (iw0, ih0) };
         let record = self.big_map_current();
@@ -2079,7 +2091,7 @@ impl App {
             let (dx, dy) = input_origin();
             if in_rect(ix, iy, dx, dy, INPUT_W, INPUT_H) { return true; }
         }
-        let rects: [(bool, i32, i32, i32, i32); 9] = [
+        let rects: Vec<(bool, i32, i32, i32, i32)> = vec![
             (self.show_big_map, bigmap_origin().0, bigmap_origin().1, BIGMAP_W, BIGMAP_H),
             (self.show_help, help_origin().0, help_origin().1, HELP_W, HELP_H),
             (self.show_friend, friend_origin().0, friend_origin().1, FRIEND_W, FRIEND_H),
@@ -2088,7 +2100,9 @@ impl App {
             (self.show_mentor, mentor_origin().0, mentor_origin().1, MENTOR_W, MENTOR_H),
             (self.show_relationship, rel_origin().0, rel_origin().1, REL_W, REL_H),
             (self.show_guild, guild_origin().0, guild_origin().1, GUILD_W, GUILD_H),
-            (false, 0, 0, 0, 0),
+            (self.show_mail_compose || self.mail_read.is_some(),
+             mail_letter_origin().0, mail_letter_origin().1, MAIL_LETTER_W, MAIL_LETTER_H),
+            (self.show_mail, mail_origin().0, mail_origin().1, MAIL_W, MAIL_H),
         ];
         for &(show, x, y, w, h) in &rects {
             if show && in_rect(ix, iy, x, y, w, h) { return true; }
@@ -2106,6 +2120,8 @@ impl App {
         if self.show_mentor { self.draw_mentor_dialog(canvas); }
         if self.show_relationship { self.draw_relationship_dialog(canvas); }
         if self.show_guild { self.draw_guild_dialog(canvas); }
+        if self.show_mail { self.draw_mail_dialog(canvas); }
+        if self.show_mail_compose || self.mail_read.is_some() { self.draw_mail_letter(canvas); }
         if let Some(state) = self.input_box.clone() { self.draw_input_box(canvas, &state); }
         if let Some(state) = self.confirm_box.clone() { self.draw_message_box(canvas, &state); }
     }
@@ -2115,22 +2131,44 @@ impl App {
         let (dx, dy) = bigmap_origin();
         self.draw_image(canvas, "Title", 820, dx, dy, false);
         let record = self.big_map_current();
+        let frame = record.as_ref().map(|r| r.big_map as usize)
+            .unwrap_or(self.game.big_map as usize);
         let title = record.as_ref().map(|r| r.title.clone())
             .unwrap_or_else(|| self.game.map_title.clone());
         self.draw_centered(canvas, &title, dx + 19, dy + 6, 699, 20, 10, Color::WHITE);
         self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 735, dy + 3, 24, 21);
 
-        // 世界地图模式：显示整幅大陆图并隐藏其余控件。
+        // 世界地图模式：显示整幅大陆图与地图链接图标（原版 `WorldMap.MakeButtons`）。
         if self.big_map_world {
             self.draw_image(canvas, "Prguse2", 1360, dx + 10, dy, false);
             self.draw_centered(canvas, "世界地图", dx + 19, dy + 6, 699, 20, 10, Color::WHITE);
+            let icons = self.world_map_icons.clone();
+            if icons.is_empty() {
+                self.draw_centered(canvas, "当前服务端未配置世界地图", dx + 40, dy + 220,
+                                   660, 24, 10, Color::RGB(211, 211, 211));
+            }
+            for (i, icon) in icons.iter().enumerate() {
+                let col = (i % 4) as i32;
+                let row = (i / 4) as i32;
+                let ix = dx + 30 + col * 178;
+                let iy = dy + 60 + row * 58;
+                // MapLinkIcon.Lib 缺失时以原版色块 + 标题文字回退（同传送点图标处理）。
+                let active = icon.map_index == self.big_map_target;
+                self.ui_fill(canvas, ix, iy, 168, 44, Color::RGBA(28, 34, 28, 210));
+                self.ui_stroke(canvas, ix, iy, 168, 44,
+                               if active { Color::RGB(210, 160, 90) } else { Color::RGB(90, 120, 90) });
+                self.draw_centered(canvas, &icon.title, ix + 4, iy + 4, 160, 18, 10,
+                                   if active { Color::RGB(255, 215, 0) } else { Color::WHITE });
+                self.draw_centered(canvas, &format!("地图 {}", icon.map_index),
+                                   ix + 4, iy + 23, 160, 16, 9, Color::RGB(170, 200, 170));
+            }
             return;
         }
 
         let (vx, vy, dw, dh, map_w, map_h) = self.big_map_viewport();
         // 底图：MMap 帧按视口尺寸等比缩放（原版 ViewPort + ScaleX）。
-        let frame_size = self.gfx.true_size("MMap", self.game.big_map as usize);
-        self.draw_src(canvas, "MMap", self.game.big_map as usize,
+        let frame_size = self.gfx.true_size("MMap", frame);
+        self.draw_src(canvas, "MMap", frame,
                       (0, 0, frame_size.0, frame_size.1), (vx, vy, dw, dh));
         self.ui_stroke(canvas, vx, vy, dw, dh, Color::RGBA(120, 120, 120, 180));
 
@@ -2481,6 +2519,217 @@ impl App {
         self.draw_ui_button(canvas, "Title", 210, 211, 212, dx + 360, dy + 157, 76, 25);
     }
 
+    /// 邮件列表（原版 `MailListDialog`，`Title/670` 312x444，右上偏左 150px）。
+    fn draw_mail_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = mail_origin();
+        self.draw_image(canvas, "Title", 670, dx, dy, false);
+        self.draw_image(canvas, "Title", 7, dx + 18, dy + 9, false);
+        self.draw_centered(canvas, "类型", dx + 8, dy + 34, 37, 19, 9, Color::WHITE);
+        self.draw_centered(canvas, "发件人", dx + 47, dy + 34, 132, 19, 9, Color::WHITE);
+        self.draw_centered(canvas, "内容", dx + 181, dy + 34, 122, 19, 9, Color::WHITE);
+        let mails = self.mails.clone();
+        let start = self.mail_page * 10;
+        for row in 0..10usize {
+            let Some(mail) = mails.get(start + row) else { break };
+            let ry = dy + 56 + row as i32 * 34;
+            let selected = self.mail_selected == Some(mail.mail_id);
+            if selected {
+                self.ui_fill(canvas, dx + 8, ry, 295, 32, Color::RGBA(90, 70, 40, 140));
+            }
+            let colour = if selected { Color::RGB(210, 160, 90) }
+                         else if mail.opened { Color::WHITE } else { Color::RGB(255, 220, 120) };
+            let kind = if mail.gold > 0 || !mail.items.is_empty() { "包裹" } else { "信件" };
+            self.draw_left_vcenter(canvas, kind, dx + 8, ry, 37, 30, 9, colour);
+            self.draw_left_vcenter(canvas, &mail.sender_name, dx + 47, ry, 132, 30, 9, colour);
+            let summary: String = mail.message.chars().take(11).collect();
+            self.draw_left_vcenter(canvas, &summary, dx + 181, ry, 100, 30, 9, colour);
+            let flag = if mail.locked { "锁" } else if mail.collected { "已领" }
+                       else if !mail.opened { "新" } else { "" };
+            self.draw_left_vcenter(canvas, flag, dx + 283, ry, 20, 30, 9,
+                                   Color::RGB(200, 120, 90));
+        }
+        let pages = (mails.len().max(1) + 9) / 10;
+        self.draw_centered(canvas, &format!("{}/{}", self.mail_page + 1, pages),
+                           dx + 120, dy + MAIL_H - 55, 67, 15, 9, Color::WHITE);
+        self.draw_ui_button(canvas, "Prguse2", 240, 241, 242, dx + 102, dy + MAIL_H - 55, 16, 16);
+        self.draw_ui_button(canvas, "Prguse2", 243, 244, 245, dx + 192, dy + MAIL_H - 55, 16, 16);
+        // 发信 / 回复 / 阅读 / 删除（同原版底部按钮帧号与坐标）。
+        self.draw_ui_button(canvas, "Prguse", 563, 564, 565, dx + 75, dy + 414, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 569, 570, 571, dx + 102, dy + 414, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 572, 573, 574, dx + 129, dy + 414, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 557, 558, 559, dx + 156, dy + 414, 28, 25);
+        self.draw_centered(canvas, &format!("邮费 {}", self.mail_cost),
+                           dx + 190, dy + 414, 110, 25, 9, Color::RGB(211, 211, 211));
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 288, dy + 3, 24, 21);
+    }
+
+    /// 撰写/读信窗口（原版 `Title/671` 写信、`Title/672` 读信、`Title/675` 包裹）。
+    fn draw_mail_letter(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = mail_letter_origin();
+        let compose = self.show_mail_compose;
+        let mail = self.mail_read.and_then(|id| self.mails.iter().find(|m| m.mail_id == id).cloned());
+        let parcel = mail.as_ref().map(|m| m.gold > 0 || !m.items.is_empty()).unwrap_or(false);
+        let frame = if compose { 671 } else if parcel { 675 } else { 672 };
+        self.draw_image(canvas, "Title", frame, dx, dy, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 209, dy + 3, 24, 21);
+        if compose {
+            self.draw_left_vcenter(canvas, &format!("收件人：{}", self.mail_compose_to),
+                                   dx + 15, dy + 35, 205, 18, 9, Color::WHITE);
+        } else if let Some(mail) = &mail {
+            self.draw_left_vcenter(canvas, &format!("发件人：{}", mail.sender_name),
+                                   dx + 15, dy + 35, 205, 18, 9, Color::WHITE);
+            self.draw_left_vcenter(canvas, &format_unix_date(mail.date_sent),
+                                   dx + 15, dy + 56, 205, 18, 9, Color::RGB(211, 211, 211));
+        }
+        self.ui_fill(canvas, dx + 15, dy + 92, 202, 165, Color::RGBA(8, 14, 8, 190));
+        self.ui_stroke(canvas, dx + 15, dy + 92, 202, 165, Color::RGB(70, 110, 70));
+        let body = if compose { self.mail_compose_text.clone() }
+                   else { mail.as_ref().map(|m| m.message.clone()).unwrap_or_default() };
+        for (row, line) in body.chars().collect::<Vec<_>>().chunks(20).take(8).enumerate() {
+            let text: String = line.iter().collect();
+            self.draw_left_vcenter(canvas, &text, dx + 18, dy + 95 + row as i32 * 19,
+                                   196, 18, 9, Color::WHITE);
+        }
+        if let Some(mail) = &mail {
+            let extra = if mail.gold > 0 { format!("金币 {} / 物品 {} 件", mail.gold, mail.items.len()) }
+                        else if !mail.items.is_empty() { format!("物品 {} 件", mail.items.len()) }
+                        else { String::new() };
+            if !extra.is_empty() {
+                self.draw_left_vcenter(canvas, &extra, dx + 15, dy + 75, 205, 16, 9,
+                                       Color::RGB(255, 215, 0));
+            }
+        }
+        if compose {
+            self.draw_ui_button(canvas, "Title", 607, 608, 609, dx + 30, dy + 265, 76, 25);
+            self.draw_ui_button(canvas, "Title", 193, 194, 195, dx + 135, dy + 265, 76, 25);
+        } else if let Some(mail) = &mail {
+            if parcel {
+                self.draw_ui_button(canvas, "Title", 607, 608, 609, dx + 30, dy + 265, 76, 25);
+            }
+            self.draw_ui_button(canvas, "Prguse", 557, 558, 559, dx + 135, dy + 265, 28, 25);
+            self.draw_centered(canvas, if mail.locked { "解锁" } else { "锁定" },
+                               dx + 170, dy + 265, 50, 25, 9, Color::WHITE);
+        }
+    }
+
+    /// 邮件列表点击（同原版按钮坐标）。
+    fn mail_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = mail_origin();
+        if in_rect(ix, iy, dx + 288, dy + 3, 24, 21) {
+            self.show_mail = false;
+            return true;
+        }
+        let max_page = self.mails.len().saturating_sub(1) / 10;
+        if in_rect(ix, iy, dx + 102, dy + MAIL_H - 55, 16, 16) {
+            self.mail_page = if self.mail_page == 0 { max_page } else { self.mail_page - 1 };
+            self.mail_selected = None;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 192, dy + MAIL_H - 55, 16, 16) {
+            self.mail_page = if self.mail_page >= max_page { 0 } else { self.mail_page + 1 };
+            self.mail_selected = None;
+            return true;
+        }
+        let mails = self.mails.clone();
+        for row in 0..10usize {
+            let Some(mail) = mails.get(self.mail_page * 10 + row) else { break };
+            if in_rect(ix, iy, dx + 8, dy + 56 + row as i32 * 34, 295, 32) {
+                self.mail_selected = Some(mail.mail_id);
+                return true;
+            }
+        }
+        if in_rect(ix, iy, dx + 75, dy + 414, 28, 25) {
+            self.open_input_box("请输入收件人名称", "", InputAction::MailRecipient);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 102, dy + 414, 28, 25) {
+            if let Some(mail) = self.selected_mail().cloned() {
+                let title = format!("回复「{}」", mail.sender_name);
+                self.open_input_box(&title, "", InputAction::MailBody(mail.sender_name));
+            } else { self.push_hint("请先选择一封邮件"); }
+            return true;
+        }
+        if in_rect(ix, iy, dx + 129, dy + 414, 28, 25) {
+            if let Some(id) = self.mail_selected {
+                self.mail_read = Some(id);
+                self.show_mail_compose = false;
+                self.send(ClientMessage::ReadMail { mail_id: id });
+            } else { self.push_hint("请先选择一封邮件"); }
+            return true;
+        }
+        if in_rect(ix, iy, dx + 156, dy + 414, 28, 25) {
+            if let Some(mail) = self.selected_mail().cloned() {
+                if mail.locked { self.push_hint("请先解除邮件锁定"); }
+                else {
+                    self.open_confirm("确定要删除这封邮件吗？", ConfirmAction::DeleteMail(mail.mail_id));
+                }
+            } else { self.push_hint("请先选择一封邮件"); }
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, MAIL_W, MAIL_H)
+    }
+
+    fn selected_mail(&self) -> Option<&MailView> {
+        self.mail_selected.and_then(|id| self.mails.iter().find(|m| m.mail_id == id))
+    }
+
+    fn letter_mail(&self) -> Option<&MailView> {
+        let id = self.mail_read.or(self.mail_selected)?;
+        self.mails.iter().find(|m| m.mail_id == id)
+    }
+
+    /// 撰写/读信窗口点击。
+    fn mail_letter_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = mail_letter_origin();
+        if in_rect(ix, iy, dx + 209, dy + 3, 24, 21) {
+            self.show_mail_compose = false;
+            self.mail_read = None;
+            return true;
+        }
+        if self.show_mail_compose {
+            if in_rect(ix, iy, dx + 15, dy + 92, 202, 165) {
+                let to = self.mail_compose_to.clone();
+                let body = self.mail_compose_text.clone();
+                self.open_input_box("请输入邮件内容", &body, InputAction::MailBody(to));
+                return true;
+            }
+            if in_rect(ix, iy, dx + 30, dy + 265, 76, 25) {
+                if self.mail_compose_text.is_empty() {
+                    let to = self.mail_compose_to.clone();
+                    self.open_input_box("请输入邮件内容", "", InputAction::MailBody(to));
+                } else {
+                    self.send(ClientMessage::SendMail {
+                        name: self.mail_compose_to.clone(),
+                        message: self.mail_compose_text.clone(),
+                        gold: 0,
+                        items_idx: Vec::new(),
+                        stamped: true,
+                    });
+                }
+                return true;
+            }
+            if in_rect(ix, iy, dx + 135, dy + 265, 76, 25) {
+                self.show_mail_compose = false;
+                return true;
+            }
+            return in_rect(ix, iy, dx, dy, MAIL_LETTER_W, MAIL_LETTER_H);
+        }
+        let Some(mail) = self.letter_mail().cloned() else { return false };
+        if in_rect(ix, iy, dx + 30, dy + 265, 76, 25) {
+            self.open_confirm("确定要领取邮件附件吗？", ConfirmAction::CollectParcel(mail.mail_id));
+            return true;
+        }
+        if in_rect(ix, iy, dx + 135, dy + 265, 28, 25) {
+            self.open_confirm("确定要删除这封邮件吗？", ConfirmAction::DeleteMail(mail.mail_id));
+            return true;
+        }
+        if in_rect(ix, iy, dx + 170, dy + 265, 50, 25) {
+            self.send(ClientMessage::LockMail { mail_id: mail.mail_id, lock: !mail.locked });
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, MAIL_LETTER_W, MAIL_LETTER_H)
+    }
+
     // -----------------------------------------------------------------------
     // 面板点击（最上层优先）
     // -----------------------------------------------------------------------
@@ -2507,6 +2756,16 @@ impl App {
                 self.focus = InputFocus::InputBox;
             }
             return in_rect(ix, iy, dx, dy, INPUT_W, INPUT_H);
+        }
+        // 1.5 邮件撰写/读信窗口与邮件列表在所有面板之上（绘制逆序）。
+        let (lx, ly) = mail_letter_origin();
+        if (self.show_mail_compose || self.mail_read.is_some())
+            && in_rect(ix, iy, lx, ly, MAIL_LETTER_W, MAIL_LETTER_H) {
+            return self.mail_letter_click(ix, iy);
+        }
+        let (mx, my) = mail_origin();
+        if self.show_mail && in_rect(ix, iy, mx, my, MAIL_W, MAIL_H) {
+            return self.mail_click(ix, iy);
         }
         // 2. 其余面板按绘制逆序（最上层优先）判定，只有点进面板矩形才处理。
         let panel_rects: [(bool, i32, i32, i32, i32, usize); 8] = [
@@ -2538,7 +2797,27 @@ impl App {
                         self.big_map_hover = None;
                         true
                     } else if self.big_map_world {
-                        if in_rect(ix, iy, bx + 10, by, 740, 500) { self.big_map_world = false; }
+                        let icons = self.world_map_icons.clone();
+                        let mut clicked_icon = false;
+                        for (i, icon) in icons.iter().enumerate() {
+                            let col = (i % 4) as i32;
+                            let row = (i / 4) as i32;
+                            if !in_rect(ix, iy, bx + 30 + col * 178, by + 60 + row * 58, 168, 44) {
+                                continue;
+                            }
+                            self.big_map_target = icon.map_index;
+                            self.big_map_selected = None;
+                            self.big_map_scroll = 0;
+                            self.big_map_world = false;
+                            self.request_map_record(icon.map_index);
+                            self.push_hint(&format!("查看地图：{}", icon.title));
+                            clicked_icon = true;
+                            break;
+                        }
+                        // 点击世界地图空白处返回当前大地图（与点击图标切换互斥）。
+                        if !clicked_icon {
+                            self.big_map_world = false;
+                        }
                         true
                     } else {
                         self.big_map_click(ix, iy, left, right)
@@ -2587,12 +2866,19 @@ impl App {
             return true;
         }
         if in_rect(ix, iy, dx + 250, dy + 467, 80, 25) {
-            self.big_map_world = true;
+            if !self.world_map_icons.is_empty() {
+                self.big_map_world = true;
+                self.big_map_hover = None;
+            } else {
+                self.push_hint("当前服务端未配置世界地图");
+            }
             return true;
         }
         if in_rect(ix, iy, dx + 400, dy + 467, 80, 25) {
             self.big_map_selected = None;
             self.big_map_scroll = 0;
+            self.big_map_target = self.game.map_index;
+            self.request_map_record(self.game.map_index);
             self.push_hint("已定位到当前位置");
             return true;
         }
@@ -2601,11 +2887,22 @@ impl App {
                 self.push_hint("请先选择一个 NPC");
                 return true;
             };
-            if npcs.get(idx).map(|n| n.can_teleport_to).unwrap_or(false) {
-                self.push_hint(&format!("传送到该 NPC 需要 {} 金币（暂未开放）", self.big_map_teleport_cost));
-            } else {
+            let Some(npc) = npcs.get(idx) else { return true };
+            if !npc.can_teleport_to {
                 self.push_hint("该 NPC 不支持传送");
+                return true;
             }
+            if self.big_map_target != self.game.map_index {
+                self.push_hint("传送到 NPC 只能在当前地图进行");
+                return true;
+            }
+            if self.game.gold < self.big_map_teleport_cost.max(0) as u32 {
+                self.push_hint("金币不足，无法传送到该 NPC");
+                return true;
+            }
+            let text = format!("传送到「{}」需要 {} 金币，是否继续？",
+                               format_npc_name(&npc.name), self.big_map_teleport_cost);
+            self.open_confirm(&text, ConfirmAction::TeleportToNpc(npc.object_id));
             return true;
         }
         let max_scroll = npcs.len().saturating_sub(18);
@@ -2692,7 +2989,13 @@ impl App {
                     if selected.is_some() { self.show_memo = true; }
                     else { self.push_hint("请先选择一位好友"); }
                 }
-                3 => self.push_hint("邮件系统暂未开放"),
+                3 => {
+                    if let Some(f) = selected {
+                        self.show_mail = true;
+                        let title = format!("给「{}」的邮件内容", f.name);
+                        self.open_input_box(&title, "", InputAction::MailBody(f.name));
+                    } else { self.push_hint("请先选择一位好友"); }
+                }
                 4 => {
                     if let Some(f) = selected {
                         if f.online {
@@ -2760,10 +3063,18 @@ impl App {
         for &(bx, kind) in &buttons {
             if !in_rect(ix, iy, dx + bx, dy + 164, 28, 25) { continue; }
             match kind {
-                0 => self.send(ClientMessage::MarriageRequest),
+                0 => self.open_input_box("请输入求婚对象名称", "", InputAction::MarriageRequest),
                 1 => self.send(ClientMessage::ChangeMarriage),
                 2 => self.open_confirm("确定要申请离婚吗？", ConfirmAction::Divorce),
-                3 => self.push_hint("邮件系统暂未开放"),
+                3 => {
+                    self.show_mail = true;
+                    if !self.lover_name.is_empty() {
+                        let title = format!("给「{}」的邮件内容", self.lover_name);
+                        self.open_input_box(&title, "", InputAction::MailBody(self.lover_name.clone()));
+                    } else {
+                        self.push_hint("当前没有配偶，已打开邮箱");
+                    }
+                }
                 4 => {
                     if !self.lover_name.is_empty() {
                         self.chat_input = format!("/{} ", self.lover_name);
@@ -2821,7 +3132,7 @@ pub(crate) fn format_unix_date(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustcrystal_common::protocol::{GuildMemberView, MapNpcView, WorldMapSetupView};
+    use rustcrystal_common::protocol::{GuildMemberView, MapNpcView, WorldMapIconView, WorldMapSetupView};
 
     #[test]
     fn main_and_chat_layout_matches_crystal_1024x768() {
@@ -3303,15 +3614,25 @@ mod tests {
             title: "比奇省".into(), width: 600, height: 400, big_map: 1,
             movements: Vec::new(), npcs,
         });
+        app.world_map_icons = vec![WorldMapIconView {
+            image_index: 0, title: "盟重省".into(), map_index: 3,
+        }];
         app.toggle_panel("bigmap");
         assert!(app.show_big_map);
         let (dx, dy) = bigmap_origin();
         assert!(app.mouse_over_ui(dx + 100, dy + 100));
-        // 世界地图按钮与返回
+        // 世界地图按钮与返回：点图标切换地图，点空白处返回大地图
+        app.game_click_btn((dx + 250 + 5) as f32, (dy + 467 + 5) as f32, 0, false);
+        assert!(app.big_map_world);
+        app.game_click_btn((dx + 30 + 5) as f32, (dy + 60 + 5) as f32, 0, false);
+        assert!(!app.big_map_world);
+        assert_eq!(app.big_map_target, 3);
         app.game_click_btn((dx + 250 + 5) as f32, (dy + 467 + 5) as f32, 0, false);
         assert!(app.big_map_world);
         app.game_click_btn((dx + 300) as f32, (dy + 200) as f32, 0, false);
         assert!(!app.big_map_world);
+        // 恢复查看当前地图的 NPC 数据
+        app.big_map_target = 0;
         // NPC 行点击选中/取消，滚动按钮与滚轮
         app.game_click_btn((dx + 600) as f32, (dy + 55) as f32, 0, false);
         assert_eq!(app.big_map_selected, Some(0));
@@ -3547,6 +3868,105 @@ mod tests {
             setup: WorldMapSetupView::default(), teleport_to_npc_cost: 1000,
         }));
         assert_eq!(app.big_map_teleport_cost, 1000);
+    }
+
+    #[test]
+    fn mail_messages_and_letter_clicks_drive_compose_read_and_confirm() {
+        let mut app = panel_app();
+        app.handle_event(Ok(ServerMessage::MailCost { cost: 100 }));
+        assert_eq!(app.mail_cost, 100);
+        let mail = MailView {
+            mail_id: 9, sender_name: "老王".into(), message: "你好".into(),
+            opened: false, locked: false, can_reply: true, collected: false,
+            date_sent: 0, gold: 50, items: Vec::new(),
+        };
+        app.handle_event(Ok(ServerMessage::ReceiveMail { mails: vec![mail.clone()] }));
+        assert_eq!(app.mails.len(), 1);
+        app.toggle_panel("mail");
+        assert!(app.show_mail);
+        let (mx, my) = mail_origin();
+        // 选中列表第 0 封并点“查看”进入读信
+        app.game_click_btn((mx + 100) as f32, (my + 56 + 10) as f32, 0, false);
+        assert_eq!(app.mail_selected, Some(9));
+        app.game_click_btn((mx + 129 + 5) as f32, (my + 414 + 5) as f32, 0, false);
+        assert_eq!(app.mail_read, Some(9));
+        assert!(!app.show_mail_compose);
+        // 读信窗口点“领取”弹出确认框
+        let (lx, ly) = mail_letter_origin();
+        app.game_click_btn((lx + 30 + 5) as f32, (ly + 265 + 5) as f32, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::CollectParcel(9))));
+        app.confirm_message_box(true);
+        assert!(app.confirm_box.is_none());
+        // 收到 MailSendRequest 弹出收件人输入框，填写后进入撰写正文
+        app.handle_event(Ok(ServerMessage::MailSendRequest));
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action),
+                         Some(InputAction::MailRecipient)));
+        app.input_box.as_mut().unwrap().value = "收件人".into();
+        app.confirm_input_box();
+        assert_eq!(app.mail_compose_to, "收件人");
+        assert!(app.show_mail_compose);
+        app.open_input_box("请输入邮件内容", "正文", InputAction::MailBody("收件人".into()));
+        app.confirm_input_box();
+        assert_eq!(app.mail_compose_text, "正文");
+        // 发送结果回包清理撰写状态
+        app.handle_event(Ok(ServerMessage::MailSent { result: 0 }));
+        assert!(!app.show_mail_compose);
+        assert!(app.mail_compose_text.is_empty());
+        // 锁定邮件后删除按钮提示，未锁定时弹确认框
+        app.mail_read = None;
+        app.mail_selected = Some(9);
+        let mut locked = mail.clone();
+        locked.locked = true;
+        app.mails = vec![locked];
+        app.game_click_btn((mx + 156 + 5) as f32, (my + 414 + 5) as f32, 0, false);
+        assert!(app.confirm_box.is_none(), "锁定邮件不可删除");
+        app.mails = vec![mail];
+        app.game_click_btn((mx + 156 + 5) as f32, (my + 414 + 5) as f32, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::DeleteMail(9))));
+    }
+
+    #[test]
+    fn marriage_mentor_invites_and_teleport_confirm_use_yes_no_boxes() {
+        let mut app = panel_app();
+        app.handle_event(Ok(ServerMessage::MarriageRequest { name: "心上人".into() }));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::MarriageInvite)));
+        app.confirm_message_box(true);
+        assert!(app.confirm_box.is_none());
+        app.handle_event(Ok(ServerMessage::DivorceRequest { name: "心上人".into() }));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::DivorceInvite)));
+        app.confirm_message_box(false);
+        assert!(app.confirm_box.is_none());
+        app.handle_event(Ok(ServerMessage::MentorRequest { name: "小徒弟".into(), level: 12 }));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::MentorInvite)));
+        app.confirm_message_box(true);
+        assert!(app.confirm_box.is_none());
+        // 大地图传送按钮：未选 NPC 提示，选中可传送 NPC 后弹确认框
+        app.game.big_map = 1;
+        app.big_map_target = 0;
+        app.game.gold = 5000;
+        app.big_map_teleport_cost = 1000;
+        app.big_map_records.insert(0, MapRecordView {
+            title: "比奇省".into(), width: 600, height: 400, big_map: 1,
+            movements: Vec::new(),
+            npcs: vec![MapNpcView {
+                index: 0, name: "传送员".into(), x: 10, y: 10,
+                can_teleport_to: true, ..Default::default()
+            }],
+        });
+        app.toggle_panel("bigmap");
+        let (dx, dy) = bigmap_origin();
+        app.game_click_btn((dx + 638 + 5) as f32, (dy + 432 + 5) as f32, 0, false);
+        assert!(app.confirm_box.is_none());
+        app.game_click_btn((dx + 600) as f32, (dy + 55) as f32, 0, false);
+        assert_eq!(app.big_map_selected, Some(0));
+        app.game_click_btn((dx + 638 + 5) as f32, (dy + 432 + 5) as f32, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::TeleportToNpc(0))));
     }
 
 }

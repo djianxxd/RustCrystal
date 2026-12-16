@@ -42,6 +42,11 @@ pub mod ids {
         pub const ADD_MENTOR: i16 = 92;
         pub const ALLOW_MENTOR: i16 = 94;
         pub const CANCEL_MENTOR: i16 = 95;
+        /// 大地图传送到 NPC（C# 包号 40）。
+        pub const TELEPORT_TO_NPC: i16 = 40;
+        /// 婚姻/师徒应答（C# 包号 87..95）。
+        pub const DIVORCE_REPLY: i16 = 91;
+        pub const MENTOR_REPLY: i16 = 93;
         /// 大地图与地图搜索（C# 包号 36 / 41）。
         pub const REQUEST_MAP_INFO: i16 = 36;
         pub const SEARCH_MAP: i16 = 41;
@@ -49,6 +54,13 @@ pub mod ids {
         pub const EDIT_GUILD_NOTICE: i16 = 80;
         pub const GUILD_NAME_RETURN: i16 = 82;
         pub const REQUEST_GUILD_INFO: i16 = 83;
+        /// 邮件（C# 包号 117..123）。
+        pub const SEND_MAIL: i16 = 117;
+        pub const READ_MAIL: i16 = 118;
+        pub const COLLECT_PARCEL: i16 = 119;
+        pub const DELETE_MAIL: i16 = 120;
+        pub const LOCK_MAIL: i16 = 121;
+        pub const MAIL_COST: i16 = 123;
         /// 好友（C# 包号 127..130）。
         pub const ADD_FRIEND: i16 = 127;
         pub const REMOVE_FRIEND: i16 = 128;
@@ -126,6 +138,16 @@ pub mod ids {
         pub const FRIEND_UPDATE: i16 = 245;
         pub const LOVER_UPDATE: i16 = 246;
         pub const MENTOR_UPDATE: i16 = 247;
+        /// 婚姻 / 师徒邀请请求（C# 包号 189..191）。
+        pub const MARRIAGE_REQUEST: i16 = 189;
+        pub const DIVORCE_REQUEST: i16 = 190;
+        pub const MENTOR_REQUEST: i16 = 191;
+        /// 邮件（C# 包号 231..236）。
+        pub const RECEIVE_MAIL: i16 = 231;
+        pub const MAIL_SEND_REQUEST: i16 = 233;
+        pub const MAIL_SENT: i16 = 234;
+        pub const PARCEL_COLLECTED: i16 = 235;
+        pub const MAIL_COST: i16 = 236;
     }
 }
 
@@ -859,6 +881,66 @@ impl GuildRankView {
     }
 }
 
+/// 一封邮件（对应 C# `ClientMail` / `S.ReceiveMail`）。
+#[derive(Clone, Debug, Default)]
+pub struct MailView {
+    pub mail_id: u64,
+    pub sender_name: String,
+    pub message: String,
+    pub opened: bool,
+    pub locked: bool,
+    pub can_reply: bool,
+    pub collected: bool,
+    /// .NET `DateTime.ToBinary()` 值；本实现按 Unix 秒下发，仅用于展示。
+    pub date_sent: i64,
+    pub gold: u32,
+    pub items: Vec<UserItemView>,
+}
+
+impl MailView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.u64(self.mail_id);
+        w.string(&self.sender_name);
+        w.string(&self.message);
+        w.bool(self.opened);
+        w.bool(self.locked);
+        w.bool(self.can_reply);
+        w.bool(self.collected);
+        w.i64(self.date_sent);
+        w.u32(self.gold);
+        w.i32(self.items.len() as i32);
+        for item in &self.items {
+            w.bytes(&item.encode());
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        let mail_id = r.u64()?;
+        let sender_name = r.string()?;
+        let message = r.string()?;
+        let opened = r.bool()?;
+        let locked = r.bool()?;
+        let can_reply = r.bool()?;
+        let collected = r.bool()?;
+        let date_sent = r.i64()?;
+        let gold = r.u32()?;
+        let count = r.i32()?;
+        if !(0..=64).contains(&count) {
+            return Err("邮件物品数量非法".into());
+        }
+        let mut items = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            items.push(UserItemView::decode(r)?);
+        }
+        Ok(Self {
+            mail_id, sender_name, message, opened, locked, can_reply, collected,
+            date_sent, gold, items,
+        })
+    }
+}
+
 /// 客户端 -> 服务端。
 #[derive(Clone, Debug)]
 pub enum ClientMessage {
@@ -934,11 +1016,14 @@ pub enum ClientMessage {
     AddMember { name: String },
     DelMember { name: String },
     GroupInvite { accept: bool },
-    MarriageRequest,
+    /// 纵切扩展：原 C# 为空包（由当前选中目标决定），这里带上对方角色名。
+    MarriageRequest { name: String },
     MarriageReply { accept: bool },
+    DivorceReply { accept: bool },
     ChangeMarriage,
     DivorceRequest,
     AddMentor { name: String },
+    MentorReply { accept: bool },
     AllowMentor,
     CancelMentor,
     AddFriend { name: String, blocked: bool },
@@ -951,6 +1036,15 @@ pub enum ClientMessage {
     RequestGuildInfo { kind: u8 },
     GuildNameReturn { name: String },
     EditGuildNotice { notice: Vec<String> },
+    // ---- 大地图传送与邮件 ----
+    TeleportToNpc { object_id: u32 },
+    /// `items_idx` 固定 5 项（对应 C# `ulong[] ItemsIdx`）。
+    SendMail { name: String, message: String, gold: u32, items_idx: Vec<u64>, stamped: bool },
+    ReadMail { mail_id: u64 },
+    CollectParcel { mail_id: u64 },
+    DeleteMail { mail_id: u64 },
+    LockMail { mail_id: u64, lock: bool },
+    MailCost { gold: u32, items_idx: Vec<u64>, stamped: bool },
 }
 
 /// 服务端 -> 客户端。
@@ -1034,6 +1128,16 @@ pub enum ServerMessage {
     GuildNoticeChange { notice: Vec<String> },
     GuildMemberChange { name: String, rank_index: u8, status: u8, ranks: Vec<GuildRankView> },
     GuildStatus(GuildStatusView),
+    // ---- 婚姻 / 师徒邀请 ----
+    MarriageRequest { name: String },
+    DivorceRequest { name: String },
+    MentorRequest { name: String, level: u16 },
+    // ---- 邮件 ----
+    ReceiveMail { mails: Vec<MailView> },
+    MailSendRequest,
+    MailSent { result: u8 },
+    ParcelCollected { result: u8 },
+    MailCost { cost: u32 },
 }
 
 pub struct PacketWriter {
@@ -1293,8 +1397,10 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::ADD_MEMBER => ClientMessage::AddMember { name: r.string()? },
         ids::c::DEL_MEMBER => ClientMessage::DelMember { name: r.string()? },
         ids::c::GROUP_INVITE => ClientMessage::GroupInvite { accept: r.bool()? },
-        ids::c::MARRIAGE_REQUEST => ClientMessage::MarriageRequest,
+        ids::c::MARRIAGE_REQUEST => ClientMessage::MarriageRequest { name: r.string()? },
         ids::c::MARRIAGE_REPLY => ClientMessage::MarriageReply { accept: r.bool()? },
+        ids::c::DIVORCE_REPLY => ClientMessage::DivorceReply { accept: r.bool()? },
+        ids::c::MENTOR_REPLY => ClientMessage::MentorReply { accept: r.bool()? },
         ids::c::CHANGE_MARRIAGE => ClientMessage::ChangeMarriage,
         ids::c::DIVORCE_REQUEST => ClientMessage::DivorceRequest,
         ids::c::ADD_MENTOR => ClientMessage::AddMentor { name: r.string()? },
@@ -1324,6 +1430,25 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
                 notice.push(r.string()?);
             }
             ClientMessage::EditGuildNotice { notice }
+        }
+        ids::c::TELEPORT_TO_NPC => ClientMessage::TeleportToNpc { object_id: r.u32()? },
+        ids::c::SEND_MAIL => {
+            let name = r.string()?;
+            let message = r.string()?;
+            let gold = r.u32()?;
+            let mut items_idx = Vec::with_capacity(5);
+            for _ in 0..5 { items_idx.push(r.u64()?); }
+            ClientMessage::SendMail { name, message, gold, items_idx, stamped: r.bool()? }
+        }
+        ids::c::READ_MAIL => ClientMessage::ReadMail { mail_id: r.u64()? },
+        ids::c::COLLECT_PARCEL => ClientMessage::CollectParcel { mail_id: r.u64()? },
+        ids::c::DELETE_MAIL => ClientMessage::DeleteMail { mail_id: r.u64()? },
+        ids::c::LOCK_MAIL => ClientMessage::LockMail { mail_id: r.u64()?, lock: r.bool()? },
+        ids::c::MAIL_COST => {
+            let gold = r.u32()?;
+            let mut items_idx = Vec::with_capacity(5);
+            for _ in 0..5 { items_idx.push(r.u64()?); }
+            ClientMessage::MailCost { gold, items_idx, stamped: r.bool()? }
         }
         _ => return Ok(None),
     };
@@ -1736,6 +1861,25 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             ServerMessage::GuildMemberChange { name, rank_index, status, ranks }
         }
         ids::s::GUILD_STATUS => ServerMessage::GuildStatus(GuildStatusView::decode(&mut r)?),
+        ids::s::MARRIAGE_REQUEST => ServerMessage::MarriageRequest { name: r.string()? },
+        ids::s::DIVORCE_REQUEST => ServerMessage::DivorceRequest { name: r.string()? },
+        ids::s::MENTOR_REQUEST => ServerMessage::MentorRequest {
+            name: r.string()?,
+            level: r.u16()?,
+        },
+        ids::s::RECEIVE_MAIL => {
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("邮件数量非法".into());
+            }
+            let mut mails = Vec::with_capacity(count as usize);
+            for _ in 0..count { mails.push(MailView::decode(&mut r)?); }
+            ServerMessage::ReceiveMail { mails }
+        }
+        ids::s::MAIL_SEND_REQUEST => ServerMessage::MailSendRequest,
+        ids::s::MAIL_SENT => ServerMessage::MailSent { result: r.u8()? },
+        ids::s::PARCEL_COLLECTED => ServerMessage::ParcelCollected { result: r.u8()? },
+        ids::s::MAIL_COST => ServerMessage::MailCost { cost: r.u32()? },
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2226,6 +2370,43 @@ impl ServerMessage {
             ServerMessage::GuildStatus(status) => {
                 framed(ids::s::GUILD_STATUS, status.encode())
             }
+            ServerMessage::MarriageRequest { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::MARRIAGE_REQUEST, w.into_inner())
+            }
+            ServerMessage::DivorceRequest { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::DIVORCE_REQUEST, w.into_inner())
+            }
+            ServerMessage::MentorRequest { name, level } => {
+                let mut w = PacketWriter::new();
+                w.string(name); w.u16(*level);
+                framed(ids::s::MENTOR_REQUEST, w.into_inner())
+            }
+            ServerMessage::ReceiveMail { mails } => {
+                let mut w = PacketWriter::new();
+                w.i32(mails.len() as i32);
+                for mail in mails { w.bytes(&mail.encode()); }
+                framed(ids::s::RECEIVE_MAIL, w.into_inner())
+            }
+            ServerMessage::MailSendRequest => framed(ids::s::MAIL_SEND_REQUEST, Vec::new()),
+            ServerMessage::MailSent { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::MAIL_SENT, w.into_inner())
+            }
+            ServerMessage::ParcelCollected { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::PARCEL_COLLECTED, w.into_inner())
+            }
+            ServerMessage::MailCost { cost } => {
+                let mut w = PacketWriter::new();
+                w.u32(*cost);
+                framed(ids::s::MAIL_COST, w.into_inner())
+            }
         }
     }
 }
@@ -2364,7 +2545,11 @@ impl ClientMessage {
                 w.bool(*accept);
                 framed(ids::c::GROUP_INVITE, w.into_inner())
             }
-            ClientMessage::MarriageRequest => framed(ids::c::MARRIAGE_REQUEST, Vec::new()),
+            ClientMessage::MarriageRequest { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::c::MARRIAGE_REQUEST, w.into_inner())
+            }
             ClientMessage::MarriageReply { accept } => {
                 let mut w = PacketWriter::new();
                 w.bool(*accept);
@@ -2372,10 +2557,20 @@ impl ClientMessage {
             }
             ClientMessage::ChangeMarriage => framed(ids::c::CHANGE_MARRIAGE, Vec::new()),
             ClientMessage::DivorceRequest => framed(ids::c::DIVORCE_REQUEST, Vec::new()),
+            ClientMessage::DivorceReply { accept } => {
+                let mut w = PacketWriter::new();
+                w.bool(*accept);
+                framed(ids::c::DIVORCE_REPLY, w.into_inner())
+            }
             ClientMessage::AddMentor { name } => {
                 let mut w = PacketWriter::new();
                 w.string(name);
                 framed(ids::c::ADD_MENTOR, w.into_inner())
+            }
+            ClientMessage::MentorReply { accept } => {
+                let mut w = PacketWriter::new();
+                w.bool(*accept);
+                framed(ids::c::MENTOR_REPLY, w.into_inner())
             }
             ClientMessage::AllowMentor => framed(ids::c::ALLOW_MENTOR, Vec::new()),
             ClientMessage::CancelMentor => framed(ids::c::CANCEL_MENTOR, Vec::new()),
@@ -2424,6 +2619,45 @@ impl ClientMessage {
                     w.string(line);
                 }
                 framed(ids::c::EDIT_GUILD_NOTICE, w.into_inner())
+            }
+            ClientMessage::TeleportToNpc { object_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                framed(ids::c::TELEPORT_TO_NPC, w.into_inner())
+            }
+            ClientMessage::SendMail { name, message, gold, items_idx, stamped } => {
+                let mut w = PacketWriter::new();
+                w.string(name); w.string(message); w.u32(*gold);
+                for i in 0..5 { w.u64(items_idx.get(i).copied().unwrap_or(0)); }
+                w.bool(*stamped);
+                framed(ids::c::SEND_MAIL, w.into_inner())
+            }
+            ClientMessage::ReadMail { mail_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*mail_id);
+                framed(ids::c::READ_MAIL, w.into_inner())
+            }
+            ClientMessage::CollectParcel { mail_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*mail_id);
+                framed(ids::c::COLLECT_PARCEL, w.into_inner())
+            }
+            ClientMessage::DeleteMail { mail_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*mail_id);
+                framed(ids::c::DELETE_MAIL, w.into_inner())
+            }
+            ClientMessage::LockMail { mail_id, lock } => {
+                let mut w = PacketWriter::new();
+                w.u64(*mail_id); w.bool(*lock);
+                framed(ids::c::LOCK_MAIL, w.into_inner())
+            }
+            ClientMessage::MailCost { gold, items_idx, stamped } => {
+                let mut w = PacketWriter::new();
+                w.u32(*gold);
+                for i in 0..5 { w.u64(items_idx.get(i).copied().unwrap_or(0)); }
+                w.bool(*stamped);
+                framed(ids::c::MAIL_COST, w.into_inner())
             }
         }
     }
@@ -2739,7 +2973,7 @@ mod tests {
             ClientMessage::AddMember { name: "队友甲".into() },
             ClientMessage::DelMember { name: "队友乙".into() },
             ClientMessage::GroupInvite { accept: true },
-            ClientMessage::MarriageRequest,
+            ClientMessage::MarriageRequest { name: "心上人".into() },
             ClientMessage::MarriageReply { accept: false },
             ClientMessage::ChangeMarriage,
             ClientMessage::DivorceRequest,
@@ -2756,6 +2990,16 @@ mod tests {
             ClientMessage::RequestGuildInfo { kind: 0 },
             ClientMessage::GuildNameReturn { name: "天下会".into() },
             ClientMessage::EditGuildNotice { notice: vec!["一行".into(), "二行".into()] },
+            ClientMessage::DivorceReply { accept: true },
+            ClientMessage::MentorReply { accept: false },
+            ClientMessage::TeleportToNpc { object_id: 77 },
+            ClientMessage::SendMail { name: "好友A".into(), message: "你好".into(),
+                                      gold: 100, items_idx: vec![1, 0, 0, 0, 0], stamped: true },
+            ClientMessage::ReadMail { mail_id: 9 },
+            ClientMessage::CollectParcel { mail_id: 9 },
+            ClientMessage::DeleteMail { mail_id: 8 },
+            ClientMessage::LockMail { mail_id: 7, lock: true },
+            ClientMessage::MailCost { gold: 0, items_idx: vec![0; 5], stamped: false },
         ];
         for case in cases {
             let expected = format!("{case:?}");
@@ -2785,6 +3029,13 @@ mod tests {
             ServerMessage::SearchMapResult { map_index: 3, npc_index: 42 },
             ServerMessage::GuildNameRequest,
             ServerMessage::GuildNoticeChange { notice: vec!["公告一".into(), "公告二".into()] },
+            ServerMessage::MarriageRequest { name: "求婚者".into() },
+            ServerMessage::DivorceRequest { name: "伴侣".into() },
+            ServerMessage::MentorRequest { name: "徒弟".into(), level: 22 },
+            ServerMessage::MailSendRequest,
+            ServerMessage::MailSent { result: 0 },
+            ServerMessage::ParcelCollected { result: 1 },
+            ServerMessage::MailCost { cost: 1000 },
         ];
         for case in cases {
             let expected = format!("{case:?}");
@@ -2835,6 +3086,29 @@ mod tests {
             buff_count: 0, my_options: 255, my_rank_id: 0,
         };
         let message = ServerMessage::GuildStatus(status);
+        let expected = format!("{message:?}");
+        assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
+    }
+
+    #[test]
+    fn mail_view_packet_roundtrip() {
+        let mail = MailView {
+            mail_id: 42,
+            sender_name: "好友A".into(),
+            message: "送你一把武器".into(),
+            opened: false,
+            locked: false,
+            can_reply: true,
+            collected: false,
+            date_sent: 1_700_000_000,
+            gold: 500,
+            items: vec![UserItemView {
+                unique_id: 3, item_index: 5, name: "木剑".into(), image: 1,
+                count: 1, current_dura: 100, max_dura: 100, grade: 1,
+                shape: 2, effect: 0,
+            }],
+        };
+        let message = ServerMessage::ReceiveMail { mails: vec![mail] };
         let expected = format!("{message:?}");
         assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
     }

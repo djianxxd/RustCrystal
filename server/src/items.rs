@@ -1133,6 +1133,8 @@ mod tests {
             index: 1, name: "外观测试".into(), gender: 1, class_id: 0, level: 20,
             x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
             inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
+            lover_index: 0, lover_date: 0, mentor_index: 0, mentee_exp: 0,
+            allow_marriage: true, allow_mentor: true,
         }
     }
 
