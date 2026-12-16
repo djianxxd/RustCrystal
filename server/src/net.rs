@@ -204,6 +204,7 @@ fn serve_client(
             divorce_invite: None,
             mentor_invite: None,
             world_map_setup_sent: false,
+            next_teleport_at: None,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -540,6 +541,9 @@ fn handle(
         ClientMessage::TeleportToNpc { object_id } => {
             crate::mapinfo::teleport_to_npc(state, logs, maps.clone(), session_id, object_id);
         }
+        ClientMessage::TeleportTo { x, y } => {
+            crate::mapinfo::teleport_to(state, logs, maps.clone(), session_id, x, y);
+        }
         ClientMessage::RequestMapInfo { map_index } => {
             crate::mapinfo::request(state, session_id, map_index, maps);
         }
@@ -589,6 +593,7 @@ fn enter_game(
             session.divorce_invite = None;
             session.mentor_invite = None;
             session.world_map_setup_sent = false;
+            session.next_teleport_at = None;
         }
         (character, guard.sessions.get(&session_id).unwrap().object_id,
          guard.maps_dir.clone(), derived.max_experience, start_hp, start_mp)
@@ -1980,6 +1985,46 @@ mod tests {
         peer.send(ClientMessage::TeleportToNpc { object_id: 999999 });
         let chat = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
         assert!(matches!(chat, ServerMessage::Chat { ref message, .. } if message.contains("找不到")));
+
+        // 坐标传送：未佩戴传送戒指时提示；佩戴后可传送到可走格
+        peer.send(ClientMessage::TeleportTo { x: 300, y: 300 });
+        let chat = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(chat, ServerMessage::Chat { ref message, .. } if message.contains("传送戒指")));
+        {
+            let mut guard = state.lock().unwrap();
+            let ring = guard.entities.item_by_name.get("传送戒指").copied();
+            let account_name = guard.accounts.keys()
+                .find(|name| guard.accounts.get(*name)
+                    .map(|a| a.characters.iter().any(|c| c.index == index)).unwrap_or(false))
+                .cloned();
+            if let (Some(account_name), Some(item_index)) = (account_name, ring) {
+                let item = guard.make_item(item_index, 1);
+                if let (Some(item), Some(character)) = (item, guard.accounts.get_mut(&account_name)
+                    .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)))
+                {
+                    if character.equipment.len() <= 7 { character.equipment.resize(8, None); }
+                    character.equipment[7] = Some(item);
+                }
+            }
+        }
+        // 选一个明确可走的格子作为目标
+        let target = {
+            let guard = state.lock().unwrap();
+            let grid = guard.grid.as_ref().unwrap();
+            let mut found = None;
+            'outer: for y in 0..grid.height as i32 {
+                for x in 0..grid.width as i32 {
+                    if grid.is_walkable(x, y) && (x, y) != (288, 616) {
+                        found = Some((x, y));
+                        break 'outer;
+                    }
+                }
+            }
+            found.unwrap()
+        };
+        peer.send(ClientMessage::TeleportTo { x: target.0, y: target.1 });
+        let loc = peer.recv_where(|m| matches!(m, ServerMessage::UserLocation { .. }));
+        assert!(matches!(loc, ServerMessage::UserLocation { x, y, .. } if (x, y) == target));
     }
 
 }

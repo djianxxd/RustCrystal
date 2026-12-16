@@ -178,6 +178,8 @@ pub struct Session {
     pub mentor_invite: Option<u64>,
     /// 本次会话是否已经下发过 `S.WorldMapSetupInfo`（原版 `Connection.WorldMapSetupSent`）。
     pub world_map_setup_sent: bool,
+    /// 坐标传送冷却（原版 `PlayerObject._nextTeleportTime`，1 秒）。
+    pub next_teleport_at: Option<Instant>,
     pub tx: Sender<Vec<u8>>,
 }
 

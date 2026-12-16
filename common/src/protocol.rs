@@ -50,6 +50,8 @@ pub mod ids {
         /// 大地图与地图搜索（C# 包号 36 / 41）。
         pub const REQUEST_MAP_INFO: i16 = 36;
         pub const SEARCH_MAP: i16 = 41;
+        /// 大地图右键坐标传送（C# 包号 156，`C.TeleportTo`）。
+        pub const TELEPORT_TO: i16 = 156;
         /// 行会（C# 包号 80..83）。
         pub const EDIT_GUILD_NOTICE: i16 = 80;
         pub const GUILD_NAME_RETURN: i16 = 82;
@@ -1038,6 +1040,8 @@ pub enum ClientMessage {
     EditGuildNotice { notice: Vec<String> },
     // ---- 大地图传送与邮件 ----
     TeleportToNpc { object_id: u32 },
+    /// 大地图右键坐标传送（需传送戒指，服务端校验可走格）。
+    TeleportTo { x: i32, y: i32 },
     /// `items_idx` 固定 5 项（对应 C# `ulong[] ItemsIdx`）。
     SendMail { name: String, message: String, gold: u32, items_idx: Vec<u64>, stamped: bool },
     ReadMail { mail_id: u64 },
@@ -1432,6 +1436,7 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             ClientMessage::EditGuildNotice { notice }
         }
         ids::c::TELEPORT_TO_NPC => ClientMessage::TeleportToNpc { object_id: r.u32()? },
+        ids::c::TELEPORT_TO => ClientMessage::TeleportTo { x: r.i32()?, y: r.i32()? },
         ids::c::SEND_MAIL => {
             let name = r.string()?;
             let message = r.string()?;
@@ -2625,6 +2630,11 @@ impl ClientMessage {
                 w.u32(*object_id);
                 framed(ids::c::TELEPORT_TO_NPC, w.into_inner())
             }
+            ClientMessage::TeleportTo { x, y } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y);
+                framed(ids::c::TELEPORT_TO, w.into_inner())
+            }
             ClientMessage::SendMail { name, message, gold, items_idx, stamped } => {
                 let mut w = PacketWriter::new();
                 w.string(name); w.string(message); w.u32(*gold);
@@ -2993,6 +3003,7 @@ mod tests {
             ClientMessage::DivorceReply { accept: true },
             ClientMessage::MentorReply { accept: false },
             ClientMessage::TeleportToNpc { object_id: 77 },
+            ClientMessage::TeleportTo { x: 288, y: 616 },
             ClientMessage::SendMail { name: "好友A".into(), message: "你好".into(),
                                       gold: 100, items_idx: vec![1, 0, 0, 0, 0], stamped: true },
             ClientMessage::ReadMail { mail_id: 9 },

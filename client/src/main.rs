@@ -358,6 +358,8 @@ pub(crate) enum ConfirmAction {
     GroupInvite(bool),
     /// 大地图传送到 NPC（携带 NPC 的 object_id）。
     TeleportToNpc(u32),
+    /// 大地图右键坐标传送确认（对应 C# `C.TeleportTo`）。
+    TeleportToCoord(i32, i32),
     MarriageInvite,
     DivorceInvite,
     MentorInvite,
@@ -463,6 +465,8 @@ struct App {
     right_ui_block: bool,
     /// 下一次可发送 Walk/Run 的最早时间（按 600ms 单步节奏节流）。
     next_move_at: Instant,
+    /// 自动寻路队列（原版 `MapControl.CurrentPath`）：逐格发 Walk/Run，同时用于大地图路径预览。
+    auto_path: Vec<(i32, i32)>,
     quit_requested: bool,
     login_frame: usize,
     login_frame_at: Instant,
@@ -568,6 +572,7 @@ impl App {
             mouse_left: false, mouse_right: false,
             left_ui_block: false, right_ui_block: false,
             next_move_at: Instant::now(),
+            auto_path: Vec::new(),
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
             select_frame: 0, select_frame_at: Instant::now(),
@@ -599,6 +604,7 @@ impl App {
     }
 
     fn apply_map_info(&mut self, info: &MapInfoPacket, x: i32, y: i32, direction: u8) {
+        self.auto_path.clear();
         self.game.monsters.clear();
         self.game.npcs.clear();
         self.game.corpses.clear();
@@ -1203,6 +1209,36 @@ impl App {
         self.confirm_box = Some(ConfirmState { text: text.to_string(), action });
     }
 
+    /// 大地图左键：本地 A* 寻路（原版 `MapControl.CurrentPath`/`AutoPath`）。
+    /// 返回是否成功找到路径；目标是当前地图的可走格时才启动。
+    pub(crate) fn start_auto_path(&mut self, x: i32, y: i32) -> bool {
+        if self.big_map_target > 0 && self.big_map_target != self.game.map_index {
+            self.game.push_chat("只能在当前地图自动寻路".into(), 3);
+            return false;
+        }
+        let Some(grid) = self.game.grid.clone() else {
+            self.game.push_chat("当前地图没有寻路数据".into(), 3);
+            return false;
+        };
+        match find_path(&grid, (self.game.x, self.game.y), (x, y)) {
+            Some(path) => {
+                self.auto_path = path;
+                self.next_move_at = Instant::now();
+                if self.auto_path.is_empty() {
+                    self.game.push_chat("已经在这里了".into(), 3);
+                } else {
+                    self.game.push_chat(format!("寻路到 [{x}, {y}]（{} 步）", self.auto_path.len()), 3);
+                }
+                !self.auto_path.is_empty()
+            }
+            None => {
+                self.auto_path.clear();
+                self.game.push_chat("找不到可通行的路径".into(), 3);
+                false
+            }
+        }
+    }
+
     /// 好友面板按当前页签过滤后的条目数（对应 C# `FriendDialog.MaxPage`）。
     pub(crate) fn friend_list(&self) -> Vec<FriendView> {
         self.friends.iter().filter(|f| f.blocked == self.friend_blacklist).cloned().collect()
@@ -1273,6 +1309,9 @@ impl App {
             }
             ConfirmAction::TeleportToNpc(object_id) => {
                 if yes { self.send(ClientMessage::TeleportToNpc { object_id }); }
+            }
+            ConfirmAction::TeleportToCoord(x, y) => {
+                if yes { self.send(ClientMessage::TeleportTo { x, y }); }
             }
             ConfirmAction::MarriageInvite => {
                 self.send(ClientMessage::MarriageReply { accept: yes });
@@ -1513,8 +1552,30 @@ impl App {
 
     /// 鼠标按住移动（原版 `GameScene.CheckInput`）：左键按住走 1 格、右键按住跑 2 格，
     /// 光标相对人物的 8 方向决定朝向；单步间隔 600ms 与行走/奔跑动画对齐。
+    /// 自动寻路（原版 `MapControl.AutoPath`）优先：逐格发 Walk，收到 UserLocation 后推进路径。
     fn update_mouse_movement(&mut self, now: Instant) {
         if self.screen != Screen::Game { return; }
+        if !self.auto_path.is_empty() {
+            // 服务端确认的位置已走到队首则出队；手动按住鼠标会中断寻路。
+            let reached = self.auto_path.first()
+                .map(|&(x, y)| (self.game.x, self.game.y) == (x, y))
+                .unwrap_or(true);
+            if reached { self.auto_path.remove(0); }
+            if self.mouse_left && !self.left_ui_block || self.mouse_right && !self.right_ui_block {
+                self.auto_path.clear();
+            } else if !self.self_action_busy(now) && now >= self.next_move_at {
+                if let Some(&(tx, ty)) = self.auto_path.first() {
+                    if let Some(direction) = direction_from_cell_delta(tx - self.game.x, ty - self.game.y) {
+                        self.game.direction = direction;
+                        self.next_move_at = now + Duration::from_millis(MOVE_STEP_MS);
+                        self.send(ClientMessage::Walk { direction });
+                    } else {
+                        self.auto_path.clear();
+                    }
+                }
+            }
+            return;
+        }
         if self.focus == InputFocus::Chat || self.game.npc_dialog.is_some() { return; }
         if self.mouse_over_ui(self.mouse.0 as i32, self.mouse.1 as i32) { return; }
         let run = if self.mouse_right && !self.right_ui_block {
@@ -2716,6 +2777,65 @@ fn direction_from_cell_delta(dx: i32, dy: i32) -> Option<u8> {
     })
 }
 
+/// 8 方向 A* 寻路（对应 C# `PathFinder.FindPath`）：返回从起点下一步到终点的格子序列，
+/// 不含起点；对角线移动要求两个正交格都可走，避免斜穿墙角。不可达返回 `None`。
+pub(crate) fn find_path(grid: &MapGrid, start: (i32, i32), goal: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+    if !grid.in_bounds(goal.0, goal.1) || !grid.is_walkable(goal.0, goal.1) { return None; }
+    if start == goal { return Some(Vec::new()); }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Node { x: i32, y: i32, f: i32 }
+    impl Ord for Node {
+        fn cmp(&self, other: &Self) -> Ordering { other.f.cmp(&self.f) }
+    }
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    }
+    const DIRS: [(i32, i32); 8] = [
+        (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1),
+    ];
+    let heuristic = |x: i32, y: i32| -> i32 {
+        let dx = (x - goal.0).abs();
+        let dy = (y - goal.1).abs();
+        10 * dx.max(dy) + 4 * dx.min(dy)
+    };
+    let mut open = BinaryHeap::new();
+    let mut came_from: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+    let mut g_score: HashMap<(i32, i32), i32> = HashMap::new();
+    g_score.insert(start, 0);
+    open.push(Node { x: start.0, y: start.1, f: heuristic(start.0, start.1) });
+    while let Some(current) = open.pop() {
+        let cur = (current.x, current.y);
+        if cur == goal {
+            let mut path = Vec::new();
+            let mut node = goal;
+            while node != start {
+                path.push(node);
+                node = *came_from.get(&node)?;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        let cur_g = *g_score.get(&cur).unwrap_or(&i32::MAX);
+        for &(dx, dy) in &DIRS {
+            let (nx, ny) = (cur.0 + dx, cur.1 + dy);
+            if !grid.is_walkable(nx, ny) { continue; }
+            if dx != 0 && dy != 0
+                && (!grid.is_walkable(cur.0 + dx, cur.1) || !grid.is_walkable(cur.0, cur.1 + dy))
+            {
+                continue;
+            }
+            let tentative = cur_g + if dx != 0 && dy != 0 { 14 } else { 10 };
+            if tentative >= g_score.get(&(nx, ny)).copied().unwrap_or(i32::MAX) { continue; }
+            came_from.insert((nx, ny), cur);
+            g_score.insert((nx, ny), tentative);
+            open.push(Node { x: nx, y: ny, f: tentative + heuristic(nx, ny) });
+        }
+    }
+    None
+}
+
 /// 光标相对人物的 8 方向（对应 C# `GameScene.MouseDirection`）：
 /// 光标在人物 2 格范围内按所在格方向判定；更远则按相对人物屏幕中心的方位角 45° 分扇区。
 fn mouse_move_direction(mouse: (f32, f32)) -> Option<u8> {
@@ -3598,5 +3718,53 @@ mod tests {
             object_id: 9, x: 113, y: 110, direction: 2, kind: 0,
         }));
         assert!(app.game.others.get(&9).is_none());
+    }
+
+    fn open_grid(width: usize, height: usize) -> MapGrid {
+        MapGrid { width, height, walkable: vec![true; width * height], cells: Vec::new() }
+    }
+
+    #[test]
+    fn astar_finds_eight_direction_path_and_respects_walls() {
+        let grid = open_grid(10, 10);
+        // 直线：正交步长为 10，5 步到 (5,0)
+        let path = find_path(&grid, (0, 0), (5, 0)).unwrap();
+        assert_eq!(path.len(), 5);
+        assert_eq!(path.last(), Some(&(5, 0)));
+        // 对角线：3 步到 (3,3)
+        let path = find_path(&grid, (0, 0), (3, 3)).unwrap();
+        assert_eq!(path.len(), 3);
+        assert_eq!(path.last(), Some(&(3, 3)));
+        // 起点即终点返回空路径
+        assert_eq!(find_path(&grid, (2, 2), (2, 2)), Some(Vec::new()));
+        // 越界/目标不可走返回 None
+        assert_eq!(find_path(&grid, (0, 0), (10, 10)), None);
+        // 竖墙隔开时不可达
+        let mut walled = open_grid(10, 10);
+        for y in 0..10 { walled.walkable[y * 10 + 5] = false; }
+        assert_eq!(find_path(&walled, (0, 0), (9, 0)), None);
+        // 斜穿墙角被禁止：(0,0)->(1,1) 需 (1,0) 与 (0,1) 均可走
+        let mut corner = open_grid(3, 3);
+        corner.walkable[1] = false; // (1,0) 不可走
+        let path = find_path(&corner, (0, 0), (1, 1)).unwrap();
+        assert!(path.len() > 1, "不允许从 (0,0) 斜穿到 (1,1)");
+    }
+
+    #[test]
+    fn auto_path_consumes_waypoints_and_manual_input_clears_it() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.grid = Some(Arc::new(open_grid(20, 20)));
+        app.game.x = 0; app.game.y = 0;
+        app.start_auto_path(3, 0);
+        assert_eq!(app.auto_path.len(), 3);
+        // 收到位置回包推进：走到第 1 个点后出队
+        app.handle_event(Ok(ServerMessage::UserLocation { x: 1, y: 0, direction: 2 }));
+        app.update_mouse_movement(Instant::now() + Duration::from_millis(700));
+        assert_eq!(app.auto_path.first(), Some(&(2, 0)));
+        // 手动按住鼠标中断寻路
+        app.mouse_left = true;
+        app.update_mouse_movement(Instant::now() + Duration::from_millis(1400));
+        assert!(app.auto_path.is_empty());
     }
 }

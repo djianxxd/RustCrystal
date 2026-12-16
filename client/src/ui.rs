@@ -2254,6 +2254,11 @@ impl App {
             dot(self, canvas, p.x, p.y,
                 if teammate { Color::RGB(60, 140, 255) } else { Color::RGB(235, 235, 235) });
         }
+        // 自动寻路路径点（原版 `PathMarkers` / `MapControl.PathPreview`）。
+        let path = self.auto_path.clone();
+        for &(x, y) in &path {
+            dot(self, canvas, x, y, Color::RGB(255, 215, 0));
+        }
         dot(self, canvas, self.game.x, self.game.y, Color::RGB(60, 140, 255));
     }
 
@@ -2922,12 +2927,17 @@ impl App {
                 return true;
             }
         }
-        // 地图视口：左键寻路 / 右键传送到坐标（本客户端暂无寻路与传送协议，显示坐标提示）。
+        // 地图视口：左键本地 A* 自动寻路 / 右键传送戒指传送到坐标（原版 BigMapDialog.OnMouseClick）。
         if let Some((mx, my)) = self.big_map_coord(ix, iy) {
             if left {
-                self.push_hint(&format!("寻路目标坐标 [{mx}, {my}]（自动寻路暂未开放）"));
+                self.start_auto_path(mx, my);
             } else if right {
-                self.push_hint(&format!("传送到坐标 [{mx}, {my}] 暂未开放"));
+                if self.big_map_target > 0 && self.big_map_target != self.game.map_index {
+                    self.push_hint("只能在本张地图上点右键传送");
+                } else {
+                    let text = format!("传送到坐标 [{mx}, {my}]？（需要传送戒指）");
+                    self.open_confirm(&text, ConfirmAction::TeleportToCoord(mx, my));
+                }
             }
             return true;
         }
@@ -3925,6 +3935,43 @@ mod tests {
         app.game_click_btn((mx + 156 + 5) as f32, (my + 414 + 5) as f32, 0, false);
         assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
                          Some(ConfirmAction::DeleteMail(9))));
+    }
+
+    #[test]
+    fn bigmap_left_click_starts_path_and_right_click_confirms_coord_teleport() {
+        let mut app = panel_app();
+        app.game.grid = Some(Arc::new(rustcrystal_common::data::MapGrid {
+            width: 20, height: 20, walkable: vec![true; 400], cells: Vec::new(),
+        }));
+        app.game.x = 0; app.game.y = 0;
+        app.game.map_index = 0;
+        app.big_map_target = 0;
+        app.toggle_panel("bigmap");
+        let (dx, dy) = bigmap_origin();
+        // big_map_coord 把视口像素换算为地图格坐标；从视口左上点一个近格
+        let (vx, vy, _, _, _, _) = app.big_map_viewport();
+        let target = (3, 2);
+        let (mw, mh) = (app.game.map_width.max(1), app.game.map_height.max(1));
+        let (vw, vh) = {
+            let (_, _, w, h, _, _) = app.big_map_viewport();
+            (w, h)
+        };
+        let px = vx + target.0 as i32 * vw / mw;
+        let py = vy + target.1 as i32 * vh / mh;
+        let actual = app.big_map_coord(px, py).unwrap_or(target);
+        assert!(app.mouse_over_ui(dx + 100, dy + 100));
+        app.game_click_btn(px as f32, py as f32, 0, false);
+        assert!(!app.auto_path.is_empty());
+        assert_eq!(app.auto_path.last(), Some(&actual));
+        // 右键：当前地图弹坐标传送确认框
+        app.game_click_btn(px as f32, py as f32, 2, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::TeleportToCoord(x, y)) if (*x, *y) == actual));
+        // 查看其他地图时右键不弹确认框
+        app.big_map_target = 3;
+        app.confirm_box = None;
+        app.game_click_btn(px as f32, py as f32, 2, false);
+        assert!(app.confirm_box.is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::net::{send, send_now, SharedLog, SharedState};
 use crate::state::RuntimeState;
 use rustcrystal_common::data::MapInfoEntry;
+use std::time::{Duration, Instant};
 use rustcrystal_common::protocol::{
     MapNpcView, MapRecordView, ServerMessage, WorldMapIconView, WorldMapSetupView,
 };
@@ -161,6 +162,73 @@ pub fn teleport_to_npc(
         }
     }
     crate::net::push_log(logs, format!("[大地图] #{session_id} 花费 {TELEPORT_TO_NPC_COST} 传送到 NPC #{object_id}"));
+    crate::net::teleport_player(state, logs, maps, session_id, &map, x, y);
+}
+
+/// 传送戒指冷却（原版 `PlayerObject._nextTeleportTime`，1 秒）。
+pub const TELEPORT_COOLDOWN: Duration = Duration::from_millis(1000);
+
+/// 是否佩戴传送戒指（原版 `SpecialItemMode.Teleport`；本实现按装备名判定）。
+fn has_teleport_ring(guard: &RuntimeState, session_id: u64) -> bool {
+    let Some(account) = guard.sessions.get(&session_id).and_then(|s| s.account.clone()) else {
+        return false;
+    };
+    let Some(character) = guard.accounts.get(&account)
+        .and_then(|a| a.characters.iter().find(|c| Some(c.index) == guard.sessions.get(&session_id).and_then(|s| s.char_index))) else {
+        return false;
+    };
+    character.equipment.iter().flatten().any(|item| {
+        guard.entities.items.get(&item.item_index)
+            .map(|info| info.name.contains("传送") || info.name.contains("瞬间移动"))
+            .unwrap_or(false)
+    })
+}
+
+/// 处理 `C.TeleportTo`：大地图右键坐标传送（对应 C# `PlayerObject.TeleportTo`）。
+/// 校验传送戒指、冷却、当前地图范围内可走格，成功后换坐标（同图不换地图）。
+pub fn teleport_to(
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: Arc<Vec<MapInfoEntry>>,
+    session_id: u64,
+    x: i32,
+    y: i32,
+) {
+    let fail = |guard: &mut RuntimeState, text: &str| {
+        send_now(guard, session_id, ServerMessage::Chat {
+            message: text.into(), chat_type: 1,
+        });
+    };
+    let plan = {
+        let mut guard = state.lock().unwrap();
+        let Some(map) = guard.character_map(session_id) else { return };
+        guard.activate_world(&map);
+        if !has_teleport_ring(&guard, session_id) {
+            fail(&mut guard, "需要佩戴传送戒指才能传送。");
+            return;
+        }
+        if guard.sessions.get(&session_id)
+            .and_then(|s| s.next_teleport_at)
+            .map(|t| Instant::now() < t).unwrap_or(false)
+        {
+            fail(&mut guard, "传送冷却中，请稍候。");
+            return;
+        }
+        let Some(grid) = guard.grid.clone() else { return };
+        if !grid.in_bounds(x, y) {
+            return;
+        }
+        if !grid.is_walkable(x, y) {
+            fail(&mut guard, "该位置无法传送。");
+            return;
+        }
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.next_teleport_at = Some(Instant::now() + TELEPORT_COOLDOWN);
+        }
+        (map, x, y)
+    };
+    let (map, x, y) = plan;
+    crate::net::push_log(logs, format!("[传送] #{session_id} 使用传送戒指传送到 ({x}, {y})"));
     crate::net::teleport_player(state, logs, maps, session_id, &map, x, y);
 }
 
