@@ -11,8 +11,9 @@ use gfx::{Resources, FLOOR_ITEMS_LIB};
 use rustcrystal_common::data::MapGrid;
 use rustcrystal_common::library::LibFrame;
 use rustcrystal_common::protocol::{
-    self, CharacterStatsView, ClientMagicView, ClientMessage, MapInfoPacket, ObjectItemPacket,
-    SelectInfo, ServerMessage, UserItemView,
+    self, CharacterStatsView, ClientMagicView, ClientMessage, FriendView, GuildRankView,
+    GuildStatusView, MapInfoPacket, MapRecordView, ObjectItemPacket, SelectInfo, ServerMessage,
+    UserItemView,
 };
 use sdl3::event::Event;
 use sdl3::keyboard::{Keycode, Mod};
@@ -185,6 +186,8 @@ enum Screen { Login, Select, Game }
 struct GameState {
     map_title: String,
     map_file: String,
+    /// 当前地图索引（`MapInfoPacket.map_index`），用于向服务端请求大地图记录。
+    map_index: i32,
     map_width: i32,
     map_height: i32,
     /// 当前地图在小地图库 `MMap.Lib` 里使用的帧号（`MapInfoPacket.mini_map`）。
@@ -317,7 +320,43 @@ impl Default for OtherPlayer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputFocus {
-    LoginAccount, LoginPassword, RegAccount, RegPassword, RegConfirm, NewName, Chat, None,
+    LoginAccount, LoginPassword, RegAccount, RegPassword, RegConfirm, NewName, Chat, InputBox, None,
+}
+
+/// 通用输入框（原版 `MirInputBox`）的用途，决定回车后发送哪个协议包。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputAction {
+    AddFriend,
+    BlockFriend,
+    AddMemo(i32),
+    AddMember,
+    DelMember,
+    AddMentor,
+    GuildName,
+    EditNotice,
+    BigMapSearch,
+}
+
+#[derive(Clone, Debug)]
+struct InputBoxState {
+    title: String,
+    value: String,
+    action: InputAction,
+}
+
+/// 通用确认框（原版 `MirMessageBox`）用途。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmAction {
+    RemoveFriend(i32),
+    CancelMentor,
+    Divorce,
+    GroupInvite(bool),
+}
+
+#[derive(Clone, Debug)]
+struct ConfirmState {
+    text: String,
+    action: ConfirmAction,
 }
 
 struct Button {
@@ -425,6 +464,47 @@ struct App {
     register_open: bool,
     create_open: bool,
     registering: bool,
+    // ---- 大地图 / 帮助 / 社交面板（原版 BigMapDialog / HelpDialog / *Dialog）----
+    /// 大地图面板及地图记录缓存（key = `MapInfo.MapIndex`）。
+    show_big_map: bool,
+    big_map_records: HashMap<i32, MapRecordView>,
+    big_map_scroll: usize,
+    /// 选中的 NPC（记录 `npcs` 下标）。
+    big_map_selected: Option<usize>,
+    big_map_world: bool,
+    big_map_search: String,
+    /// 鼠标悬停在地图视口上时换算出的地图坐标。
+    big_map_hover: Option<(i32, i32)>,
+    big_map_teleport_cost: i32,
+    show_help: bool,
+    help_page: usize,
+    show_friend: bool,
+    friend_blacklist: bool,
+    friend_page: usize,
+    friend_selected: Option<i32>,
+    friends: Vec<FriendView>,
+    show_memo: bool,
+    show_group: bool,
+    group_members: Vec<String>,
+    group_allow: bool,
+    show_mentor: bool,
+    mentor_name: String,
+    mentor_level: u16,
+    mentor_online: bool,
+    mentee_exp: i64,
+    show_relationship: bool,
+    lover_name: String,
+    lover_date: i64,
+    lover_map: String,
+    married_days: i16,
+    show_guild: bool,
+    /// 0 公告 / 1 成员 / 2 状态（原版左页签公告、成员与右页签状态）。
+    guild_tab: u8,
+    guild_status: GuildStatusView,
+    guild_notice: Vec<String>,
+    guild_ranks: Vec<GuildRankView>,
+    input_box: Option<InputBoxState>,
+    confirm_box: Option<ConfirmState>,
 }
 
 impl App {
@@ -464,6 +544,20 @@ impl App {
             select_frame: 0, select_frame_at: Instant::now(),
             map_anim: 0, map_anim_at: Instant::now(),
             register_open: false, create_open: false, registering: false,
+            show_big_map: false, big_map_records: HashMap::new(), big_map_scroll: 0,
+            big_map_selected: None, big_map_world: false, big_map_search: String::new(),
+            big_map_hover: None, big_map_teleport_cost: 0,
+            show_help: false, help_page: 0,
+            show_friend: false, friend_blacklist: false, friend_page: 0,
+            friend_selected: None, friends: Vec::new(), show_memo: false,
+            show_group: false, group_members: Vec::new(), group_allow: true,
+            show_mentor: false, mentor_name: String::new(), mentor_level: 0,
+            mentor_online: false, mentee_exp: 0,
+            show_relationship: false, lover_name: String::new(), lover_date: 0,
+            lover_map: String::new(), married_days: 0,
+            show_guild: false, guild_tab: 0, guild_status: GuildStatusView::default(),
+            guild_notice: Vec::new(), guild_ranks: Vec::new(),
+            input_box: None, confirm_box: None,
         }
     }
 
@@ -483,6 +577,7 @@ impl App {
         self.game.npc_dialog = None;
         self.game.map_title = info.title.clone();
         self.game.map_file = info.file_name.clone();
+        self.game.map_index = info.map_index;
         self.game.mini_map = info.mini_map;
         self.game.big_map = info.big_map;
         self.game.map_light = info.light;
@@ -926,7 +1021,182 @@ impl App {
                 self.net = None;
                 self.screen = Screen::Login;
             }
+            // ---- 大地图 ----
+            ServerMessage::NewMapInfo { map_index, info } => {
+                self.big_map_records.insert(map_index, info);
+                if self.show_big_map {
+                    self.big_map_selected = None;
+                    self.big_map_scroll = 0;
+                }
+            }
+            ServerMessage::WorldMapSetupInfo { setup: _, teleport_to_npc_cost } => {
+                self.big_map_teleport_cost = teleport_to_npc_cost;
+            }
+            ServerMessage::SearchMapResult { map_index, npc_index } => {
+                if map_index < 0 {
+                    self.game.push_chat("未找到匹配的地图或 NPC".into(), 3);
+                } else if let Some(info) = self.big_map_records.get(&map_index) {
+                    if let Some(idx) = info.npcs.iter().position(|n| n.object_id == npc_index) {
+                        self.big_map_selected = Some(idx);
+                        self.big_map_scroll = (idx / 18) * 18;
+                        let name = info.npcs[idx].name.clone();
+                        self.game.push_chat(format!("找到 NPC：{name}"), 3);
+                    }
+                }
+                self.on_chat_message();
+            }
+            // ---- 好友 / 组队 ----
+            ServerMessage::FriendUpdate { friends } => {
+                self.friends = friends;
+                let max_page = self.friend_max_page();
+                if self.friend_page > max_page { self.friend_page = max_page; }
+            }
+            ServerMessage::SwitchGroup { allow } => {
+                self.group_allow = allow;
+                if !allow { self.group_members.clear(); }
+            }
+            ServerMessage::DeleteGroup => self.group_members.clear(),
+            ServerMessage::DeleteMember { name } => self.group_members.retain(|n| n != &name),
+            ServerMessage::AddMember { name } => {
+                if !self.group_members.contains(&name) { self.group_members.push(name); }
+            }
+            ServerMessage::GroupInvite { name } => {
+                self.confirm_box = Some(ConfirmState {
+                    text: format!("是否要与「{name}」组队？"),
+                    action: ConfirmAction::GroupInvite(true),
+                });
+            }
+            // ---- 婚姻 / 师徒 ----
+            ServerMessage::LoverUpdate { name, date, map_name, married_days } => {
+                self.lover_name = name;
+                self.lover_date = date;
+                self.lover_map = map_name;
+                self.married_days = married_days;
+            }
+            ServerMessage::MentorUpdate { name, level, online, mentee_exp } => {
+                self.mentor_name = name;
+                self.mentor_level = level;
+                self.mentor_online = online;
+                self.mentee_exp = mentee_exp;
+            }
+            // ---- 行会 ----
+            ServerMessage::GuildStatus(status) => self.guild_status = status,
+            ServerMessage::GuildNoticeChange { notice } => self.guild_notice = notice,
+            ServerMessage::GuildMemberChange { ranks, .. } => self.guild_ranks = ranks,
+            ServerMessage::GuildNameRequest => {
+                self.open_input_box("请输入行会名称", "", InputAction::GuildName);
+            }
             _ => {}
+        }
+    }
+
+    /// 打开通用输入框并接管文本输入（原版 `MirInputBox`）。
+    pub(crate) fn open_input_box(&mut self, title: &str, value: &str, action: InputAction) {
+        self.input_box = Some(InputBoxState {
+            title: title.to_string(), value: value.to_string(), action,
+        });
+        self.focus = InputFocus::InputBox;
+    }
+
+    /// 打开通用确认框（原版 `MirMessageBox`）。
+    pub(crate) fn open_confirm(&mut self, text: &str, action: ConfirmAction) {
+        self.confirm_box = Some(ConfirmState { text: text.to_string(), action });
+    }
+
+    /// 好友面板按当前页签过滤后的条目数（对应 C# `FriendDialog.MaxPage`）。
+    pub(crate) fn friend_list(&self) -> Vec<FriendView> {
+        self.friends.iter().filter(|f| f.blocked == self.friend_blacklist).cloned().collect()
+    }
+
+    pub(crate) fn friend_max_page(&self) -> usize {
+        self.friend_list().len().saturating_sub(1) / 12
+    }
+
+    /// 输入框回车：按用途发送对应协议包（同 C# `MirInputBox.OKButton_Click`）。
+    pub(crate) fn confirm_input_box(&mut self) {
+        let Some(box_state) = self.input_box.clone() else { return };
+        let value = box_state.value.trim().to_string();
+        self.input_box = None;
+        self.focus = InputFocus::None;
+        if value.is_empty() { return; }
+        match box_state.action {
+            InputAction::AddFriend => self.send(ClientMessage::AddFriend { name: value, blocked: false }),
+            InputAction::BlockFriend => self.send(ClientMessage::AddFriend { name: value, blocked: true }),
+            InputAction::AddMemo(index) => self.send(ClientMessage::AddMemo { index, memo: value }),
+            InputAction::AddMember => self.send(ClientMessage::AddMember { name: value }),
+            InputAction::DelMember => self.send(ClientMessage::DelMember { name: value }),
+            InputAction::AddMentor => self.send(ClientMessage::AddMentor { name: value }),
+            InputAction::GuildName => self.send(ClientMessage::GuildNameReturn { name: value }),
+            InputAction::EditNotice => {
+                let mut notice = self.guild_notice.clone();
+                notice.push(value);
+                if notice.len() > 40 { notice.remove(0); }
+                self.send(ClientMessage::EditGuildNotice { notice });
+            }
+            InputAction::BigMapSearch => {
+                self.big_map_search = value.clone();
+                self.send(ClientMessage::SearchMap { text: value });
+            }
+        }
+    }
+
+    /// 确认框 Yes：按用途发送对应协议包。
+    pub(crate) fn confirm_message_box(&mut self, yes: bool) {
+        let Some(state) = self.confirm_box.clone() else { return };
+        self.confirm_box = None;
+        match state.action {
+            ConfirmAction::RemoveFriend(index) => {
+                if yes { self.send(ClientMessage::RemoveFriend { index }); }
+            }
+            ConfirmAction::CancelMentor => {
+                if yes { self.send(ClientMessage::CancelMentor); }
+            }
+            ConfirmAction::Divorce => {
+                if yes { self.send(ClientMessage::DivorceRequest); }
+            }
+            ConfirmAction::GroupInvite(accept) => {
+                self.send(ClientMessage::GroupInvite { accept: accept && yes });
+            }
+        }
+    }
+
+    /// 打开面板时按原版行为请求服务器数据。
+    pub(crate) fn toggle_panel(&mut self, panel: &str) {
+        if panel == "bigmap" && !self.show_big_map && self.game.big_map <= 0 {
+            self.game.push_chat("当前地图没有大地图".into(), 3);
+            return;
+        }
+        let map_index = self.game.map_index;
+        let message = match panel {
+            "bigmap" => None, // 由 request_map_record 按需请求（同原版 SetTargetMap）
+            "friend" => Some(ClientMessage::RefreshFriends),
+            "guild" => Some(ClientMessage::RequestGuildInfo { kind: 0 }),
+            _ => None,
+        };
+        let open = match panel {
+            "bigmap" => { self.show_big_map = !self.show_big_map; self.show_big_map }
+            "help" => { self.show_help = !self.show_help; self.show_help }
+            "friend" => { self.show_friend = !self.show_friend; self.show_friend }
+            "group" => { self.show_group = !self.show_group; self.show_group }
+            "mentor" => { self.show_mentor = !self.show_mentor; self.show_mentor }
+            "relationship" => { self.show_relationship = !self.show_relationship; self.show_relationship }
+            "guild" => { self.show_guild = !self.show_guild; self.show_guild }
+            _ => false,
+        };
+        if open {
+            if panel == "bigmap" { self.request_map_record(map_index); }
+            if let Some(message) = message { self.send(message); }
+        } else if panel == "bigmap" {
+            self.input_box = None;
+            self.focus = InputFocus::None;
+            self.big_map_hover = None;
+        }
+    }
+
+    /// 请求指定地图的大地图记录（原版 `BigMapDialog.SetTargetMap`）。
+    pub(crate) fn request_map_record(&mut self, map_index: i32) {
+        if !self.big_map_records.contains_key(&map_index) {
+            self.send(ClientMessage::RequestMapInfo { map_index });
         }
     }
 
@@ -998,6 +1268,7 @@ impl App {
             InputFocus::RegConfirm => Some(&mut self.reg_confirm),
             InputFocus::NewName => Some(&mut self.new_name),
             InputFocus::Chat => Some(&mut self.chat_input),
+            InputFocus::InputBox => self.input_box.as_mut().map(|b| &mut b.value),
             InputFocus::None => None,
         }
     }
@@ -1029,6 +1300,14 @@ impl App {
                 }
                 return;
             }
+            if self.focus == InputFocus::InputBox {
+                match code {
+                    Keycode::Backspace => { if let Some(b) = &mut self.input_box { b.value.pop(); } }
+                    Keycode::Return => self.confirm_input_box(),
+                    _ => {}
+                }
+                return;
+            }
             if self.focus == InputFocus::Chat {
                 match code {
                     Keycode::Backspace => { self.chat_input.pop(); }
@@ -1049,6 +1328,15 @@ impl App {
                 // 原版 Options 默认 F12 / O；R 开关技能栏（GameScene_KeyDown Skillbar）。
                 Keycode::F12 | Keycode::O => { self.show_option = !self.show_option; return; }
                 Keycode::R => { self.skill_bar = !self.skill_bar; return; }
+                // 原版快捷键：H 帮助 / F 好友 / P 组队 / L 婚姻 / G 行会；
+                // B 已用于背包（原版为大地图），故大地图用 V，师徒用 T。
+                Keycode::H => { self.toggle_panel("help"); return; }
+                Keycode::F => { self.toggle_panel("friend"); return; }
+                Keycode::P => { self.toggle_panel("group"); return; }
+                Keycode::L => { self.toggle_panel("relationship"); return; }
+                Keycode::G => { self.toggle_panel("guild"); return; }
+                Keycode::T => { self.toggle_panel("mentor"); return; }
+                Keycode::V => { self.toggle_panel("bigmap"); return; }
                 _ => {}
             }
         }
@@ -1180,6 +1468,61 @@ impl App {
             self.send(ClientMessage::StartGame { index });
         } else {
             self.status = "请先选择或创建角色".into();
+        }
+    }
+
+    /// ESC：按原版顺序逐层关闭最上层窗口；返回 true 表示应当退出游戏。
+    pub(crate) fn escape_pressed(&mut self) -> bool {
+        if self.door_opening {
+            false
+        } else if self.screen == Screen::Game {
+            if self.input_box.is_some() {
+                self.input_box = None;
+                self.focus = InputFocus::None;
+            } else if self.confirm_box.is_some() {
+                self.confirm_box = None;
+            } else if self.show_big_map {
+                self.show_big_map = false;
+                self.big_map_hover = None;
+            } else if self.show_help {
+                self.show_help = false;
+            } else if self.show_memo {
+                self.show_memo = false;
+            } else if self.show_friend {
+                self.show_friend = false;
+            } else if self.show_group {
+                self.show_group = false;
+            } else if self.show_mentor {
+                self.show_mentor = false;
+            } else if self.show_relationship {
+                self.show_relationship = false;
+            } else if self.show_guild {
+                self.show_guild = false;
+            } else if self.game.npc_dialog.is_some() {
+                self.game.npc_dialog = None;
+            } else if self.show_option {
+                self.show_option = false;
+                self.volume_drag = None;
+            } else if self.show_menu {
+                self.show_menu = false;
+            } else if self.show_chat_options {
+                self.show_chat_options = false;
+            } else if self.show_character {
+                self.show_character = false;
+            } else if self.show_bag {
+                self.show_bag = false;
+            } else if self.focus == InputFocus::Chat {
+                self.focus = InputFocus::None;
+            }
+            false
+        } else if self.register_open {
+            self.register_open = false;
+            false
+        } else if self.create_open {
+            self.create_open = false;
+            false
+        } else {
+            true
         }
     }
 
@@ -2600,33 +2943,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 Event::Quit { .. } => break 'running,
                 Event::KeyDown { keycode: Some(Keycode::Escape), .. } => {
-                    if app.door_opening {
-                        // 开门动画期间忽略 ESC，避免打断登录过场。
-                    } else if app.screen == Screen::Game {
-                        // 原版 ESC：依次关闭 NPC 对话 / 人物面板 / 背包 / 聊天输入。
-                        if app.game.npc_dialog.is_some() {
-                            app.game.npc_dialog = None;
-                        } else if app.show_option {
-                            app.show_option = false;
-                            app.volume_drag = None;
-                        } else if app.show_menu {
-                            app.show_menu = false;
-                        } else if app.show_chat_options {
-                            app.show_chat_options = false;
-                        } else if app.show_character {
-                            app.show_character = false;
-                        } else if app.show_bag {
-                            app.show_bag = false;
-                        } else if app.focus == InputFocus::Chat {
-                            app.focus = InputFocus::None;
-                        }
-                    } else if app.register_open {
-                        app.register_open = false;
-                    } else if app.create_open {
-                        app.create_open = false;
-                    } else {
-                        break 'running;
-                    }
+                    if app.escape_pressed() { break 'running; }
                 }
                 Event::KeyDown { keycode: Some(code), repeat: false, keymod, .. } => app.on_key(code, keymod),
                 Event::KeyUp { keycode: Some(Keycode::Grave), .. } => app.tilde_down = false,
@@ -2681,7 +2998,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::MouseWheel { y, .. } => {
                     if app.screen == Screen::Game {
-                        app.scroll_chat(if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 });
+                        let delta = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 };
+                        if !app.scroll_big_map(delta) {
+                            app.scroll_chat(delta);
+                        }
                     }
                 }
                 Event::MouseMotion { x, y, .. } => {
@@ -2696,7 +3016,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if app.quit_requested { break 'running; }
         let want_input = app.focus != InputFocus::None && app.screen != Screen::Game
-            || app.focus == InputFocus::Chat;
+            || app.focus == InputFocus::Chat || app.focus == InputFocus::InputBox;
         if want_input != text_input_on {
             text_input_on = want_input;
             if want_input { video.text_input().start(canvas.window()); }

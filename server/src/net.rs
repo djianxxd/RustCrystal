@@ -133,7 +133,7 @@ impl Runtime {
     }
 }
 
-fn send(state: &SharedState, session_id: u64, message: ServerMessage) {
+pub(crate) fn send(state: &SharedState, session_id: u64, message: ServerMessage) {
     let data = message.encode();
     if let Ok(guard) = state.lock() {
         if let Some(session) = guard.sessions.get(&session_id) {
@@ -198,6 +198,9 @@ fn serve_client(
             object_id,
             npc_object_id: None,
             npc_page: String::new(),
+            allow_group: true,
+            group_invite: None,
+            world_map_setup_sent: false,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -269,6 +272,7 @@ fn serve_client(
                 pet_removals.push(ServerMessage::ObjectRemove { object_id: id });
             }
         }
+        crate::social::on_disconnect(&mut guard, session_id);
         guard.sessions.remove(&session_id);
         guard.save();
     }
@@ -304,6 +308,7 @@ fn handle(
                     guard.accounts.insert(account.clone(), crate::state::Account {
                         password_hash: hash_password(&password),
                         characters: Vec::new(),
+                        friends: Vec::new(),
                     });
                     guard.save();
                     8
@@ -336,6 +341,7 @@ fn handle(
                         guard.accounts.insert(account.clone(), crate::state::Account {
                             password_hash: hash_password(&password),
                             characters: Vec::new(),
+                            friends: Vec::new(),
                         });
                         let chars: Vec<_> = {
                             if let Some(session) = guard.sessions.get_mut(&session_id) {
@@ -476,6 +482,9 @@ fn handle(
             crate::items::cast_magic(state, logs, session_id, spell, target_id);
         }
         ClientMessage::Chat { message } => {
+            if crate::social::chat_command(state, logs, session_id, &message) {
+                return;
+            }
             let name = {
                 let guard = state.lock().unwrap();
                 guard.sessions.get(&session_id)
@@ -488,6 +497,32 @@ fn handle(
                 message: text,
                 chat_type: 0,
             }], None);
+        }
+        ClientMessage::SwitchGroup { .. }
+        | ClientMessage::AddMember { .. }
+        | ClientMessage::DelMember { .. }
+        | ClientMessage::GroupInvite { .. }
+        | ClientMessage::MarriageRequest
+        | ClientMessage::MarriageReply { .. }
+        | ClientMessage::ChangeMarriage
+        | ClientMessage::DivorceRequest
+        | ClientMessage::AddMentor { .. }
+        | ClientMessage::AllowMentor
+        | ClientMessage::CancelMentor
+        | ClientMessage::AddFriend { .. }
+        | ClientMessage::RemoveFriend { .. }
+        | ClientMessage::RefreshFriends
+        | ClientMessage::AddMemo { .. }
+        | ClientMessage::RequestGuildInfo { .. }
+        | ClientMessage::GuildNameReturn { .. }
+        | ClientMessage::EditGuildNotice { .. } => {
+            crate::social::handle(message, session_id, state, logs);
+        }
+        ClientMessage::RequestMapInfo { map_index } => {
+            crate::mapinfo::request(state, session_id, map_index, maps);
+        }
+        ClientMessage::SearchMap { text } => {
+            crate::mapinfo::search(state, logs, session_id, &text, maps);
         }
     }
 }
@@ -526,6 +561,9 @@ fn enter_game(
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.stage = Stage::Game;
             session.char_index = Some(index);
+            session.allow_group = true;
+            session.group_invite = None;
+            session.world_map_setup_sent = false;
         }
         (character, guard.sessions.get(&session_id).unwrap().object_id,
          guard.maps_dir.clone(), derived.max_experience, start_hp, start_mp)
@@ -609,6 +647,8 @@ fn enter_game(
         credit: 0,
     }));
     send(state, session_id, ServerMessage::UserLocation { x, y, direction: character.direction });
+    // 原版进游戏下发 SwitchGroup（默认允许组队）。
+    send(state, session_id, ServerMessage::SwitchGroup { allow: true });
 
     let (weapon, weapon_effect, armour, wing_effect) = {
         let guard = state.lock().unwrap();
@@ -673,6 +713,11 @@ fn enter_game(
     }
     // 下发角色背包/装备/技能。
     crate::items::send_loadout(state, session_id);
+    {
+        let mut guard = state.lock().unwrap();
+        crate::mapinfo::maybe_send_world_setup(&mut guard, session_id);
+        crate::social::send_initial(&mut guard, session_id);
+    }
 
     let world_packets: Vec<ServerMessage> = {
         let guard = state.lock().unwrap();
@@ -881,7 +926,7 @@ pub fn teleport_player(
 }
 
 /// 已持有 state 锁时直接写入会话通道，避免重复加锁死锁。
-fn send_now(guard: &mut RuntimeState, session_id: u64, message: ServerMessage) {
+pub(crate) fn send_now(guard: &mut RuntimeState, session_id: u64, message: ServerMessage) {
     let data = message.encode();
     if let Some(session) = guard.sessions.get(&session_id) {
         let _ = session.tx.send(data);
@@ -996,7 +1041,20 @@ mod tests {
             self.stream.write_all(&message.encode()).unwrap();
         }
 
-        fn recv(&mut self) -> ServerMessage {
+        /// 进图初始化时下发的社交/世界地图状态包，测试核心流程时统一跳过。
+        fn is_init_packet(message: &ServerMessage) -> bool {
+            matches!(message,
+                ServerMessage::SwitchGroup { .. }
+                | ServerMessage::WorldMapSetupInfo { .. }
+                | ServerMessage::GuildStatus(_)
+                | ServerMessage::GuildNoticeChange { .. }
+                | ServerMessage::GuildMemberChange { .. }
+                | ServerMessage::LoverUpdate { .. }
+                | ServerMessage::MentorUpdate { .. }
+                | ServerMessage::GuildNameRequest)
+        }
+
+        fn recv_raw(&mut self) -> ServerMessage {
             loop {
                 if let Some((id, body)) = self.frames.pop_front() {
                     return decode_server(id, &body).unwrap().unwrap();
@@ -1008,6 +1066,24 @@ mod tests {
                 let frames = protocol::take_frames(&mut self.buffer).unwrap();
                 self.frames.extend(frames);
             }
+        }
+
+        fn recv(&mut self) -> ServerMessage {
+            loop {
+                let message = self.recv_raw();
+                if !Self::is_init_packet(&message) { return message; }
+            }
+        }
+
+        /// 读取直到匹配指定包（含被 `recv` 过滤的社交/地图初始化包）。
+        fn recv_where<F>(&mut self, mut pred: F) -> ServerMessage
+        where F: FnMut(&ServerMessage) -> bool,
+        {
+            for _ in 0..1200 {
+                let message = self.recv_raw();
+                if pred(&message) { return message; }
+            }
+            panic!("未在 1200 个包内收到期望社交包");
         }
 
         fn recv_until<F>(&mut self, mut predicate: F) -> ServerMessage
@@ -1754,4 +1830,105 @@ mod tests {
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);
     }
+
+    #[test]
+    fn social_and_bigmap_packets_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-social-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "socialuser".to_string(), password: "123456".to_string(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "社交测试".to_string(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        assert!(matches!(peer.recv(), ServerMessage::MapInformation(_)));
+        // 清空怪物，避免 AI 高频移动包淹没社交响应（其它测试同样做法）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+        }
+
+        // 进图下发的世界地图配置 / 空行会状态
+        let setup = peer.recv_where(|m| matches!(m, ServerMessage::WorldMapSetupInfo { .. }));
+        assert!(matches!(setup, ServerMessage::WorldMapSetupInfo { teleport_to_npc_cost: 1000, .. }));
+        let status = peer.recv_where(|m| matches!(m, ServerMessage::GuildStatus(_)));
+        assert!(matches!(status, ServerMessage::GuildStatus(s) if s.guild_name.is_empty()));
+
+        // 好友列表刷新
+        peer.send(ClientMessage::RefreshFriends);
+        let friends = peer.recv_where(|m| matches!(m, ServerMessage::FriendUpdate { .. }));
+        assert!(matches!(friends, ServerMessage::FriendUpdate { friends } if friends.is_empty()));
+        // 组队开关回包
+        peer.send(ClientMessage::SwitchGroup { allow: false });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::SwitchGroup { .. })),
+                         ServerMessage::SwitchGroup { allow: false }));
+
+        // 行会创建（由 @createguild 触发 GuildNameRequest，再回传名称）
+        peer.send(ClientMessage::Chat { message: "@createguild".into() });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::GuildNameRequest)),
+                         ServerMessage::GuildNameRequest));
+        peer.send(ClientMessage::GuildNameReturn { name: "测试行会".into() });
+        let guild = peer.recv_where(|m| matches!(m, ServerMessage::GuildStatus(s) if !s.guild_name.is_empty()));
+        match guild {
+            ServerMessage::GuildStatus(s) => {
+                assert_eq!(s.guild_name, "测试行会");
+                assert_eq!(s.guild_rank_name, "会长");
+                assert_eq!(s.member_count, 1);
+            }
+            other => panic!("期望行会状态，收到 {other:?}"),
+        }
+        let notice = peer.recv_where(|m| matches!(m, ServerMessage::GuildNoticeChange { .. }));
+        assert!(matches!(notice, ServerMessage::GuildNoticeChange { notice } if !notice.is_empty()));
+        peer.send(ClientMessage::EditGuildNotice { notice: vec!["新公告".into()] });
+        let changed = peer.recv_where(|m| matches!(m, ServerMessage::GuildNoticeChange { .. }));
+        assert!(matches!(changed, ServerMessage::GuildNoticeChange { notice } if notice == vec!["新公告".to_string()]));
+
+        // 大地图记录：当前地图宽高与 NPC 数据
+        peer.send(ClientMessage::RequestMapInfo { map_index: 1 });
+        let info = peer.recv_where(|m| matches!(m, ServerMessage::NewMapInfo { .. }));
+        match info {
+            ServerMessage::NewMapInfo { map_index, info } => {
+                assert_eq!(map_index, 1);
+                assert!(info.width > 0 && info.height > 0, "应读到地图网格尺寸");
+                assert_eq!(info.title, "比奇省");
+                assert!(!info.npcs.is_empty(), "应带出本地图 NPC");
+            }
+            other => panic!("期望 NewMapInfo，收到 {other:?}"),
+        }
+        peer.send(ClientMessage::SearchMap { text: "比奇".into() });
+        let result = peer.recv_where(|m| matches!(m, ServerMessage::SearchMapResult { .. }));
+        assert!(matches!(result, ServerMessage::SearchMapResult { map_index, .. } if map_index == 1));
+    }
+
 }

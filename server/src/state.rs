@@ -74,10 +74,43 @@ impl Character {
     }
 }
 
+/// 账号好友/黑名单记录（对应 C# `FriendInfo`，按角色索引关联）。
+#[derive(Clone, Debug, Default)]
+pub struct FriendRecord {
+    pub index: i32,
+    pub name: String,
+    pub memo: String,
+    pub blocked: bool,
+}
+
+/// 行会职位/成员（简化版：仅保存显示与权限所需字段，行会数据保存在内存中）。
+#[derive(Clone, Debug, Default)]
+pub struct GuildMemberRecord {
+    pub name: String,
+    pub id: i32,
+    pub rank: u8,
+    pub last_login: i64,
+    pub has_voted: bool,
+}
+
+/// 行会（简化版，对应 C# `GuildInfo` 的核心展示字段）。
+#[derive(Clone, Debug, Default)]
+pub struct GuildRecord {
+    pub name: String,
+    pub level: u8,
+    pub experience: i64,
+    pub max_experience: i64,
+    pub gold: u32,
+    pub notice: Vec<String>,
+    /// 0 = 会长（拥有全部权限），1 = 成员。
+    pub members: Vec<GuildMemberRecord>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub password_hash: u64,
     pub characters: Vec<Character>,
+    pub friends: Vec<FriendRecord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +141,12 @@ pub struct Session {
     /// 最近对话的 NPC 与页面，供脚本按钮跳转使用。
     pub npc_object_id: Option<u32>,
     pub npc_page: String,
+    /// 是否允许组队（原版 `PlayerObject.AllowGroup`，默认开启）。
+    pub allow_group: bool,
+    /// 当前收到的组队邀请发起者 session id（原版 `GroupInvitation`）。
+    pub group_invite: Option<u64>,
+    /// 本次会话是否已经下发过 `S.WorldMapSetupInfo`（原版 `Connection.WorldMapSetupSent`）。
+    pub world_map_setup_sent: bool,
     pub tx: Sender<Vec<u8>>,
 }
 
@@ -287,6 +326,10 @@ pub struct RuntimeState {
     pub grids: HashMap<String, Arc<MapGrid>>,
     pub entities: Arc<GameEntities>,
     pub world: GameWorld,
+    /// 在线队伍：每项为队员 session id 列表，首项为队长（对应 C# `GroupMembers`）。
+    pub groups: Vec<Vec<u64>>,
+    /// 内存行会表（简化版行会系统，重启后重置）。
+    pub guilds: Vec<GuildRecord>,
     pub rng: u64,
     pub monster_cap: usize,
     pub next_item_unique_id: u64,
@@ -320,6 +363,8 @@ impl RuntimeState {
             grids: HashMap::new(),
             entities: Arc::new(load_game_entities(root).unwrap_or_default()),
             world: GameWorld::default(),
+            groups: Vec::new(),
+            guilds: Vec::new(),
             rng: 0x9E3779B97F4A7C15,
             monster_cap: 180,
             next_item_unique_id,
@@ -725,7 +770,20 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
             continue;
         }
         let Ok(hash) = u64::from_str_radix(fields[1], 16) else { continue };
-        let mut account = Account { password_hash: hash, characters: Vec::new() };
+        let mut account = Account { password_hash: hash, characters: Vec::new(), friends: Vec::new() };
+        if let Some(raw) = fields.get(3) {
+            for entry in raw.split(';').filter(|s| !s.is_empty()) {
+                let parts: Vec<&str> = entry.split('|').collect();
+                if parts.len() < 4 { continue; }
+                let Some(index) = parts[0].parse::<i32>().ok() else { continue };
+                account.friends.push(FriendRecord {
+                    index,
+                    blocked: parts[1] == "1",
+                    memo: unescape_friend(parts[2]),
+                    name: unescape_friend(parts[3]),
+                });
+            }
+        }
         if let Some(list) = fields.get(2) {
             for entry in list.split(';').filter(|s| !s.is_empty()) {
                 let parts: Vec<&str> = entry.split(',').collect();
@@ -795,6 +853,15 @@ fn load_max_item_id(accounts: &HashMap<String, Account>) -> u64 {
         .unwrap_or(1000)
 }
 
+/// 好友备注可能包含分隔符，写入 accounts.txt 前按百分号转义。
+fn escape_friend(raw: &str) -> String {
+    raw.replace('%', "%25").replace(';', "%3B").replace('|', "%7C")
+}
+
+fn unescape_friend(raw: &str) -> String {
+    raw.replace("%7C", "|").replace("%3B", ";").replace("%25", "%")
+}
+
 fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -816,7 +883,11 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
                 inv, equ, mag, c.gold)
         }).collect::<Vec<_>>().join(";");
-        lines.push(format!("{}\t{:016x}\t{}", name, account.password_hash, chars));
+        let friends = account.friends.iter().map(|f| {
+            format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },
+                escape_friend(&f.memo), escape_friend(&f.name))
+        }).collect::<Vec<_>>().join(";");
+        lines.push(format!("{}\t{:016x}\t{}\t{}", name, account.password_hash, chars, friends));
     }
     fs::write(path, lines.join("\n")).map_err(|e| e.to_string())
 }

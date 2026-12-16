@@ -1,6 +1,8 @@
 mod items;
+mod mapinfo;
 mod net;
 mod npc;
+mod social;
 mod state;
 mod world;
 

@@ -1349,6 +1349,7 @@ impl App {
         if let Some(dialog) = self.game.npc_dialog.clone() {
             self.draw_npc_dialog(canvas, &dialog);
         }
+        self.draw_panel_layer(canvas);
         if let Some(name) = self.item_tooltip_at(self.mouse.0 as i32, self.mouse.1 as i32) {
             self.draw_tooltip(canvas, &name);
         }
@@ -1361,6 +1362,7 @@ impl App {
     /// 光标是否落在当前打开的任何界面控件上（含技能栏、面板、聊天框、小地图、主界面栏）。
     /// 用于按住鼠标移动时判断“鼠标在界面还是地图上”，与原版 `MouseControl` 语义一致。
     pub(crate) fn mouse_over_ui(&self, ix: i32, iy: i32) -> bool {
+        if self.panel_mouse_over(ix, iy) { return true; }
         if self.show_option {
             let (ox, oy) = option_origin();
             if in_rect(ix, iy, ox, oy, OPTION_W, OPTION_H) { return true; }
@@ -1419,6 +1421,9 @@ impl App {
         let (ix, iy) = (x as i32, y as i32);
         let left = button == 0;
         let right = button == 2;
+
+        // -1. 大地图 / 帮助 / 社交面板与通用输入框（最上层）。
+        if self.panel_click(ix, iy, left, right) { return; }
 
         // 0. NPC 对话窗口（保留旧实现）
         if let Some(dialog) = self.game.npc_dialog.clone() {
@@ -1496,17 +1501,17 @@ impl App {
                             self.show_menu = false;
                             self.send(ClientMessage::Logout);
                         }
-                        2 => self.push_hint("帮助暂未开放"),
+                        2 => self.toggle_panel("help"),
                         3 => self.push_hint("按键设置暂未开放"),
                         4 => self.push_hint("排行榜暂未开放"),
                         5 => self.push_hint("宠物系统暂未开放"),
                         6 => self.push_hint("坐骑系统暂未开放"),
                         7 => self.push_hint("钓鱼系统暂未开放"),
-                        8 => self.push_hint("好友系统暂未开放"),
-                        9 => self.push_hint("师徒系统暂未开放"),
-                        10 => self.push_hint("婚姻系统暂未开放"),
-                        11 => self.push_hint("组队系统暂未开放"),
-                        12 => self.push_hint("行会系统暂未开放"),
+                        8 => self.toggle_panel("friend"),
+                        9 => self.toggle_panel("mentor"),
+                        10 => self.toggle_panel("relationship"),
+                        11 => self.toggle_panel("group"),
+                        12 => self.toggle_panel("guild"),
                         _ => {}
                     }
                     return;
@@ -1740,7 +1745,7 @@ impl App {
             } else if in_rect(ix, iy, MINIMAP_X + 4, footer_y, 20, 20) {
                 self.push_hint("邮件暂未开放");
             } else if in_rect(ix, iy, MINIMAP_X + 25, footer_y, 20, 20) {
-                self.push_hint("大地图暂未开放");
+                self.toggle_panel("bigmap");
             }
             return;
         }
@@ -1926,9 +1931,897 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 大地图 / 帮助 / 社交面板（原版 BigMapDialog / HelpDialog / FriendDialog /
+// GroupDialog / MentorDialog / RelationshipDialog / GuildDialog / MirInputBox）
+// ---------------------------------------------------------------------------
+
+/// 大地图 `Title/820`（760x500）居中。
+const BIGMAP_W: i32 = 760;
+const BIGMAP_H: i32 = 500;
+/// 帮助 `Prguse/920`（536x509）居中；共 42 页。
+pub(crate) const HELP_PAGES: usize = 45;
+const HELP_W: i32 = 536;
+const HELP_H: i32 = 509;
+/// 好友 `Title/199`（264x272）、备注 `Title/209`（196x166）。
+const FRIEND_W: i32 = 264;
+const FRIEND_H: i32 = 272;
+/// 组队 `Prguse/120`（232x249）、师徒 `Prguse/170`（244x207）。
+const GROUP_W: i32 = 232;
+const GROUP_H: i32 = 249;
+const MENTOR_W: i32 = 244;
+const MENTOR_H: i32 = 207;
+/// 婚姻 `Prguse/583`（284x194）、行会 `Prguse/180`（590x432）。
+const REL_W: i32 = 284;
+const REL_H: i32 = 194;
+const GUILD_W: i32 = 590;
+const GUILD_H: i32 = 432;
+/// 通用输入框 `Prguse/660`（288x156）、消息框 `Prguse/360`（456x190）。
+const INPUT_W: i32 = 288;
+const INPUT_H: i32 = 156;
+const MESSAGE_W: i32 = 456;
+const MESSAGE_H: i32 = 190;
+
+pub(crate) fn bigmap_origin() -> (i32, i32) { ((W - BIGMAP_W) / 2, (H - BIGMAP_H) / 2) }
+pub(crate) fn help_origin() -> (i32, i32) { ((W - HELP_W) / 2, (H - HELP_H) / 2) }
+pub(crate) fn friend_origin() -> (i32, i32) { ((W - FRIEND_W) / 2, (H - FRIEND_H) / 2) }
+pub(crate) fn group_origin() -> (i32, i32) { ((W - GROUP_W) / 2, (H - GROUP_H) / 2) }
+pub(crate) fn mentor_origin() -> (i32, i32) { ((W - MENTOR_W) / 2, (H - MENTOR_H) / 2) }
+pub(crate) fn rel_origin() -> (i32, i32) { ((W - REL_W) / 2, (H - REL_H) / 2) }
+pub(crate) fn guild_origin() -> (i32, i32) { ((W - GUILD_W) / 2, (H - GUILD_H) / 2) }
+pub(crate) fn input_origin() -> (i32, i32) { ((W - INPUT_W) / 2, (H - INPUT_H) / 2) }
+pub(crate) fn message_origin() -> (i32, i32) { ((W - MESSAGE_W) / 2, (H - MESSAGE_H) / 2) }
+
+/// 42 页帮助标题（顺序与 `HelpDialog.LoadImagePages` 一致）。
+pub(crate) const HELP_TITLES: [&str; HELP_PAGES] = [
+    "快捷键信息", "快捷键信息", "聊天快捷键",
+    "移动", "攻击", "拾取", "生命", "技能", "技能", "魔法", "聊天", "组队",
+    "持久", "购买", "出售", "修理", "交易", "查看",
+    "属性", "属性", "属性", "属性", "属性", "属性",
+    "任务", "任务", "任务", "任务", "坐骑", "坐骑", "钓鱼", "宝石",
+    "英雄", "英雄", "英雄", "英雄", "英雄",
+    "行会增益", "行会增益", "行会增益",
+    "觉醒", "觉醒", "觉醒", "觉醒", "觉醒",
+];
+/// 前三页快捷键图表（本客户端实际绑定，布局同 `ShortcutInfoPage`）。
+pub(crate) fn help_shortcuts(page: usize) -> Vec<(&'static str, &'static str)> {
+    let rows: Vec<(&str, &str)> = match page {
+        0 => vec![
+            ("Esc", "退出游戏"), ("B", "打开/关闭背包"), ("C", "打开/关闭人物面板"),
+            ("N", "打开/关闭技能页"), ("F1-F8", "施放技能栏 1"),
+            ("Ctrl + F1-F8", "施放技能栏 2"), ("H", "打开/关闭帮助"),
+            ("F", "打开/关闭好友"), ("P", "打开/关闭组队"),
+            ("L", "打开/关闭婚姻"), ("G", "打开/关闭行会"),
+            ("T", "打开/关闭师徒"), ("V", "打开/关闭大地图"),
+            ("R", "显示/隐藏技能栏"), ("F12 / O", "打开/关闭系统设置"),
+            ("Z", "打开/关闭腰带(Z)"), ("1-8", "施放当前栏技能"),
+        ],
+        1 => vec![
+            ("鼠标左键按住", "朝光标方向行走"), ("鼠标右键按住", "朝光标方向奔跑"),
+            ("Space", "普通攻击"), ("滚轮", "滚动聊天 / 大地图列表"),
+            ("B(大地图按钮)", "显示区域地图"), ("~ + F1-F8", "~ 技能模式第二栏"),
+            ("Ctrl + F1-F8", "Ctrl 技能模式第二栏"), ("Esc", "逐层关闭窗口"),
+        ],
+        _ => vec![
+            ("/(名字)", "向其他人发送私聊"), ("!(文字)", "向附近玩家喊话"),
+            ("!~(文字)", "行会聊天"), ("@createguild", "申请创建行会"),
+        ],
+    };
+    rows
+}
+
+/// NPC 名按 `_` 分段，末段原名、前面段加括号（原版 `BigMapDialog` 规则）。
+pub(crate) fn format_npc_name(name: &str) -> String {
+    let parts: Vec<&str> = name.split('_').collect();
+    if parts.len() <= 1 { return name.to_string(); }
+    let mut out = String::new();
+    for part in &parts[..parts.len() - 1] {
+        out.push('(');
+        out.push_str(part);
+        out.push(')');
+    }
+    out.push_str(parts[parts.len() - 1]);
+    out
+}
+
+impl App {
+    /// 当前地图的大地图记录（克隆，避免绘制时长时间借用 self）。
+    pub(crate) fn big_map_current(&self) -> Option<MapRecordView> {
+        self.big_map_records.get(&self.game.map_index).cloned()
+    }
+
+    /// 大地图视口：返回 (屏幕 x, y, 宽, 高, 地图宽, 地图高)。
+    pub(crate) fn big_map_viewport(&mut self) -> (i32, i32, i32, i32, i32, i32) {
+        let (dx, dy) = bigmap_origin();
+        let (iw0, ih0) = self.gfx.true_size("MMap", self.game.big_map as usize);
+        // 图库帧缺失时退化成完整视口，避免只画出 1x1 的角落。
+        let (iw, ih) = if iw0 <= 0 || ih0 <= 0 { (568, 380) } else { (iw0, ih0) };
+        let record = self.big_map_current();
+        let (map_w, map_h) = record.map(|r| (r.width.max(1), r.height.max(1)))
+            .unwrap_or_else(|| (self.game.map_width.max(1), self.game.map_height.max(1)));
+        let scale = (568.0 / iw as f64).min(380.0 / ih as f64);
+        let dw = (iw as f64 * scale) as i32;
+        let dh = (ih as f64 * scale) as i32;
+        (dx + 14 + (568 - dw) / 2, dy + 52 + (380 - dh) / 2, dw, dh, map_w, map_h)
+    }
+
+    /// 屏幕坐标 -> 地图坐标（原版 `BigMapDialog` 的 ScaleX/ScaleY 换算）。
+    pub(crate) fn big_map_coord(&mut self, ix: i32, iy: i32) -> Option<(i32, i32)> {
+        let (vx, vy, dw, dh, map_w, map_h) = self.big_map_viewport();
+        if !in_rect(ix, iy, vx, vy, dw, dh) { return None; }
+        Some((((ix - vx) as i64 * map_w as i64 / dw.max(1) as i64) as i32,
+              ((iy - vy) as i64 * map_h as i64 / dh.max(1) as i64) as i32))
+    }
+
+    /// 滚轮优先滚动大地图 NPC 列表，返回 true 表示已消费滚轮。
+    pub(crate) fn scroll_big_map(&mut self, delta: i32) -> bool {
+        if !self.show_big_map || self.big_map_world || delta == 0 { return false; }
+        let (dx, dy) = bigmap_origin();
+        let (ix, iy) = (self.mouse.0 as i32, self.mouse.1 as i32);
+        if !in_rect(ix, iy, dx + 14, dy + 48, 720, 390) { return false; }
+        let count = self.big_map_current().map(|r| r.npcs.len()).unwrap_or(0);
+        let max_scroll = count.saturating_sub(18);
+        if delta < 0 {
+            self.big_map_scroll = (self.big_map_scroll + 1).min(max_scroll);
+        } else {
+            self.big_map_scroll = self.big_map_scroll.saturating_sub(1);
+        }
+        true
+    }
+
+    /// 所有新面板的命中区域（供 `mouse_over_ui` 复用）。
+    pub(crate) fn panel_mouse_over(&self, ix: i32, iy: i32) -> bool {
+        if self.confirm_box.is_some() {
+            let (dx, dy) = message_origin();
+            if in_rect(ix, iy, dx, dy, MESSAGE_W, MESSAGE_H) { return true; }
+        }
+        if self.input_box.is_some() {
+            let (dx, dy) = input_origin();
+            if in_rect(ix, iy, dx, dy, INPUT_W, INPUT_H) { return true; }
+        }
+        let rects: [(bool, i32, i32, i32, i32); 9] = [
+            (self.show_big_map, bigmap_origin().0, bigmap_origin().1, BIGMAP_W, BIGMAP_H),
+            (self.show_help, help_origin().0, help_origin().1, HELP_W, HELP_H),
+            (self.show_friend, friend_origin().0, friend_origin().1, FRIEND_W, FRIEND_H),
+            (self.show_memo, (W - 196) / 2, (H - 166) / 2, 196, 166),
+            (self.show_group, group_origin().0, group_origin().1, GROUP_W, GROUP_H),
+            (self.show_mentor, mentor_origin().0, mentor_origin().1, MENTOR_W, MENTOR_H),
+            (self.show_relationship, rel_origin().0, rel_origin().1, REL_W, REL_H),
+            (self.show_guild, guild_origin().0, guild_origin().1, GUILD_W, GUILD_H),
+            (false, 0, 0, 0, 0),
+        ];
+        for &(show, x, y, w, h) in &rects {
+            if show && in_rect(ix, iy, x, y, w, h) { return true; }
+        }
+        false
+    }
+
+    /// 面板层统一绘制（在 NPC 对话框之上、tooltip 之下）。
+    fn draw_panel_layer(&mut self, canvas: &mut Canvas<Window>) {
+        if self.show_big_map { self.draw_big_map_dialog(canvas); }
+        if self.show_help { self.draw_help_dialog(canvas); }
+        if self.show_friend { self.draw_friend_dialog(canvas); }
+        if self.show_memo { self.draw_memo_dialog(canvas); }
+        if self.show_group { self.draw_group_dialog(canvas); }
+        if self.show_mentor { self.draw_mentor_dialog(canvas); }
+        if self.show_relationship { self.draw_relationship_dialog(canvas); }
+        if self.show_guild { self.draw_guild_dialog(canvas); }
+        if let Some(state) = self.input_box.clone() { self.draw_input_box(canvas, &state); }
+        if let Some(state) = self.confirm_box.clone() { self.draw_message_box(canvas, &state); }
+    }
+
+    /// 大地图（原版 `BigMapDialog`）。
+    fn draw_big_map_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = bigmap_origin();
+        self.draw_image(canvas, "Title", 820, dx, dy, false);
+        let record = self.big_map_current();
+        let title = record.as_ref().map(|r| r.title.clone())
+            .unwrap_or_else(|| self.game.map_title.clone());
+        self.draw_centered(canvas, &title, dx + 19, dy + 6, 699, 20, 10, Color::WHITE);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 735, dy + 3, 24, 21);
+
+        // 世界地图模式：显示整幅大陆图并隐藏其余控件。
+        if self.big_map_world {
+            self.draw_image(canvas, "Prguse2", 1360, dx + 10, dy, false);
+            self.draw_centered(canvas, "世界地图", dx + 19, dy + 6, 699, 20, 10, Color::WHITE);
+            return;
+        }
+
+        let (vx, vy, dw, dh, map_w, map_h) = self.big_map_viewport();
+        // 底图：MMap 帧按视口尺寸等比缩放（原版 ViewPort + ScaleX）。
+        let frame_size = self.gfx.true_size("MMap", self.game.big_map as usize);
+        self.draw_src(canvas, "MMap", self.game.big_map as usize,
+                      (0, 0, frame_size.0, frame_size.1), (vx, vy, dw, dh));
+        self.ui_stroke(canvas, vx, vy, dw, dh, Color::RGBA(120, 120, 120, 180));
+
+        // 鼠标悬停时显示地图坐标（原版 CoordinateLabel）。
+        let (mx, my) = (self.mouse.0 as i32, self.mouse.1 as i32);
+        self.big_map_hover = self.big_map_coord(mx, my);
+        if let Some((hx, hy)) = self.big_map_hover {
+            self.draw_left_vcenter(canvas, &format!("[ {hx}, {hy} ]"),
+                                   dx + 519, dy + 435, 120, 18, 9, Color::WHITE);
+        }
+        self.draw_big_map_dots(canvas, vx, vy, dw, dh, map_w, map_h, record.as_ref());
+
+        // 传送点 / NPC 列表（最多 18 行，每行 140x25，行距 21）。
+        let npcs = record.as_ref().map(|r| r.npcs.clone()).unwrap_or_default();
+        let max_scroll = npcs.len().saturating_sub(18);
+        if self.big_map_scroll > max_scroll { self.big_map_scroll = max_scroll; }
+        for row in 0..18usize {
+            let idx = self.big_map_scroll + row;
+            let Some(npc) = npcs.get(idx) else { break };
+            let ry = dy + 50 + row as i32 * 21;
+            let selected = self.big_map_selected == Some(idx);
+            if selected {
+                self.ui_fill(canvas, dx + 590, ry, 140, 20, Color::RGBA(90, 70, 40, 140));
+            }
+            let colour = if selected { Color::RGB(210, 160, 90) } else { Color::WHITE };
+            self.draw_left_vcenter(canvas, &format_npc_name(&npc.name),
+                                   dx + 592, ry, 136, 20, 9, colour);
+        }
+        // 选中的 NPC 在视口里高亮标记。
+        if let Some(idx) = self.big_map_selected {
+            if let Some(npc) = npcs.get(idx) {
+                let px = vx + (npc.x as i64 * dw as i64 / map_w.max(1) as i64) as i32;
+                let py = vy + (npc.y as i64 * dh as i64 / map_h.max(1) as i64) as i32;
+                self.ui_fill(canvas, px - 4, py - 4, 9, 9, Color::RGB(255, 215, 0));
+                self.ui_stroke(canvas, px - 5, py - 5, 11, 11, Color::WHITE);
+            }
+        }
+
+        // 滚动条（原版仅在 NPC 数 > 18 时显示）与上下按钮。
+        self.draw_ui_button(canvas, "Prguse2", 197, 198, 199, dx + 739, dy + 48, 12, 12);
+        self.draw_ui_button(canvas, "Prguse2", 207, 208, 209, dx + 739, dy + 417, 12, 12);
+        if npcs.len() > 18 {
+            let max_scroll = npcs.len() - 18;
+            let bar_y = dy + 61 + (337 * self.big_map_scroll / max_scroll.max(1)) as i32;
+            self.draw_image(canvas, "Prguse2", 205, dx + 739, bar_y, false);
+            self.draw_image(canvas, "Prguse2", 206, dx + 739, bar_y, false);
+        }
+
+        // 搜索框与搜索按钮。
+        self.ui_fill(canvas, dx + 59, dy + 468, 130, 18, Color::RGBA(10, 20, 10, 220));
+        self.ui_stroke(canvas, dx + 59, dy + 468, 130, 18, Color::RGB(70, 130, 70));
+        let search = if self.big_map_search.is_empty() {
+            "搜索地图 / NPC".to_string()
+        } else {
+            self.big_map_search.clone()
+        };
+        self.draw_left_vcenter(canvas, &search, dx + 62, dy + 468, 126, 18, 9, Color::RGB(180, 220, 180));
+        self.draw_ui_button(canvas, "Prguse2", 1340, 1341, 1342, dx + 23, dy + 464, 32, 30);
+        self.draw_ui_button(canvas, "Title", 827, 828, 829, dx + 250, dy + 467, 80, 25);
+        self.draw_ui_button(canvas, "Title", 824, 825, 826, dx + 400, dy + 467, 80, 25);
+        self.draw_ui_button(canvas, "Title", 821, 822, 823, dx + 638, dy + 432, 80, 25);
+    }
+
+    /// 大地图彩点：自己/队友蓝、其他玩家白、NPC 绿、怪红（同原版小地图规则）。
+    fn draw_big_map_dots(&mut self, canvas: &mut Canvas<Window>,
+                         vx: i32, vy: i32, dw: i32, dh: i32, map_w: i32, map_h: i32,
+                         record: Option<&MapRecordView>) {
+        let dot = |app: &Self, canvas: &mut Canvas<Window>, x: i32, y: i32, colour: Color| {
+            let px = vx + (x as i64 * dw as i64 / map_w.max(1) as i64) as i32;
+            let py = vy + (y as i64 * dh as i64 / map_h.max(1) as i64) as i32;
+            if in_rect(px, py, vx, vy, dw, dh) { app.ui_fill(canvas, px - 1, py - 1, 3, 3, colour); }
+        };
+        if let Some(record) = record {
+            for npc in &record.npcs {
+                dot(self, canvas, npc.x, npc.y, Color::RGB(0, 230, 0));
+            }
+        }
+        for m in self.game.monsters.values() {
+            dot(self, canvas, m.x, m.y, Color::RGB(230, 40, 40));
+        }
+        for p in self.game.others.values() {
+            let teammate = self.group_members.iter().any(|n| n == &p.name);
+            dot(self, canvas, p.x, p.y,
+                if teammate { Color::RGB(60, 140, 255) } else { Color::RGB(235, 235, 235) });
+        }
+        dot(self, canvas, self.game.x, self.game.y, Color::RGB(60, 140, 255));
+    }
+
+    /// 帮助（原版 `HelpDialog`）。
+    fn draw_help_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = help_origin();
+        self.draw_image(canvas, "Prguse", 920, dx, dy, false);
+        self.draw_image(canvas, "Title", 57, dx + 18, dy + 9, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 509, dy + 3, 24, 21);
+        self.draw_ui_button(canvas, "Prguse2", 240, 241, 242, dx + 210, dy + 485, 16, 16);
+        self.draw_ui_button(canvas, "Prguse2", 243, 244, 245, dx + 310, dy + 485, 16, 16);
+        let page = self.help_page.min(HELP_PAGES - 1);
+        self.draw_centered(canvas, &format!("{} / {}", page + 1, HELP_PAGES),
+                           dx + 230, dy + 480, 80, 20, 9, Color::WHITE);
+        self.draw_centered(canvas, &format!("{}. {}", page + 1, HELP_TITLES[page]),
+                           dx + 135, dy + 4, 242, 30, 10, Color::WHITE);
+        if page < 3 {
+            self.draw_left_vcenter(canvas, "快捷键", dx + 13, dy + 75, 100, 22, 10, Color::WHITE);
+            self.draw_left_vcenter(canvas, "说明", dx + 114, dy + 75, 200, 22, 10, Color::WHITE);
+            for (i, (key, info)) in help_shortcuts(page).iter().enumerate() {
+                let ry = dy + 107 + i as i32 * 20;
+                self.draw_left_vcenter(canvas, key, dx + 18, ry, 95, 20, 9, Color::YELLOW);
+                self.draw_left_vcenter(canvas, info, dx + 119, ry, 380, 20, 9, Color::WHITE);
+            }
+        } else {
+            // 内容区域 (12,35)，图页标题下再向下 40（原版 HelpPage.DisplayImage）。
+            self.draw_image(canvas, "Help", page - 3, dx + 12, dy + 75, false);
+        }
+    }
+}
+
+
+impl App {
+    // -----------------------------------------------------------------------
+    // 好友 / 备注
+    // -----------------------------------------------------------------------
+    fn draw_friend_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = friend_origin();
+        self.draw_image(canvas, "Title", 199, dx, dy, false);
+        self.draw_image(canvas, "Title", 6, dx + 18, dy + 8, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 237, dy + 3, 24, 21);
+        let (friend_tab, black_tab) = if self.friend_blacklist { (163, 166) } else { (164, 167) };
+        self.draw_image(canvas, "Title", friend_tab, dx + 10, dy + 34, false);
+        self.draw_image(canvas, "Title", black_tab, dx + 128, dy + 34, false);
+
+        let list = self.friend_list();
+        let max_page = self.friend_max_page();
+        self.draw_centered(canvas, &format!("{} / {}", self.friend_page + 1, max_page + 1),
+                           dx + 87, dy + 216, 83, 17, 9, Color::WHITE);
+        self.draw_ui_button(canvas, "Prguse2", 240, 241, 242, dx + 70, dy + 218, 16, 16);
+        self.draw_ui_button(canvas, "Prguse2", 243, 244, 245, dx + 171, dy + 218, 16, 16);
+        for (i, friend) in list.iter().skip(self.friend_page * 12).take(12).enumerate() {
+            let (rx, ry) = (dx + (i % 2) as i32 * 115 + 16, dy + 55 + (i as i32 / 2) * 22);
+            if self.friend_selected == Some(friend.index) {
+                self.ui_fill(canvas, rx, ry, 115, 17, Color::RGBA(120, 120, 120, 140));
+            }
+            let colour = if friend.online { Color::RGB(90, 220, 90) } else { Color::WHITE };
+            self.draw_left_vcenter(canvas, &friend.name, rx + 2, ry, 111, 17, 9, colour);
+        }
+        self.draw_ui_button(canvas, "Prguse", 554, 555, 556, dx + 60, dy + 241, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 557, 558, 559, dx + 88, dy + 241, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 560, 561, 562, dx + 116, dy + 241, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 563, 564, 565, dx + 144, dy + 241, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 566, 567, 568, dx + 172, dy + 241, 28, 25);
+    }
+
+    fn draw_memo_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = ((W - 196) / 2, (H - 166) / 2);
+        self.draw_image(canvas, "Title", 209, dx, dy, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 168, dy + 3, 24, 21);
+        let memo = self.friends.iter().find(|f| Some(f.index) == self.friend_selected)
+            .map(|f| f.memo.clone()).unwrap_or_default();
+        self.ui_fill(canvas, dx + 15, dy + 30, 165, 100, Color::RGBA(10, 20, 10, 200));
+        self.ui_stroke(canvas, dx + 15, dy + 30, 165, 100, Color::RGB(70, 130, 70));
+        if !memo.is_empty() {
+            for (i, line) in memo.lines().take(7).enumerate() {
+                self.draw_left_vcenter(canvas, line, dx + 18, dy + 32 + i as i32 * 14, 159, 14, 9, Color::WHITE);
+            }
+        }
+        self.draw_ui_button(canvas, "Title", 382, 383, 384, dx + 30, dy + 133, 76, 25);
+        self.draw_ui_button(canvas, "Title", 385, 386, 387, dx + 115, dy + 133, 76, 25);
+    }
+
+    // -----------------------------------------------------------------------
+    // 组队
+    // -----------------------------------------------------------------------
+    fn draw_group_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = group_origin();
+        self.draw_image(canvas, "Prguse", 120, dx, dy, false);
+        self.draw_image(canvas, "Title", 5, dx + 18, dy + 8, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 206, dy + 3, 24, 21);
+        let names = if self.group_members.is_empty() {
+            vec![self.game.name.clone()]
+        } else {
+            self.group_members.clone()
+        };
+        for (i, name) in names.iter().take(15).enumerate() {
+            let (rx, ry) = if i == 0 {
+                (dx + 16, dy + 33)
+            } else {
+                (dx + ((i as i32 + 1) % 2) * 100 + 16, dy + 55 + ((i as i32 - 1) / 2) * 20)
+            };
+            self.draw_left_vcenter(canvas, name, rx, ry, 100, 18, 9,
+                                   if i == 0 { Color::RGB(90, 220, 90) } else { Color::WHITE });
+        }
+        let (n, h, p) = if self.group_allow { (117, 118, 119) } else { (114, 115, 116) };
+        self.draw_ui_button(canvas, "Prguse", n, h, p, dx + 25, dy + 219, 28, 25);
+        let (a0, a1, a2) = if names.len() <= 1 { (130, 131, 132) } else { (133, 134, 135) };
+        self.draw_ui_button(canvas, "Title", a0, a1, a2, dx + 70, dy + 219, 60, 25);
+        self.draw_ui_button(canvas, "Title", 136, 137, 138, dx + 140, dy + 219, 60, 25);
+    }
+
+    // -----------------------------------------------------------------------
+    // 师徒
+    // -----------------------------------------------------------------------
+    fn draw_mentor_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = mentor_origin();
+        self.draw_image(canvas, "Prguse", 170, dx, dy, false);
+        self.draw_image(canvas, "Title", 51, dx + 18, dy + 8, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 219, dy + 3, 24, 21);
+        self.draw_left_vcenter(canvas, "师父", dx + 15, dy + 41, 80, 16, 9, Color::GRAY);
+        self.draw_left_vcenter(canvas, "徒弟", dx + 15, dy + 94, 80, 16, 9, Color::GRAY);
+        self.draw_left_vcenter(canvas, "徒弟经验", dx + 15, dy + 147, 80, 16, 9, Color::GRAY);
+        if self.mentor_level > 0 {
+            let i_am_mentor = self.game.level as u16 > self.mentor_level;
+            let (mentor, student) = if i_am_mentor {
+                (self.game.name.clone(), self.mentor_name.clone())
+            } else {
+                (self.mentor_name.clone(), self.game.name.clone())
+            };
+            self.draw_left_vcenter(canvas, &mentor, dx + 20, dy + 58, 100, 16, 10, Color::WHITE);
+            self.draw_left_vcenter(canvas, &student, dx + 20, dy + 112, 100, 16, 10, Color::WHITE);
+            self.draw_left_vcenter(canvas, &format!("{}", self.mentor_level), dx + 170, dy + 58, 60, 16, 10, Color::WHITE);
+            self.draw_left_vcenter(canvas, &format!("{}", self.mentee_exp), dx + 20, dy + 163, 150, 16, 9, Color::YELLOW);
+            if self.mentor_online {
+                self.draw_left_vcenter(canvas, "在线", dx + 125, dy + 58, 40, 16, 9, Color::RGB(90, 220, 90));
+                self.draw_left_vcenter(canvas, "在线", dx + 125, dy + 112, 40, 16, 9, Color::RGB(90, 220, 90));
+            }
+        }
+        self.draw_ui_button(canvas, "Prguse", 114, 115, 116, dx + 30, dy + 178, 28, 25);
+        self.draw_ui_button(canvas, "Title", 213, 214, 215, dx + 60, dy + 178, 76, 25);
+        self.draw_ui_button(canvas, "Title", 216, 217, 218, dx + 135, dy + 178, 76, 25);
+    }
+
+    // -----------------------------------------------------------------------
+    // 婚姻
+    // -----------------------------------------------------------------------
+    fn draw_relationship_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = rel_origin();
+        self.draw_image(canvas, "Prguse", 583, dx, dy, false);
+        self.draw_image(canvas, "Title", 52, dx + 18, dy + 8, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 260, dy + 3, 24, 21);
+        let married = !self.lover_name.is_empty();
+        let date = if self.lover_date > 0 {
+            crate::ui::format_unix_date(self.lover_date)
+        } else {
+            String::new()
+        };
+        let lines = if married {
+            vec![
+                format!("配偶：{}", self.lover_name),
+                format!("结婚日期：{date}"),
+                format!("结婚天数：{}", self.married_days),
+                if self.lover_map.is_empty() {
+                    "TA 不在线".to_string()
+                } else {
+                    format!("TA 所在：{}", self.lover_map)
+                },
+            ]
+        } else {
+            vec!["未结婚".to_string(), "结婚日期：".to_string(), "结婚天数：0".to_string(), "TA 不在线".to_string()]
+        };
+        for (i, line) in lines.iter().enumerate() {
+            self.draw_left_vcenter(canvas, line, dx + 30, dy + 40 + i as i32 * 25,
+                                   200, 24, 10, Color::RGB(211, 211, 211));
+        }
+        self.draw_ui_button(canvas, "Prguse", 600, 601, 602, dx + 85, dy + 164, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 610, 611, 612, dx + 50, dy + 164, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 616, 617, 618, dx + 120, dy + 164, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 437, 438, 439, dx + 155, dy + 164, 28, 25);
+        self.draw_ui_button(canvas, "Prguse", 566, 567, 568, dx + 190, dy + 164, 28, 25);
+    }
+
+    // -----------------------------------------------------------------------
+    // 行会
+    // -----------------------------------------------------------------------
+    fn draw_guild_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = guild_origin();
+        self.draw_image(canvas, "Prguse", 180, dx, dy, false);
+        self.draw_image(canvas, "Title", 25, dx + 18, dy + 9, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 565, dy + 4, 24, 21);
+        self.draw_image(canvas, "Title", if self.guild_tab == 0 { 94 } else { 93 }, dx + 20, dy + 38, false);
+        self.draw_image(canvas, "Title", if self.guild_tab == 1 { 100 } else { 99 }, dx + 91, dy + 38, false);
+        self.draw_image(canvas, "Title", if self.guild_tab == 2 { 103 } else { 103 }, dx + 501, dy + 38, false);
+        let st = self.guild_status.clone();
+        match self.guild_tab {
+            0 => {
+                self.draw_image(canvas, "Prguse", 1852, dx + 13, dy + 61, false);
+                self.draw_left_vcenter(canvas, &format!("行会：{}", st.guild_name),
+                                       dx + 20, dy + 65, 300, 22, 10, Color::WHITE);
+                let notice = self.guild_notice.clone();
+                for (i, line) in notice.iter().take(16).enumerate() {
+                    self.draw_left_vcenter(canvas, line, dx + 22, dy + 95 + i as i32 * 18,
+                                           300, 18, 9, Color::RGB(211, 211, 211));
+                }
+                self.draw_ui_button(canvas, "Title", 200, 201, 202, dx + 250, dy + 396, 76, 25);
+            }
+            1 => {
+                self.draw_image(canvas, "Prguse", 1852, dx + 13, dy + 61, false);
+                let mut row = 0;
+                for rank in self.guild_ranks.clone() {
+                    if row >= 16 { break; }
+                    self.draw_left_vcenter(canvas, &format!("【{}】", rank.name),
+                                           dx + 20, dy + 65 + row * 18, 300, 18, 9, Color::YELLOW);
+                    row += 1;
+                    for member in rank.members {
+                        if row >= 16 { break; }
+                        let colour = if member.online { Color::RGB(90, 220, 90) } else { Color::WHITE };
+                        self.draw_left_vcenter(canvas, &member.name,
+                                               dx + 28, dy + 65 + row * 18, 280, 18, 9, colour);
+                        row += 1;
+                    }
+                }
+            }
+            _ => {
+                self.draw_image(canvas, "Prguse", 1850, dx + 365, dy + 62, false);
+                let rows = [
+                    format!("行会名称：{}", st.guild_name),
+                    format!("我的职位：{}", st.guild_rank_name),
+                    format!("行会等级：{}", st.level),
+                    format!("行会经验：{} / {}", st.experience, st.max_experience),
+                    format!("行会金币：{}", st.gold),
+                    format!("成员：{} / {}", st.member_count, st.max_members),
+                    format!("剩余点数：{}", st.spare_points),
+                ];
+                for (i, line) in rows.iter().enumerate() {
+                    self.draw_left_vcenter(canvas, line, dx + 375, dy + 70 + i as i32 * 26,
+                                           200, 24, 10, Color::WHITE);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 通用输入框 / 消息框
+    // -----------------------------------------------------------------------
+    fn draw_input_box(&mut self, canvas: &mut Canvas<Window>, state: &InputBoxState) {
+        let (dx, dy) = input_origin();
+        self.draw_image(canvas, "Prguse", 660, dx, dy, false);
+        self.draw_left_vcenter(canvas, &state.title, dx + 25, dy + 25, 235, 40, 10, Color::WHITE);
+        self.ui_fill(canvas, dx + 23, dy + 86, 240, 19, Color::RGBA(10, 20, 10, 220));
+        self.ui_stroke(canvas, dx + 23, dy + 86, 240, 19, Color::RGB(60, 170, 60));
+        self.draw_left_vcenter(canvas, &state.value, dx + 26, dy + 86, 234, 19, 10, Color::WHITE);
+        self.draw_ui_button(canvas, "Title", 200, 201, 202, dx + 60, dy + 123, 76, 25);
+        self.draw_ui_button(canvas, "Title", 203, 204, 205, dx + 160, dy + 123, 76, 25);
+    }
+
+    fn draw_message_box(&mut self, canvas: &mut Canvas<Window>, state: &ConfirmState) {
+        let (dx, dy) = message_origin();
+        self.draw_image(canvas, "Prguse", 360, dx, dy, false);
+        self.draw_left_vcenter(canvas, &state.text, dx + 35, dy + 35, 390, 110, 10, Color::WHITE);
+        self.draw_ui_button(canvas, "Title", 206, 207, 208, dx + 260, dy + 157, 76, 25);
+        self.draw_ui_button(canvas, "Title", 210, 211, 212, dx + 360, dy + 157, 76, 25);
+    }
+
+    // -----------------------------------------------------------------------
+    // 面板点击（最上层优先）
+    // -----------------------------------------------------------------------
+    pub(crate) fn panel_click(&mut self, ix: i32, iy: i32, left: bool, right: bool) -> bool {
+        // 1. 确认框 / 输入框为模态层，优先吞掉所有点击。
+        if let Some(state) = self.confirm_box.clone() {
+            let (dx, dy) = message_origin();
+            let _ = state;
+            if in_rect(ix, iy, dx + 260, dy + 157, 76, 25) {
+                self.confirm_message_box(true);
+            } else if in_rect(ix, iy, dx + 360, dy + 157, 76, 25) {
+                self.confirm_message_box(false);
+            }
+            return in_rect(ix, iy, dx, dy, MESSAGE_W, MESSAGE_H);
+        }
+        if self.input_box.is_some() {
+            let (dx, dy) = input_origin();
+            if in_rect(ix, iy, dx + 60, dy + 123, 76, 25) {
+                self.confirm_input_box();
+            } else if in_rect(ix, iy, dx + 160, dy + 123, 76, 25) {
+                self.input_box = None;
+                self.focus = InputFocus::None;
+            } else if in_rect(ix, iy, dx + 23, dy + 86, 240, 19) {
+                self.focus = InputFocus::InputBox;
+            }
+            return in_rect(ix, iy, dx, dy, INPUT_W, INPUT_H);
+        }
+        // 2. 其余面板按绘制逆序（最上层优先）判定，只有点进面板矩形才处理。
+        let panel_rects: [(bool, i32, i32, i32, i32, usize); 8] = [
+            (self.show_guild, guild_origin().0, guild_origin().1, GUILD_W, GUILD_H, 7),
+            (self.show_relationship, rel_origin().0, rel_origin().1, REL_W, REL_H, 6),
+            (self.show_mentor, mentor_origin().0, mentor_origin().1, MENTOR_W, MENTOR_H, 5),
+            (self.show_group, group_origin().0, group_origin().1, GROUP_W, GROUP_H, 4),
+            (self.show_memo, (W - 196) / 2, (H - 166) / 2, 196, 166, 3),
+            (self.show_friend, friend_origin().0, friend_origin().1, FRIEND_W, FRIEND_H, 2),
+            (self.show_help, help_origin().0, help_origin().1, HELP_W, HELP_H, 1),
+            (self.show_big_map, bigmap_origin().0, bigmap_origin().1, BIGMAP_W, BIGMAP_H, 0),
+        ];
+        for &(show, dx, dy, w, h, which) in &panel_rects {
+            if !in_rect(ix, iy, dx, dy, w, h) { continue; }
+            if !show { continue; }
+            return match which {
+                7 => self.guild_click(ix, iy),
+                6 => self.relationship_click(ix, iy),
+                5 => self.mentor_click(ix, iy),
+                4 => self.group_click(ix, iy),
+                3 => self.memo_click(ix, iy),
+                2 => self.friend_click(ix, iy),
+                1 => self.help_click(ix, iy),
+                _ => {
+                    let (bx, by) = bigmap_origin();
+                    if in_rect(ix, iy, bx + 735, by + 3, 24, 21) {
+                        self.show_big_map = false;
+                        self.big_map_world = false;
+                        self.big_map_hover = None;
+                        true
+                    } else if self.big_map_world {
+                        if in_rect(ix, iy, bx + 10, by, 740, 500) { self.big_map_world = false; }
+                        true
+                    } else {
+                        self.big_map_click(ix, iy, left, right)
+                    }
+                }
+            };
+        }
+        false
+    }
+
+    fn help_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = help_origin();
+        if in_rect(ix, iy, dx + 509, dy + 3, 24, 21) {
+            self.show_help = false;
+        } else if in_rect(ix, iy, dx + 210, dy + 485, 16, 16) {
+            self.help_page = if self.help_page == 0 { HELP_PAGES - 1 } else { self.help_page - 1 };
+        } else if in_rect(ix, iy, dx + 310, dy + 485, 16, 16) {
+            self.help_page = (self.help_page + 1) % HELP_PAGES;
+        }
+        true
+    }
+
+    fn memo_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = ((W - 196) / 2, (H - 166) / 2);
+        if in_rect(ix, iy, dx + 168, dy + 3, 24, 21) || in_rect(ix, iy, dx + 115, dy + 133, 76, 25) {
+            self.show_memo = false;
+        } else if in_rect(ix, iy, dx + 30, dy + 133, 76, 25) {
+            if let Some(index) = self.friend_selected {
+                let memo = self.friends.iter().find(|f| f.index == index)
+                    .map(|f| f.memo.clone()).unwrap_or_default();
+                self.show_memo = false;
+                self.open_input_box("请输入备注内容", &memo, InputAction::AddMemo(index));
+            }
+        }
+        true
+    }
+
+    fn big_map_click(&mut self, ix: i32, iy: i32, left: bool, right: bool) -> bool {
+        let (dx, dy) = bigmap_origin();
+        let record = self.big_map_current();
+        let npcs = record.map(|r| r.npcs.clone()).unwrap_or_default();
+        // 搜索 / 世界地图 / 我的位置 / 传送到 NPC
+        if in_rect(ix, iy, dx + 23, dy + 464, 32, 30) || in_rect(ix, iy, dx + 59, dy + 468, 130, 18) {
+            let text = self.big_map_search.clone();
+            self.open_input_box("搜索地图或 NPC 名称", &text, InputAction::BigMapSearch);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 250, dy + 467, 80, 25) {
+            self.big_map_world = true;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 400, dy + 467, 80, 25) {
+            self.big_map_selected = None;
+            self.big_map_scroll = 0;
+            self.push_hint("已定位到当前位置");
+            return true;
+        }
+        if in_rect(ix, iy, dx + 638, dy + 432, 80, 25) {
+            let Some(idx) = self.big_map_selected else {
+                self.push_hint("请先选择一个 NPC");
+                return true;
+            };
+            if npcs.get(idx).map(|n| n.can_teleport_to).unwrap_or(false) {
+                self.push_hint(&format!("传送到该 NPC 需要 {} 金币（暂未开放）", self.big_map_teleport_cost));
+            } else {
+                self.push_hint("该 NPC 不支持传送");
+            }
+            return true;
+        }
+        let max_scroll = npcs.len().saturating_sub(18);
+        if in_rect(ix, iy, dx + 739, dy + 48, 12, 12) {
+            self.big_map_scroll = self.big_map_scroll.saturating_sub(1);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 739, dy + 417, 12, 12) {
+            self.big_map_scroll = (self.big_map_scroll + 1).min(max_scroll);
+            return true;
+        }
+        for row in 0..18usize {
+            let idx = self.big_map_scroll + row;
+            if idx >= npcs.len() { break; }
+            if in_rect(ix, iy, dx + 590, dy + 50 + row as i32 * 21, 140, 21) {
+                self.big_map_selected = if self.big_map_selected == Some(idx) { None } else { Some(idx) };
+                return true;
+            }
+        }
+        // 地图视口：左键寻路 / 右键传送到坐标（本客户端暂无寻路与传送协议，显示坐标提示）。
+        if let Some((mx, my)) = self.big_map_coord(ix, iy) {
+            if left {
+                self.push_hint(&format!("寻路目标坐标 [{mx}, {my}]（自动寻路暂未开放）"));
+            } else if right {
+                self.push_hint(&format!("传送到坐标 [{mx}, {my}] 暂未开放"));
+            }
+            return true;
+        }
+        let _ = left;
+        let _ = right;
+        in_rect(ix, iy, dx, dy, BIGMAP_W, BIGMAP_H)
+    }
+
+    fn friend_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = friend_origin();
+        if in_rect(ix, iy, dx + 237, dy + 3, 24, 21) {
+            self.show_friend = false;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 10, dy + 34, 124, 21) {
+            self.friend_blacklist = false;
+            self.friend_page = 0;
+            self.friend_selected = None;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 128, dy + 34, 124, 21) {
+            self.friend_blacklist = true;
+            self.friend_page = 0;
+            self.friend_selected = None;
+            return true;
+        }
+        let max_page = self.friend_max_page();
+        if in_rect(ix, iy, dx + 70, dy + 218, 16, 16) {
+            self.friend_page = if self.friend_page == 0 { max_page } else { self.friend_page - 1 };
+            return true;
+        }
+        if in_rect(ix, iy, dx + 171, dy + 218, 16, 16) {
+            self.friend_page = if self.friend_page >= max_page { 0 } else { self.friend_page + 1 };
+            return true;
+        }
+        let list = self.friend_list();
+        for (i, friend) in list.iter().skip(self.friend_page * 12).take(12).enumerate() {
+            let (rx, ry) = (dx + (i % 2) as i32 * 115 + 16, dy + 55 + (i as i32 / 2) * 22);
+            if in_rect(ix, iy, rx, ry, 115, 17) {
+                self.friend_selected = Some(friend.index);
+                return true;
+            }
+        }
+        const BTNS: [(i32, usize); 5] = [(60, 0), (88, 1), (116, 2), (144, 3), (172, 4)];
+        for &(bx, kind) in &BTNS {
+            if !in_rect(ix, iy, dx + bx, dy + 241, 28, 25) { continue; }
+            let selected = self.friends.iter().find(|f| Some(f.index) == self.friend_selected).cloned();
+            match kind {
+                0 => self.open_input_box(
+                    if self.friend_blacklist { "请输入要加入黑名单的玩家名" } else { "请输入好友名称" },
+                    "", if self.friend_blacklist { InputAction::BlockFriend } else { InputAction::AddFriend }),
+                1 => {
+                    if let Some(f) = selected {
+                        self.open_confirm(&format!("确定要删除「{}」吗？", f.name),
+                                         ConfirmAction::RemoveFriend(f.index));
+                    } else { self.push_hint("请先选择一位好友"); }
+                }
+                2 => {
+                    if selected.is_some() { self.show_memo = true; }
+                    else { self.push_hint("请先选择一位好友"); }
+                }
+                3 => self.push_hint("邮件系统暂未开放"),
+                4 => {
+                    if let Some(f) = selected {
+                        if f.online {
+                            self.chat_input = format!("/{} ", f.name);
+                            self.focus = InputFocus::Chat;
+                        } else { self.push_hint("该玩家当前不在线"); }
+                    } else { self.push_hint("请先选择一位好友"); }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, FRIEND_W, FRIEND_H)
+    }
+
+    fn group_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = group_origin();
+        if in_rect(ix, iy, dx + 206, dy + 3, 24, 21) {
+            self.show_group = false;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 25, dy + 219, 28, 25) {
+            self.send(ClientMessage::SwitchGroup { allow: !self.group_allow });
+            return true;
+        }
+        if in_rect(ix, iy, dx + 70, dy + 219, 60, 25) {
+            self.open_input_box("请输入要邀请的玩家名", "", InputAction::AddMember);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 140, dy + 219, 60, 25) {
+            self.open_input_box("请输入要移除的玩家名", "", InputAction::DelMember);
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, GROUP_W, GROUP_H)
+    }
+
+    fn mentor_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = mentor_origin();
+        if in_rect(ix, iy, dx + 219, dy + 3, 24, 21) {
+            self.show_mentor = false;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 30, dy + 178, 28, 25) {
+            self.send(ClientMessage::AllowMentor);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 60, dy + 178, 76, 25) {
+            self.open_input_box("请输入师父/徒弟名称", "", InputAction::AddMentor);
+            return true;
+        }
+        if in_rect(ix, iy, dx + 135, dy + 178, 76, 25) {
+            self.open_confirm("确定要解除师徒关系吗？", ConfirmAction::CancelMentor);
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, MENTOR_W, MENTOR_H)
+    }
+
+    fn relationship_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = rel_origin();
+        if in_rect(ix, iy, dx + 260, dy + 3, 24, 21) {
+            self.show_relationship = false;
+            return true;
+        }
+        let buttons: [(i32, u8); 5] = [(85, 0), (50, 1), (120, 2), (155, 3), (190, 4)];
+        for &(bx, kind) in &buttons {
+            if !in_rect(ix, iy, dx + bx, dy + 164, 28, 25) { continue; }
+            match kind {
+                0 => self.send(ClientMessage::MarriageRequest),
+                1 => self.send(ClientMessage::ChangeMarriage),
+                2 => self.open_confirm("确定要申请离婚吗？", ConfirmAction::Divorce),
+                3 => self.push_hint("邮件系统暂未开放"),
+                4 => {
+                    if !self.lover_name.is_empty() {
+                        self.chat_input = format!("/{} ", self.lover_name);
+                        self.focus = InputFocus::Chat;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, REL_W, REL_H)
+    }
+
+    fn guild_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = guild_origin();
+        if in_rect(ix, iy, dx + 565, dy + 4, 24, 21) {
+            self.show_guild = false;
+            return true;
+        }
+        if in_rect(ix, iy, dx + 20, dy + 38, 71, 21) { self.guild_tab = 0; return true; }
+        if in_rect(ix, iy, dx + 91, dy + 38, 71, 21) { self.guild_tab = 1; return true; }
+        if in_rect(ix, iy, dx + 501, dy + 38, 71, 21) { self.guild_tab = 2; return true; }
+        if self.guild_tab == 0 && in_rect(ix, iy, dx + 250, dy + 396, 76, 25) {
+            self.open_input_box("请输入新的一行行会公告", "", InputAction::EditNotice);
+            return true;
+        }
+        in_rect(ix, iy, dx, dy, GUILD_W, GUILD_H)
+    }
+}
+
+/// 把 Unix 秒时间戳格式化为 `YYYY-MM-DD`（无chrono依赖，仅用于婚姻日期展示）。
+pub(crate) fn format_unix_date(secs: i64) -> String {
+    if secs <= 0 { return String::new(); }
+    let days = secs / 86_400;
+    // 1970-01-01 起算，按 400 年周期内的闰年规则逐日推进（仅显示，精度足够）。
+    let mut year = 1970i64;
+    let mut remaining = days;
+    loop {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let len = if leap { 366 } else { 365 };
+        if remaining < len { break; }
+        remaining -= len;
+        year += 1;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0usize;
+    while month < 12 && remaining >= months[month] {
+        remaining -= months[month];
+        month += 1;
+    }
+    format!("{:04}-{:02}-{:02}", year, month + 1, remaining + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustcrystal_common::protocol::{GuildMemberView, MapNpcView, WorldMapSetupView};
 
     #[test]
     fn main_and_chat_layout_matches_crystal_1024x768() {
@@ -2313,10 +3206,11 @@ mod tests {
         assert!(app.mouse_over_ui(dx + 10, dy + 10));
         assert!(app.mouse_over_ui(dx + 10, 620), "菜单跨过主界面顶边也属于界面");
 
-        // 点击帮助（第 2 项 y=50）写入提示且菜单保留
+        // 点击帮助（第 2 项 y=50）打开帮助面板且菜单保留
         let before = app.game.chat.len();
         app.game_click_btn((dx + 3 + 5) as f32, (dy + 50 + 5) as f32, 0, false);
-        assert_eq!(app.game.chat.len(), before + 1);
+        assert!(app.show_help, "帮助按钮应打开 HelpDialog");
+        assert_eq!(app.game.chat.len(), before);
         assert!(app.show_menu);
         // 点击登出（第 1 项 y=31）关闭菜单
         app.game_click_btn((dx + 3 + 5) as f32, (dy + 31 + 5) as f32, 0, false);
@@ -2358,4 +3252,301 @@ mod tests {
         assert!(!app.skill_mode);
         assert_eq!(app.skill_bar_for_fkey(true), Some(1));
     }
+
+    // -----------------------------------------------------------------------
+    // 大地图 / 帮助 / 社交面板
+    // -----------------------------------------------------------------------
+    fn panel_app() -> App {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        app.game.big_map = 1;
+        app.game.map_index = 0;
+        app.game.map_width = 600;
+        app.game.map_height = 400;
+        app.game.name = "测试侠".into();
+        app
+    }
+
+    #[test]
+    fn bigmap_origin_records_and_coordinate_scaling_match_original() {
+        assert_eq!(bigmap_origin(), (132, 134));
+        assert_eq!(help_origin(), (244, 129));
+        assert_eq!(friend_origin(), (380, 248));
+        assert_eq!(group_origin(), (396, 259));
+        assert_eq!(mentor_origin(), (390, 280));
+        assert_eq!(rel_origin(), (370, 287));
+        assert_eq!(guild_origin(), (217, 168));
+        assert_eq!(input_origin(), (368, 306));
+        assert_eq!(message_origin(), (284, 289));
+        assert_eq!(HELP_TITLES.len(), HELP_PAGES);
+        assert_eq!(format_npc_name("比奇_铁匠_老王"), "(比奇)(铁匠)老王");
+        assert_eq!(format_unix_date(0), "");
+        assert_eq!(format_unix_date(86_400), "1970-01-02");
+
+        let mut app = panel_app();
+        let (vx, vy, dw, dh, mw, mh) = app.big_map_viewport();
+        assert_eq!((vx, vy), (132 + 14, 134 + 52), "图库帧缺失时视口退回 568x380 左上角");
+        assert_eq!((mw, mh), (600, 400));
+        assert_eq!(app.big_map_coord(vx + dw / 2, vy + dh / 2), Some((300, 200)));
+        assert_eq!(app.big_map_coord(vx - 5, vy - 5), None);
+        assert!(dw > 0 && dh > 0);
+    }
+
+    #[test]
+    fn bigmap_open_world_scroll_and_npc_selection() {
+        let mut app = panel_app();
+        let npcs: Vec<_> = (0..22).map(|i| MapNpcView {
+            index: i, name: format!("地图_NPC{i}"), x: i * 10, y: i * 5,
+            show_on_big_map: true, ..Default::default()
+        }).collect();
+        app.big_map_records.insert(0, MapRecordView {
+            title: "比奇省".into(), width: 600, height: 400, big_map: 1,
+            movements: Vec::new(), npcs,
+        });
+        app.toggle_panel("bigmap");
+        assert!(app.show_big_map);
+        let (dx, dy) = bigmap_origin();
+        assert!(app.mouse_over_ui(dx + 100, dy + 100));
+        // 世界地图按钮与返回
+        app.game_click_btn((dx + 250 + 5) as f32, (dy + 467 + 5) as f32, 0, false);
+        assert!(app.big_map_world);
+        app.game_click_btn((dx + 300) as f32, (dy + 200) as f32, 0, false);
+        assert!(!app.big_map_world);
+        // NPC 行点击选中/取消，滚动按钮与滚轮
+        app.game_click_btn((dx + 600) as f32, (dy + 55) as f32, 0, false);
+        assert_eq!(app.big_map_selected, Some(0));
+        app.game_click_btn((dx + 600) as f32, (dy + 55) as f32, 0, false);
+        assert_eq!(app.big_map_selected, None);
+        app.game_click_btn((dx + 739 + 5) as f32, (dy + 417 + 5) as f32, 0, false);
+        assert_eq!(app.big_map_scroll, 1);
+        app.game_click_btn((dx + 739 + 5) as f32, (dy + 48 + 5) as f32, 0, false);
+        assert_eq!(app.big_map_scroll, 0);
+        app.mouse = ((dx + 600) as f32, (dy + 100) as f32);
+        assert!(app.scroll_big_map(-1));
+        assert_eq!(app.big_map_scroll, 1);
+        assert!(app.scroll_big_map(1));
+        assert_eq!(app.big_map_scroll, 0);
+        // 我的位置按钮清空选中
+        app.big_map_selected = Some(5);
+        app.game_click_btn((dx + 400 + 5) as f32, (dy + 467 + 5) as f32, 0, false);
+        assert_eq!(app.big_map_selected, None);
+        // 关闭按钮
+        app.game_click_btn((dx + 735 + 5) as f32, (dy + 3 + 5) as f32, 0, false);
+        assert!(!app.show_big_map);
+        assert_eq!(app.big_map_hover, None);
+    }
+
+    #[test]
+    fn bigmap_search_and_map_click_use_input_and_coordinates() {
+        let mut app = panel_app();
+        app.toggle_panel("bigmap");
+        let (dx, dy) = bigmap_origin();
+        app.game_click_btn((dx + 23 + 5) as f32, (dy + 464 + 5) as f32, 0, false);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action), Some(InputAction::BigMapSearch)));
+        assert_eq!(app.focus, InputFocus::InputBox);
+        app.on_text("比奇");
+        app.on_key(Keycode::Return, Mod::empty());
+        assert_eq!(app.big_map_search, "比奇");
+        assert!(app.input_box.is_none());
+        // 地图视口左键给出坐标提示
+        let (vx, vy, dw, dh, _, _) = app.big_map_viewport();
+        let before = app.game.chat.len();
+        app.game_click_btn((vx + dw / 2) as f32, (vy + dh / 2) as f32, 0, false);
+        assert_eq!(app.game.chat.len(), before + 1);
+        assert!(app.game.chat.last().unwrap().contains("寻路"));
+    }
+
+    #[test]
+    fn help_pages_cycle_and_close_like_original() {
+        let mut app = panel_app();
+        app.toggle_panel("help");
+        assert!(app.show_help);
+        let (dx, dy) = help_origin();
+        assert!(app.mouse_over_ui(dx + 20, dy + 20));
+        assert_eq!(app.help_page, 0);
+        // 上一页从 0 循环到最后一页
+        app.game_click_btn((dx + 210 + 5) as f32, (dy + 485 + 5) as f32, 0, false);
+        assert_eq!(app.help_page, HELP_PAGES - 1);
+        app.game_click_btn((dx + 310 + 5) as f32, (dy + 485 + 5) as f32, 0, false);
+        assert_eq!(app.help_page, 0);
+        for _ in 0..5 { app.game_click_btn((dx + 310 + 5) as f32, (dy + 485 + 5) as f32, 0, false); }
+        assert_eq!(app.help_page, 5);
+        assert_eq!(HELP_TITLES[5], "拾取");
+        assert_eq!(help_shortcuts(2).len(), 4);
+        app.game_click_btn((dx + 509 + 5) as f32, (dy + 3 + 5) as f32, 0, false);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn friend_tabs_paging_selection_and_actions() {
+        let mut app = panel_app();
+        app.friends = (0..26).map(|i| FriendView {
+            index: i, name: format!("好友{i}"), memo: String::new(),
+            blocked: i % 3 == 0, online: i % 2 == 0,
+        }).collect();
+        app.toggle_panel("friend");
+        assert!(app.show_friend);
+        let (dx, dy) = friend_origin();
+        assert!(app.mouse_over_ui(dx + 20, dy + 20));
+        assert_eq!(app.friend_list().len(), 17);
+        assert_eq!(app.friend_max_page(), 1);
+        // 黑名单页签
+        app.game_click_btn((dx + 128 + 10) as f32, (dy + 34 + 5) as f32, 0, false);
+        assert!(app.friend_blacklist);
+        assert_eq!(app.friend_list().len(), 9);
+        // 回到好友页并翻页
+        app.game_click_btn((dx + 10 + 10) as f32, (dy + 34 + 5) as f32, 0, false);
+        app.game_click_btn((dx + 171 + 5) as f32, (dy + 218 + 5) as f32, 0, false);
+        assert_eq!(app.friend_page, 1);
+        app.game_click_btn((dx + 70 + 5) as f32, (dy + 218 + 5) as f32, 0, false);
+        assert_eq!(app.friend_page, 0);
+        // 选中第 1 行（好友 2，index=2，在线）
+        app.game_click_btn((dx + 131 + 5) as f32, (dy + 55 + 5) as f32, 0, false);
+        assert_eq!(app.friend_selected, Some(2));
+        // 密语按钮填充聊天框
+        app.game_click_btn((dx + 172 + 5) as f32, (dy + 241 + 5) as f32, 0, false);
+        assert_eq!(app.chat_input, "/好友2 ");
+        assert_eq!(app.focus, InputFocus::Chat);
+        // 删除按钮弹确认框
+        app.game_click_btn((dx + 88 + 5) as f32, (dy + 241 + 5) as f32, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::RemoveFriend(2))));
+        let (cx, cy) = message_origin();
+        app.game_click_btn((cx + 360 + 5) as f32, (cy + 157 + 5) as f32, 0, false);
+        assert!(app.confirm_box.is_none());
+        // 备注按钮打开备注框，OK 打开输入框
+        app.game_click_btn((dx + 116 + 5) as f32, (dy + 241 + 5) as f32, 0, false);
+        assert!(app.show_memo);
+        let (mx, my) = ((W - 196) / 2, (H - 166) / 2);
+        app.game_click_btn((mx + 30 + 5) as f32, (my + 133 + 5) as f32, 0, false);
+        assert!(!app.show_memo);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action),
+                         Some(InputAction::AddMemo(2))));
+        app.on_text("一起打宝");
+        app.on_key(Keycode::Return, Mod::empty());
+        assert!(app.input_box.is_none());
+        // 添加好友按钮
+        app.game_click_btn((dx + 60 + 5) as f32, (dy + 241 + 5) as f32, 0, false);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action), Some(InputAction::AddFriend)));
+        app.on_key(Keycode::Escape, Mod::empty());
+    }
+
+    #[test]
+    fn group_mentor_relationship_and_guild_panels_open_and_click() {
+        let mut app = panel_app();
+        app.guild_status.guild_name = "天下会".into();
+        app.guild_notice = vec!["欢迎加入".into()];
+        app.guild_ranks.push(GuildRankView {
+            name: "会长".into(), options: 255, index: 0,
+            members: vec![GuildMemberView { name: "测试侠".into(), id: 1,
+                                            last_login: 0, has_voted: false, online: true }],
+        });
+        for panel in ["group", "mentor", "relationship", "guild"] {
+            app.toggle_panel(panel);
+        }
+        assert!(app.show_group && app.show_mentor && app.show_relationship && app.show_guild);
+        assert!(app.mouse_over_ui(group_origin().0 + 5, group_origin().1 + 5));
+        assert!(app.mouse_over_ui(mentor_origin().0 + 5, mentor_origin().1 + 5));
+        assert!(app.mouse_over_ui(rel_origin().0 + 5, rel_origin().1 + 5));
+        assert!(app.mouse_over_ui(guild_origin().0 + 5, guild_origin().1 + 5));
+        // 行会页签切换（最上层）
+        let (dx, dy) = guild_origin();
+        app.game_click_btn((dx + 91 + 5) as f32, (dy + 38 + 5) as f32, 0, false);
+        assert_eq!(app.guild_tab, 1);
+        app.game_click_btn((dx + 501 + 5) as f32, (dy + 38 + 5) as f32, 0, false);
+        assert_eq!(app.guild_tab, 2);
+        app.game_click_btn((dx + 20 + 5) as f32, (dy + 38 + 5) as f32, 0, false);
+        assert_eq!(app.guild_tab, 0);
+        app.game_click_btn((dx + 250 + 5) as f32, (dy + 396 + 5) as f32, 0, false);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action), Some(InputAction::EditNotice)));
+        app.confirm_input_box();
+        // 关闭行会与其它重叠面板，只保留组队面板
+        app.game_click_btn((dx + 565 + 5) as f32, (dy + 4 + 5) as f32, 0, false);
+        assert!(!app.show_guild);
+        app.show_mentor = false;
+        app.show_relationship = false;
+        let (gx, gy) = group_origin();
+        app.game_click_btn((gx + 25 + 5) as f32, (gy + 219 + 5) as f32, 0, false);
+        assert!(app.input_box.is_none());
+        app.game_click_btn((gx + 70 + 5) as f32, (gy + 219 + 5) as f32, 0, false);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action), Some(InputAction::AddMember)));
+        app.input_box = None;
+        app.focus = InputFocus::None;
+        app.show_relationship = true;
+        let (rx, ry) = rel_origin();
+        app.game_click_btn((rx + 120 + 5) as f32, (ry + 164 + 5) as f32, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::Divorce)));
+    }
+
+    #[test]
+    fn hotkeys_open_panels_and_escape_closes_topmost() {
+        let mut app = panel_app();
+        let keys = [(Keycode::H, "help"), (Keycode::F, "friend"), (Keycode::P, "group"),
+                    (Keycode::L, "relationship"), (Keycode::G, "guild"),
+                    (Keycode::T, "mentor"), (Keycode::V, "bigmap")];
+        for (key, panel) in keys {
+            app.on_key(key, Mod::empty());
+            let open = match panel {
+                "help" => app.show_help, "friend" => app.show_friend,
+                "group" => app.show_group, "relationship" => app.show_relationship,
+                "guild" => app.show_guild, "mentor" => app.show_mentor,
+                _ => app.show_big_map,
+            };
+            assert!(open, "快捷键 {key:?} 应打开 {panel}");
+        }
+        // 输入框最优先关闭
+        app.open_input_box("测试", "", InputAction::AddFriend);
+        assert!(!app.escape_pressed());
+        assert!(app.input_box.is_none());
+        assert!(app.show_big_map, "第一次 ESC 只关闭输入框");
+        assert!(!app.escape_pressed());
+        assert!(!app.show_big_map, "第二次 ESC 关闭大地图");
+    }
+
+    #[test]
+    fn social_server_messages_update_panel_state() {
+        let mut app = panel_app();
+        app.handle_event(Ok(ServerMessage::FriendUpdate { friends: vec![FriendView {
+            index: 2, name: "好友2".into(), memo: "备注".into(), blocked: false, online: true,
+        }] }));
+        assert_eq!(app.friends.len(), 1);
+        assert_eq!(app.friend_max_page(), 0);
+        app.handle_event(Ok(ServerMessage::SwitchGroup { allow: false }));
+        assert!(!app.group_allow);
+        app.handle_event(Ok(ServerMessage::AddMember { name: "队友".into() }));
+        assert_eq!(app.group_members, vec!["队友".to_string()]);
+        app.handle_event(Ok(ServerMessage::DeleteMember { name: "队友".into() }));
+        assert!(app.group_members.is_empty());
+        app.handle_event(Ok(ServerMessage::GroupInvite { name: "队长".into() }));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::GroupInvite(true))));
+        app.handle_event(Ok(ServerMessage::LoverUpdate {
+            name: "伴侣".into(), date: 86_400, map_name: "比奇省".into(), married_days: 3,
+        }));
+        assert_eq!(app.lover_name, "伴侣");
+        assert_eq!(app.married_days, 3);
+        app.handle_event(Ok(ServerMessage::MentorUpdate {
+            name: "师父".into(), level: 40, online: true, mentee_exp: 500,
+        }));
+        assert_eq!(app.mentor_level, 40);
+        app.handle_event(Ok(ServerMessage::GuildStatus(GuildStatusView {
+            guild_name: "天下会".into(), ..Default::default()
+        })));
+        assert_eq!(app.guild_status.guild_name, "天下会");
+        app.handle_event(Ok(ServerMessage::GuildNoticeChange { notice: vec!["公告".into()] }));
+        assert_eq!(app.guild_notice.len(), 1);
+        app.handle_event(Ok(ServerMessage::GuildNameRequest));
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action), Some(InputAction::GuildName)));
+        app.handle_event(Ok(ServerMessage::NewMapInfo {
+            map_index: 2,
+            info: MapRecordView { title: "盟重省".into(), ..Default::default() },
+        }));
+        assert_eq!(app.big_map_records.get(&2).unwrap().title, "盟重省");
+        app.handle_event(Ok(ServerMessage::WorldMapSetupInfo {
+            setup: WorldMapSetupView::default(), teleport_to_npc_cost: 1000,
+        }));
+        assert_eq!(app.big_map_teleport_cost, 1000);
+    }
+
 }

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$CrystalRoot = ""
 )
 
@@ -54,7 +54,7 @@ if (-not $fullDataDir) {
 $libs = @(
     "ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib",
     "Items.Lib", "StateItem.Lib", "MagIcon.Lib", "MagIcon2.Lib",
-    "MMap.Lib", "UI_32bit.Lib"
+    "MMap.Lib", "UI_32bit.Lib", "Help.Lib"
 )
 foreach ($lib in $libs) {
     $src = Join-Path $fullDataDir $lib

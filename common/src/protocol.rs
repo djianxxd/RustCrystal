@@ -29,6 +29,31 @@ pub mod ids {
         pub const ATTACK: i16 = 47;
         pub const CALL_NPC: i16 = 50;
         pub const MAGIC: i16 = 58;
+        /// 组队（C# 包号 59..62）。
+        pub const SWITCH_GROUP: i16 = 59;
+        pub const ADD_MEMBER: i16 = 60;
+        pub const DEL_MEMBER: i16 = 61;
+        pub const GROUP_INVITE: i16 = 62;
+        /// 婚姻/师徒（C# 包号 87..95）。
+        pub const MARRIAGE_REQUEST: i16 = 87;
+        pub const MARRIAGE_REPLY: i16 = 88;
+        pub const CHANGE_MARRIAGE: i16 = 89;
+        pub const DIVORCE_REQUEST: i16 = 90;
+        pub const ADD_MENTOR: i16 = 92;
+        pub const ALLOW_MENTOR: i16 = 94;
+        pub const CANCEL_MENTOR: i16 = 95;
+        /// 大地图与地图搜索（C# 包号 36 / 41）。
+        pub const REQUEST_MAP_INFO: i16 = 36;
+        pub const SEARCH_MAP: i16 = 41;
+        /// 行会（C# 包号 80..83）。
+        pub const EDIT_GUILD_NOTICE: i16 = 80;
+        pub const GUILD_NAME_RETURN: i16 = 82;
+        pub const REQUEST_GUILD_INFO: i16 = 83;
+        /// 好友（C# 包号 127..130）。
+        pub const ADD_FRIEND: i16 = 127;
+        pub const REMOVE_FRIEND: i16 = 128;
+        pub const REFRESH_FRIENDS: i16 = 129;
+        pub const ADD_MEMO: i16 = 130;
     }
 
     pub mod s {
@@ -82,6 +107,25 @@ pub mod ids {
         pub const PLAYER_UPDATE: i16 = 56;
         /// 进图同步装备槽物品（C# 包号 199）：直接带完整 `UserItemView`。
         pub const EQUIPPED_ITEM: i16 = 199;
+        /// 组队（C# 包号 131..135）。
+        pub const SWITCH_GROUP: i16 = 131;
+        pub const DELETE_GROUP: i16 = 132;
+        pub const DELETE_MEMBER: i16 = 133;
+        pub const GROUP_INVITE: i16 = 134;
+        pub const ADD_MEMBER: i16 = 135;
+        /// 好友 / 婚姻 / 师徒状态推送（C# 包号 245..247）。
+        /// 大地图 / 世界地图（C# 包号 18..20）。
+        pub const NEW_MAP_INFO: i16 = 18;
+        pub const WORLD_MAP_SETUP: i16 = 19;
+        pub const SEARCH_MAP_RESULT: i16 = 20;
+        /// 行会（C# 包号 166..171）。
+        pub const GUILD_NOTICE_CHANGE: i16 = 166;
+        pub const GUILD_MEMBER_CHANGE: i16 = 167;
+        pub const GUILD_STATUS: i16 = 168;
+        pub const GUILD_NAME_REQUEST: i16 = 171;
+        pub const FRIEND_UPDATE: i16 = 245;
+        pub const LOVER_UPDATE: i16 = 246;
+        pub const MENTOR_UPDATE: i16 = 247;
     }
 }
 
@@ -448,6 +492,373 @@ pub struct ObjectItemPacket {
     pub from_monster: bool,
 }
 
+/// 好友/黑名单条目（对应 C# `ClientFriend` / `S.FriendUpdate`）。
+#[derive(Clone, Debug, Default)]
+pub struct FriendView {
+    pub index: i32,
+    pub name: String,
+    pub memo: String,
+    pub blocked: bool,
+    pub online: bool,
+}
+
+impl FriendView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.index);
+        w.string(&self.name);
+        w.string(&self.memo);
+        w.bool(self.blocked);
+        w.bool(self.online);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            index: r.i32()?,
+            name: r.string()?,
+            memo: r.string()?,
+            blocked: r.bool()?,
+            online: r.bool()?,
+        })
+    }
+}
+
+
+/// 大地图上的传送点（对应 C# `ClientMovementInfo`）。
+#[derive(Clone, Debug, Default)]
+pub struct MapMovementView {
+    pub destination: i32,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub icon: i32,
+}
+
+impl MapMovementView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.destination);
+        w.string(&self.title);
+        w.i32(self.x);
+        w.i32(self.y);
+        w.i32(self.icon);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            destination: r.i32()?,
+            title: r.string()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            icon: r.i32()?,
+        })
+    }
+}
+
+/// 大地图上的 NPC 条目（对应 C# `ClientNPCInfo`）。
+#[derive(Clone, Debug, Default)]
+pub struct MapNpcView {
+    pub index: i32,
+    pub file_name: String,
+    pub name: String,
+    pub map_index: i32,
+    pub x: i32,
+    pub y: i32,
+    pub image: u16,
+    pub rate: u16,
+    pub show_on_big_map: bool,
+    pub big_map_icon: i32,
+    pub object_id: u32,
+    pub icon: i32,
+    pub can_teleport_to: bool,
+}
+
+impl MapNpcView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.index);
+        w.string(&self.file_name);
+        w.string(&self.name);
+        w.i32(self.map_index);
+        w.i32(self.x);
+        w.i32(self.y);
+        w.u16(self.image);
+        w.u16(self.rate);
+        w.bool(self.show_on_big_map);
+        w.i32(self.big_map_icon);
+        w.u32(self.object_id);
+        w.i32(self.icon);
+        w.bool(self.can_teleport_to);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        let index = r.i32()?;
+        let file_name = r.string()?;
+        let name = r.string()?;
+        let map_index = r.i32()?;
+        let x = r.i32()?;
+        let y = r.i32()?;
+        let image = r.u16()?;
+        let rate = r.u16()?;
+        let show_on_big_map = r.bool()?;
+        let big_map_icon = r.i32()?;
+        let object_id = r.u32()?;
+        let mut icon = r.i32()?;
+        let can_teleport_to = r.bool()?;
+        if icon == 0 && big_map_icon != 0 {
+            icon = big_map_icon;
+        }
+        Ok(Self {
+            index, file_name, name, map_index, x, y, image, rate,
+            show_on_big_map, big_map_icon, object_id, icon, can_teleport_to,
+        })
+    }
+}
+
+/// 一张地图的大地图记录（对应 C# `ClientMapInfo` / `S.NewMapInfo`）。
+#[derive(Clone, Debug, Default)]
+pub struct MapRecordView {
+    pub title: String,
+    pub width: i32,
+    pub height: i32,
+    pub big_map: i32,
+    pub movements: Vec<MapMovementView>,
+    pub npcs: Vec<MapNpcView>,
+}
+
+impl MapRecordView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.string(&self.title);
+        w.i32(self.width);
+        w.i32(self.height);
+        w.i32(self.big_map);
+        w.i32(self.movements.len() as i32);
+        for m in &self.movements {
+            w.bytes(&m.encode());
+        }
+        w.i32(self.npcs.len() as i32);
+        for n in &self.npcs {
+            w.bytes(&n.encode());
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        let title = r.string()?;
+        let width = r.i32()?;
+        let height = r.i32()?;
+        let big_map = r.i32()?;
+        let movement_count = r.i32()?;
+        if !(0..=256).contains(&movement_count) {
+            return Err("传送点数量非法".into());
+        }
+        let mut movements = Vec::with_capacity(movement_count as usize);
+        for _ in 0..movement_count {
+            movements.push(MapMovementView::decode(r)?);
+        }
+        let npc_count = r.i32()?;
+        if !(0..=2048).contains(&npc_count) {
+            return Err("NPC 数量非法".into());
+        }
+        let mut npcs = Vec::with_capacity(npc_count as usize);
+        for _ in 0..npc_count {
+            npcs.push(MapNpcView::decode(r)?);
+        }
+        Ok(Self { title, width, height, big_map, movements, npcs })
+    }
+}
+
+/// 世界地图图标（对应 C# `WorldMapIcon`）。
+#[derive(Clone, Debug, Default)]
+pub struct WorldMapIconView {
+    pub image_index: i32,
+    pub title: String,
+    pub map_index: i32,
+}
+
+impl WorldMapIconView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.image_index);
+        w.string(&self.title);
+        w.i32(self.map_index);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            image_index: r.i32()?,
+            title: r.string()?,
+            map_index: r.i32()?,
+        })
+    }
+}
+
+/// 世界地图配置（对应 C# `WorldMapSetup`）。
+#[derive(Clone, Debug, Default)]
+pub struct WorldMapSetupView {
+    pub enabled: bool,
+    pub icons: Vec<WorldMapIconView>,
+}
+
+impl WorldMapSetupView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.bool(self.enabled);
+        w.i32(self.icons.len() as i32);
+        for icon in &self.icons {
+            w.bytes(&icon.encode());
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        let enabled = r.bool()?;
+        let count = r.i32()?;
+        if !(0..=256).contains(&count) {
+            return Err("世界地图图标数量非法".into());
+        }
+        let mut icons = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            icons.push(WorldMapIconView::decode(r)?);
+        }
+        Ok(Self { enabled, icons })
+    }
+}
+
+/// 行会状态（对应 C# `S.GuildStatus`，包号 168）。
+#[derive(Clone, Debug, Default)]
+pub struct GuildStatusView {
+    pub guild_name: String,
+    pub guild_rank_name: String,
+    pub level: u8,
+    pub experience: i64,
+    pub max_experience: i64,
+    pub gold: u32,
+    pub spare_points: u8,
+    pub member_count: i32,
+    pub max_members: i32,
+    pub voting: bool,
+    pub item_count: u8,
+    pub buff_count: u8,
+    pub my_options: u8,
+    pub my_rank_id: i32,
+}
+
+impl GuildStatusView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.string(&self.guild_name);
+        w.string(&self.guild_rank_name);
+        w.u8(self.level);
+        w.i64(self.experience);
+        w.i64(self.max_experience);
+        w.u32(self.gold);
+        w.u8(self.spare_points);
+        w.i32(self.member_count);
+        w.i32(self.max_members);
+        w.bool(self.voting);
+        w.u8(self.item_count);
+        w.u8(self.buff_count);
+        w.u8(self.my_options);
+        w.i32(self.my_rank_id);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            guild_name: r.string()?,
+            guild_rank_name: r.string()?,
+            level: r.u8()?,
+            experience: r.i64()?,
+            max_experience: r.i64()?,
+            gold: r.u32()?,
+            spare_points: r.u8()?,
+            member_count: r.i32()?,
+            max_members: r.i32()?,
+            voting: r.bool()?,
+            item_count: r.u8()?,
+            buff_count: r.u8()?,
+            my_options: r.u8()?,
+            my_rank_id: r.i32()?,
+        })
+    }
+}
+
+/// 行会成员（对应 C# `GuildMember`，仅下发给客户端展示用字段）。
+#[derive(Clone, Debug, Default)]
+pub struct GuildMemberView {
+    pub name: String,
+    pub id: i32,
+    pub last_login: i64,
+    pub has_voted: bool,
+    pub online: bool,
+}
+
+impl GuildMemberView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.string(&self.name);
+        w.i32(self.id);
+        w.i64(self.last_login);
+        w.bool(self.has_voted);
+        w.bool(self.online);
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            name: r.string()?,
+            id: r.i32()?,
+            last_login: r.i64()?,
+            has_voted: r.bool()?,
+            online: r.bool()?,
+        })
+    }
+}
+
+/// 行会职位及其成员（对应 C# `GuildRank`）。
+#[derive(Clone, Debug, Default)]
+pub struct GuildRankView {
+    pub name: String,
+    pub options: u8,
+    pub index: i32,
+    pub members: Vec<GuildMemberView>,
+}
+
+impl GuildRankView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.string(&self.name);
+        w.u8(self.options);
+        w.i32(self.index);
+        w.i32(self.members.len() as i32);
+        for m in &self.members {
+            w.bytes(&m.encode());
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        let name = r.string()?;
+        let options = r.u8()?;
+        let index = r.i32()?;
+        let count = r.i32()?;
+        if !(0..=1024).contains(&count) {
+            return Err("行会成员数量非法".into());
+        }
+        let mut members = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            members.push(GuildMemberView::decode(r)?);
+        }
+        Ok(Self { name, options, index, members })
+    }
+}
+
 /// 客户端 -> 服务端。
 #[derive(Clone, Debug)]
 pub enum ClientMessage {
@@ -518,6 +929,28 @@ pub enum ClientMessage {
         direction: u8,
         target_id: u32,
     },
+    // ---- 社交（组队 / 婚姻 / 师徒 / 好友），字段与 C# 同名包一致 ----
+    SwitchGroup { allow: bool },
+    AddMember { name: String },
+    DelMember { name: String },
+    GroupInvite { accept: bool },
+    MarriageRequest,
+    MarriageReply { accept: bool },
+    ChangeMarriage,
+    DivorceRequest,
+    AddMentor { name: String },
+    AllowMentor,
+    CancelMentor,
+    AddFriend { name: String, blocked: bool },
+    RemoveFriend { index: i32 },
+    RefreshFriends,
+    AddMemo { index: i32, memo: String },
+    // ---- 大地图 / 行会 ----
+    RequestMapInfo { map_index: i32 },
+    SearchMap { text: String },
+    RequestGuildInfo { kind: u8 },
+    GuildNameReturn { name: String },
+    EditGuildNotice { notice: Vec<String> },
 }
 
 /// 服务端 -> 客户端。
@@ -584,6 +1017,23 @@ pub enum ServerMessage {
     GainGold { amount: u32, total: u32 },
     ObjectGold { object_id: u32, amount: u32, x: i32, y: i32 },
     StatusEffect { target_id: u32, effect: u8, duration_secs: u16, value: i32 },
+    // ---- 社交状态推送 ----
+    SwitchGroup { allow: bool },
+    DeleteGroup,
+    DeleteMember { name: String },
+    GroupInvite { name: String },
+    AddMember { name: String },
+    FriendUpdate { friends: Vec<FriendView> },
+    LoverUpdate { name: String, date: i64, map_name: String, married_days: i16 },
+    MentorUpdate { name: String, level: u16, online: bool, mentee_exp: i64 },
+    // ---- 大地图 / 行会 ----
+    NewMapInfo { map_index: i32, info: MapRecordView },
+    WorldMapSetupInfo { setup: WorldMapSetupView, teleport_to_npc_cost: i32 },
+    SearchMapResult { map_index: i32, npc_index: u32 },
+    GuildNameRequest,
+    GuildNoticeChange { notice: Vec<String> },
+    GuildMemberChange { name: String, rank_index: u8, status: u8, ranks: Vec<GuildRankView> },
+    GuildStatus(GuildStatusView),
 }
 
 pub struct PacketWriter {
@@ -839,6 +1289,42 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             direction: r.u8()?,
             target_id: r.u32()?,
         },
+        ids::c::SWITCH_GROUP => ClientMessage::SwitchGroup { allow: r.bool()? },
+        ids::c::ADD_MEMBER => ClientMessage::AddMember { name: r.string()? },
+        ids::c::DEL_MEMBER => ClientMessage::DelMember { name: r.string()? },
+        ids::c::GROUP_INVITE => ClientMessage::GroupInvite { accept: r.bool()? },
+        ids::c::MARRIAGE_REQUEST => ClientMessage::MarriageRequest,
+        ids::c::MARRIAGE_REPLY => ClientMessage::MarriageReply { accept: r.bool()? },
+        ids::c::CHANGE_MARRIAGE => ClientMessage::ChangeMarriage,
+        ids::c::DIVORCE_REQUEST => ClientMessage::DivorceRequest,
+        ids::c::ADD_MENTOR => ClientMessage::AddMentor { name: r.string()? },
+        ids::c::ALLOW_MENTOR => ClientMessage::AllowMentor,
+        ids::c::CANCEL_MENTOR => ClientMessage::CancelMentor,
+        ids::c::ADD_FRIEND => ClientMessage::AddFriend {
+            name: r.string()?,
+            blocked: r.bool()?,
+        },
+        ids::c::REMOVE_FRIEND => ClientMessage::RemoveFriend { index: r.i32()? },
+        ids::c::REFRESH_FRIENDS => ClientMessage::RefreshFriends,
+        ids::c::ADD_MEMO => ClientMessage::AddMemo {
+            index: r.i32()?,
+            memo: r.string()?,
+        },
+        ids::c::REQUEST_MAP_INFO => ClientMessage::RequestMapInfo { map_index: r.i32()? },
+        ids::c::SEARCH_MAP => ClientMessage::SearchMap { text: r.string()? },
+        ids::c::REQUEST_GUILD_INFO => ClientMessage::RequestGuildInfo { kind: r.u8()? },
+        ids::c::GUILD_NAME_RETURN => ClientMessage::GuildNameReturn { name: r.string()? },
+        ids::c::EDIT_GUILD_NOTICE => {
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("行会公告行数非法".into());
+            }
+            let mut notice = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                notice.push(r.string()?);
+            }
+            ClientMessage::EditGuildNotice { notice }
+        }
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -1181,6 +1667,75 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::STATUS_EFFECT => ServerMessage::StatusEffect {
             target_id: r.u32()?, effect: r.u8()?, duration_secs: r.u16()?, value: r.i32()?,
         },
+        ids::s::SWITCH_GROUP => ServerMessage::SwitchGroup { allow: r.bool()? },
+        ids::s::DELETE_GROUP => ServerMessage::DeleteGroup,
+        ids::s::DELETE_MEMBER => ServerMessage::DeleteMember { name: r.string()? },
+        ids::s::ADD_MEMBER => ServerMessage::AddMember { name: r.string()? },
+        ids::s::GROUP_INVITE => ServerMessage::GroupInvite { name: r.string()? },
+        ids::s::FRIEND_UPDATE => {
+            let count = r.i32()?;
+            if !(0..=512).contains(&count) {
+                return Err("好友数量非法".into());
+            }
+            let mut friends = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                friends.push(FriendView::decode(&mut r)?);
+            }
+            ServerMessage::FriendUpdate { friends }
+        }
+        ids::s::LOVER_UPDATE => ServerMessage::LoverUpdate {
+            name: r.string()?,
+            date: r.i64()?,
+            map_name: r.string()?,
+            married_days: r.i16()?,
+        },
+        ids::s::MENTOR_UPDATE => ServerMessage::MentorUpdate {
+            name: r.string()?,
+            level: r.u16()?,
+            online: r.bool()?,
+            mentee_exp: r.i64()?,
+        },
+        ids::s::NEW_MAP_INFO => ServerMessage::NewMapInfo {
+            map_index: r.i32()?,
+            info: MapRecordView::decode(&mut r)?,
+        },
+        ids::s::WORLD_MAP_SETUP => ServerMessage::WorldMapSetupInfo {
+            setup: WorldMapSetupView::decode(&mut r)?,
+            teleport_to_npc_cost: r.i32()?,
+        },
+        ids::s::SEARCH_MAP_RESULT => ServerMessage::SearchMapResult {
+            map_index: r.i32()?,
+            npc_index: r.u32()?,
+        },
+        ids::s::GUILD_NAME_REQUEST => ServerMessage::GuildNameRequest,
+        ids::s::GUILD_NOTICE_CHANGE => {
+            let count = r.i32()?;
+            if count < 0 || count > 256 {
+                return Err("行会公告行数非法".into());
+            }
+            let mut notice = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                notice.push(r.string()?);
+            }
+            ServerMessage::GuildNoticeChange { notice }
+        }
+        ids::s::GUILD_MEMBER_CHANGE => {
+            let name = r.string()?;
+            let rank_index = r.u8()?;
+            let status = r.u8()?;
+            let mut ranks = Vec::new();
+            if status > 5 {
+                let count = r.i32()?;
+                if !(0..=64).contains(&count) {
+                    return Err("行会职位数量非法".into());
+                }
+                for _ in 0..count {
+                    ranks.push(GuildRankView::decode(&mut r)?);
+                }
+            }
+            ServerMessage::GuildMemberChange { name, rank_index, status, ranks }
+        }
+        ids::s::GUILD_STATUS => ServerMessage::GuildStatus(GuildStatusView::decode(&mut r)?),
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -1591,6 +2146,86 @@ impl ServerMessage {
                 w.u32(*target_id); w.u8(*effect); w.u16(*duration_secs); w.i32(*value);
                 framed(ids::s::STATUS_EFFECT, w.into_inner())
             }
+            ServerMessage::SwitchGroup { allow } => {
+                let mut w = PacketWriter::new();
+                w.bool(*allow);
+                framed(ids::s::SWITCH_GROUP, w.into_inner())
+            }
+            ServerMessage::DeleteGroup => framed(ids::s::DELETE_GROUP, Vec::new()),
+            ServerMessage::DeleteMember { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::DELETE_MEMBER, w.into_inner())
+            }
+            ServerMessage::AddMember { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::ADD_MEMBER, w.into_inner())
+            }
+            ServerMessage::GroupInvite { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::GROUP_INVITE, w.into_inner())
+            }
+            ServerMessage::FriendUpdate { friends } => {
+                let mut w = PacketWriter::new();
+                w.i32(friends.len() as i32);
+                for f in friends { w.bytes(&f.encode()); }
+                framed(ids::s::FRIEND_UPDATE, w.into_inner())
+            }
+            ServerMessage::LoverUpdate { name, date, map_name, married_days } => {
+                let mut w = PacketWriter::new();
+                w.string(name); w.i64(*date); w.string(map_name); w.i16(*married_days);
+                framed(ids::s::LOVER_UPDATE, w.into_inner())
+            }
+            ServerMessage::MentorUpdate { name, level, online, mentee_exp } => {
+                let mut w = PacketWriter::new();
+                w.string(name); w.u16(*level); w.bool(*online); w.i64(*mentee_exp);
+                framed(ids::s::MENTOR_UPDATE, w.into_inner())
+            }
+            ServerMessage::NewMapInfo { map_index, info } => {
+                let mut w = PacketWriter::new();
+                w.i32(*map_index);
+                w.bytes(&info.encode());
+                framed(ids::s::NEW_MAP_INFO, w.into_inner())
+            }
+            ServerMessage::WorldMapSetupInfo { setup, teleport_to_npc_cost } => {
+                let mut w = PacketWriter::new();
+                w.bytes(&setup.encode());
+                w.i32(*teleport_to_npc_cost);
+                framed(ids::s::WORLD_MAP_SETUP, w.into_inner())
+            }
+            ServerMessage::SearchMapResult { map_index, npc_index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*map_index);
+                w.u32(*npc_index);
+                framed(ids::s::SEARCH_MAP_RESULT, w.into_inner())
+            }
+            ServerMessage::GuildNameRequest => framed(ids::s::GUILD_NAME_REQUEST, Vec::new()),
+            ServerMessage::GuildNoticeChange { notice } => {
+                let mut w = PacketWriter::new();
+                w.i32(notice.len() as i32);
+                for line in notice {
+                    w.string(line);
+                }
+                framed(ids::s::GUILD_NOTICE_CHANGE, w.into_inner())
+            }
+            ServerMessage::GuildMemberChange { name, rank_index, status, ranks } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                w.u8(*rank_index);
+                w.u8(*status);
+                if *status > 5 {
+                    w.i32(ranks.len() as i32);
+                    for rank in ranks {
+                        w.bytes(&rank.encode());
+                    }
+                }
+                framed(ids::s::GUILD_MEMBER_CHANGE, w.into_inner())
+            }
+            ServerMessage::GuildStatus(status) => {
+                framed(ids::s::GUILD_STATUS, status.encode())
+            }
         }
     }
 }
@@ -1709,6 +2344,86 @@ impl ClientMessage {
                 w.u8(*direction);
                 w.u32(*target_id);
                 framed(ids::c::MAGIC, w.into_inner())
+            }
+            ClientMessage::SwitchGroup { allow } => {
+                let mut w = PacketWriter::new();
+                w.bool(*allow);
+                framed(ids::c::SWITCH_GROUP, w.into_inner())
+            }
+            ClientMessage::AddMember { name } | ClientMessage::DelMember { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                let id = match self {
+                    ClientMessage::AddMember { .. } => ids::c::ADD_MEMBER,
+                    _ => ids::c::DEL_MEMBER,
+                };
+                framed(id, w.into_inner())
+            }
+            ClientMessage::GroupInvite { accept } => {
+                let mut w = PacketWriter::new();
+                w.bool(*accept);
+                framed(ids::c::GROUP_INVITE, w.into_inner())
+            }
+            ClientMessage::MarriageRequest => framed(ids::c::MARRIAGE_REQUEST, Vec::new()),
+            ClientMessage::MarriageReply { accept } => {
+                let mut w = PacketWriter::new();
+                w.bool(*accept);
+                framed(ids::c::MARRIAGE_REPLY, w.into_inner())
+            }
+            ClientMessage::ChangeMarriage => framed(ids::c::CHANGE_MARRIAGE, Vec::new()),
+            ClientMessage::DivorceRequest => framed(ids::c::DIVORCE_REQUEST, Vec::new()),
+            ClientMessage::AddMentor { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::c::ADD_MENTOR, w.into_inner())
+            }
+            ClientMessage::AllowMentor => framed(ids::c::ALLOW_MENTOR, Vec::new()),
+            ClientMessage::CancelMentor => framed(ids::c::CANCEL_MENTOR, Vec::new()),
+            ClientMessage::AddFriend { name, blocked } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                w.bool(*blocked);
+                framed(ids::c::ADD_FRIEND, w.into_inner())
+            }
+            ClientMessage::RemoveFriend { index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*index);
+                framed(ids::c::REMOVE_FRIEND, w.into_inner())
+            }
+            ClientMessage::RefreshFriends => framed(ids::c::REFRESH_FRIENDS, Vec::new()),
+            ClientMessage::AddMemo { index, memo } => {
+                let mut w = PacketWriter::new();
+                w.i32(*index);
+                w.string(memo);
+                framed(ids::c::ADD_MEMO, w.into_inner())
+            }
+            ClientMessage::RequestMapInfo { map_index } => {
+                let mut w = PacketWriter::new();
+                w.i32(*map_index);
+                framed(ids::c::REQUEST_MAP_INFO, w.into_inner())
+            }
+            ClientMessage::SearchMap { text } => {
+                let mut w = PacketWriter::new();
+                w.string(text);
+                framed(ids::c::SEARCH_MAP, w.into_inner())
+            }
+            ClientMessage::RequestGuildInfo { kind } => {
+                let mut w = PacketWriter::new();
+                w.u8(*kind);
+                framed(ids::c::REQUEST_GUILD_INFO, w.into_inner())
+            }
+            ClientMessage::GuildNameReturn { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::c::GUILD_NAME_RETURN, w.into_inner())
+            }
+            ClientMessage::EditGuildNotice { notice } => {
+                let mut w = PacketWriter::new();
+                w.i32(notice.len() as i32);
+                for line in notice {
+                    w.string(line);
+                }
+                framed(ids::c::EDIT_GUILD_NOTICE, w.into_inner())
             }
         }
     }
@@ -2003,6 +2718,125 @@ mod tests {
             }
             other => panic!("角色包解析错误：{other:?}"),
         }
+    }
+
+    fn client_roundtrip(message: ClientMessage) -> ClientMessage {
+        let bytes = message.encode();
+        let frames = take_frames(&mut bytes.clone()).unwrap();
+        decode_client(frames[0].0, &frames[0].1).unwrap().unwrap()
+    }
+
+    fn server_roundtrip(message: ServerMessage) -> ServerMessage {
+        let bytes = message.encode();
+        let frames = take_frames(&mut bytes.clone()).unwrap();
+        decode_server(frames[0].0, &frames[0].1).unwrap().unwrap()
+    }
+
+    #[test]
+    fn social_client_packets_roundtrip() {
+        let cases = vec![
+            ClientMessage::SwitchGroup { allow: false },
+            ClientMessage::AddMember { name: "队友甲".into() },
+            ClientMessage::DelMember { name: "队友乙".into() },
+            ClientMessage::GroupInvite { accept: true },
+            ClientMessage::MarriageRequest,
+            ClientMessage::MarriageReply { accept: false },
+            ClientMessage::ChangeMarriage,
+            ClientMessage::DivorceRequest,
+            ClientMessage::AddMentor { name: "师父".into() },
+            ClientMessage::AllowMentor,
+            ClientMessage::CancelMentor,
+            ClientMessage::AddFriend { name: "好友A".into(), blocked: false },
+            ClientMessage::AddFriend { name: "黑名单B".into(), blocked: true },
+            ClientMessage::RemoveFriend { index: 7 },
+            ClientMessage::RefreshFriends,
+            ClientMessage::AddMemo { index: 3, memo: "一起打宝".into() },
+            ClientMessage::RequestMapInfo { map_index: 3 },
+            ClientMessage::SearchMap { text: "比奇".into() },
+            ClientMessage::RequestGuildInfo { kind: 0 },
+            ClientMessage::GuildNameReturn { name: "天下会".into() },
+            ClientMessage::EditGuildNotice { notice: vec!["一行".into(), "二行".into()] },
+        ];
+        for case in cases {
+            let expected = format!("{case:?}");
+            assert_eq!(format!("{:?}", client_roundtrip(case)), expected);
+        }
+    }
+
+    #[test]
+    fn social_server_packets_roundtrip() {
+        let friends = vec![
+            FriendView { index: 1, name: "好友A".into(), memo: "备注".into(),
+                         blocked: false, online: true },
+            FriendView { index: 2, name: "黑名单B".into(), memo: String::new(),
+                         blocked: true, online: false },
+        ];
+        let cases = vec![
+            ServerMessage::SwitchGroup { allow: true },
+            ServerMessage::DeleteGroup,
+            ServerMessage::DeleteMember { name: "队友乙".into() },
+            ServerMessage::GroupInvite { name: "队长".into() },
+            ServerMessage::AddMember { name: "队友甲".into() },
+            ServerMessage::FriendUpdate { friends },
+            ServerMessage::LoverUpdate { name: "伴侣".into(), date: 1_700_000_000,
+                                         map_name: "比奇省".into(), married_days: 12 },
+            ServerMessage::MentorUpdate { name: "师父".into(), level: 40,
+                                         online: true, mentee_exp: 123456 },
+            ServerMessage::SearchMapResult { map_index: 3, npc_index: 42 },
+            ServerMessage::GuildNameRequest,
+            ServerMessage::GuildNoticeChange { notice: vec!["公告一".into(), "公告二".into()] },
+        ];
+        for case in cases {
+            let expected = format!("{case:?}");
+            assert_eq!(format!("{:?}", server_roundtrip(case)), expected);
+        }
+    }
+
+    #[test]
+    fn bigmap_and_guild_data_packets_roundtrip() {
+        let info = MapRecordView {
+            title: "比奇省".into(), width: 600, height: 400, big_map: 1,
+            movements: vec![MapMovementView { destination: 3, title: "去盟重".into(),
+                                              x: 100, y: 200, icon: 5 }],
+            npcs: vec![MapNpcView {
+                index: 9, file_name: "00Npc".into(), name: "比奇_铁匠".into(),
+                map_index: 0, x: 333, y: 270, image: 3, rate: 100,
+                show_on_big_map: true, big_map_icon: 2, object_id: 77,
+                icon: 4, can_teleport_to: false,
+            }],
+        };
+        let message = ServerMessage::NewMapInfo { map_index: 0, info };
+        let expected = format!("{message:?}");
+        assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
+
+        let setup = WorldMapSetupView {
+            enabled: true,
+            icons: vec![WorldMapIconView { image_index: 1, title: "比奇".into(), map_index: 0 }],
+        };
+        let message = ServerMessage::WorldMapSetupInfo { setup, teleport_to_npc_cost: 1000 };
+        let expected = format!("{message:?}");
+        assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
+
+        let ranks = vec![GuildRankView {
+            name: "会长".into(), options: 255, index: 0,
+            members: vec![GuildMemberView { name: "会长甲".into(), id: 1,
+                                             last_login: 0, has_voted: false, online: true }],
+        }];
+        let message = ServerMessage::GuildMemberChange {
+            name: String::new(), rank_index: 0, status: 255, ranks,
+        };
+        let expected = format!("{message:?}");
+        assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
+
+        let status = GuildStatusView {
+            guild_name: "天下会".into(), guild_rank_name: "会长".into(), level: 2,
+            experience: 100, max_experience: 1000, gold: 5000, spare_points: 1,
+            member_count: 1, max_members: 50, voting: false, item_count: 0,
+            buff_count: 0, my_options: 255, my_rank_id: 0,
+        };
+        let message = ServerMessage::GuildStatus(status);
+        let expected = format!("{message:?}");
+        assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
     }
 
     #[test]

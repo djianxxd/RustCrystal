@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 41 项测试全部通过（client 19、common 17、server 5）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 69 项测试全部通过（client 43、common 20、server 6）。
 
 ## 目录结构
 
@@ -12,9 +12,9 @@ rustcrystal/
 ├── common/               # 共享库：协议、数据加载、Lib 图库、怪物枚举、NPC 脚本
 │   └── src/{lib,data,library,monster,protocol,scripts,ui}.rs
 ├── server/               # 服务端：egui 管理窗口 + TCP 服务 + 世界逻辑
-│   └── src/{main,state,net,world,items,npc}.rs
+│   └── src/{main,state,net,world,items,npc,social,mapinfo}.rs
 ├── client/               # SDL3 客户端：登录/选人/游戏画面 + 原版资源纹理
-│   ├── src/{main,gfx}.rs
+│   ├── src/{main,ui,gfx}.rs
 │   └── native/           # Windows MSVC 链接用 SDL3.lib 与运行用 SDL3.dll
 ├── scripts/              # 发布脚本
 │   └── build-dist.ps1    # 构建 release 并组装 dist/client 与 dist/server
@@ -102,6 +102,7 @@ cargo run -p rustcrystal-client -- \
 | 8 | 游戏内地图接入原版图块渲染：`MapCell` 解析、WemadeMir2 图库槽位、48×32 地面/中层/前景/动画图层与坐标反算 |
 | 9 | 游戏内实体原版帧动画：NPC/怪物/尸体/地面物品/金币、内嵌帧表、动作/方向/行走插值与状态同步 |
 | 10 | 玩家纸娃娃：自己与其他玩家按职业/性别/发型/装备叠画 `CArmour`/`CHair`/`CWeapon`/`CWeaponEffect`/`CHumEffect` 等分层与 `FrameSet.Player` 动作动画；服务端下发外观并在装备/卸装时广播 `PlayerUpdate` |
+| 11 | 原版 UI 面板：系统设置 / 主菜单 / 聊天设置 / 小地图折叠 / 装备持久；大地图（BigMapDialog）、帮助（HelpDialog，45 页）、好友与黑名单、组队、师徒、婚姻、行会面板，以及通用输入框/确认框；协议与服务端补齐地图信息、世界地图配置、好友/组队/行会状态 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -110,6 +111,8 @@ cargo run -p rustcrystal-client -- \
 - 移动：鼠标左键按住行走、鼠标右键按住奔跑（人物朝光标方向 8 方向移动；界面点击不会触发移动）
 - 普通攻击：空格，或点击怪物
 - 交互：点击 NPC 对话，点击地面物品/金币拾取
+- 面板快捷键：`B` 背包、`C` 人物、`N` 技能页、`F12`/`O` 设置、`R` 技能栏、`H` 帮助、`F` 好友、`P` 组队、`L` 婚姻、`G` 行会、`T` 师徒、`V` 大地图（原版大地图为 `B`，本客户端 `B` 已用于背包）；`Esc` 逐层关闭最上层窗口
+- 聊天命令：`@createguild` 申请创建行会；小地图大地图按钮与主菜单也可打开大地图/帮助/社交面板
 - 背包：`B` 键开关；背包内可使用、装备、丢弃；装备栏可卸下
 - 技能：数字键 `1`–`8` 施放；技能栏 `F1`–`F8`（第二栏默认 `Ctrl+F1`–`F8`，可在设置中切换为按住 `~` + `F1`–`F8`）
 - 系统设置：主界面设置按钮或 `F12` / `O`（技能模式、技能栏/特效/掉落名/角色名/HP 文本开关、音量条、窗口缩放）
