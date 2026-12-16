@@ -3,7 +3,9 @@
 
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{GameWorld, Monster, Npc, RuntimeState, Stage};
-use rustcrystal_common::data::{MapGrid, MapInfoEntry, SpawnInfo};
+use rustcrystal_common::data::{
+    is_guard_ai, is_invulnerable_guard_ai, MapGrid, MapInfoEntry, SpawnInfo,
+};
 use rustcrystal_common::protocol::{ObjectMonsterPacket, ObjectNpcPacket, ServerMessage};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,7 +117,8 @@ fn spawn_from(
             respawn_at: None,
             last_attack: None,
             attack_speed_ms: speed_or(info.attack_speed, 2500),
-            move_speed_ms: speed_or(info.move_speed, 1800),
+            // C# Guard/TownArcher/ArcherGuard 的 CanMove 恒为 false：守卫固定站在 RESPAWN 点。
+            move_speed_ms: if is_guard_ai(info.ai) { 0 } else { speed_or(info.move_speed, 1800) },
             last_move: None,
             buffs: Vec::new(),
             poison_damage: 0,
@@ -156,7 +159,8 @@ pub fn monster_packet(monster: &Monster) -> ServerMessage {
     ServerMessage::ObjectMonster(ObjectMonsterPacket {
         object_id: monster.object_id,
         name: monster.name.clone(),
-        name_colour: -1,
+        // C# `Guard` 构造把 NameColour 设为 SkyBlue；弓箭守卫继承同一颜色。
+        name_colour: if is_guard_ai(monster.ai) { 0x87CEEB } else { -1 },
         x: monster.x,
         y: monster.y,
         image: monster.image,
@@ -189,6 +193,33 @@ pub fn npc_packet(npc: &Npc) -> ServerMessage {
 /// 数据库未配置或异常速度回退到 C# `MonsterInfo` 默认值（2500 / 1800 毫秒）。
 fn speed_or(value: i32, default: i32) -> u32 {
     if value <= 0 { default as u32 } else { value.clamp(300, 8000) as u32 }
+}
+
+/// C# `PlayerObject.IsAttackTarget(MonsterObject)`：守卫只攻击 PK>=200 的红名玩家。
+fn monster_can_target_player(ai: u8, pk_points: i32) -> bool {
+    !is_guard_ai(ai) || pk_points >= 200
+}
+
+/// 守卫按原版射程攻击：大刀卫士用视野范围，弓箭护卫 10 格，普通怪近战 1 格。
+fn monster_attack_range(ai: u8, view: i32) -> i32 {
+    match ai {
+        57 | 113 => 10,
+        6 | 58 => view.max(1),
+        _ => 1,
+    }
+}
+
+/// 守卫使用数据库 999/999 DC（C# GetAttackPower），普通怪沿用旧兜底公式。
+fn monster_attack_damage(min_dc: i32, max_dc: i32, level: u16, ai: u8, rand: u32) -> i32 {
+    if is_guard_ai(ai) && max_dc > 0 {
+        return max_dc.clamp(1, 9999);
+    }
+    let attack = if max_dc > 0 && max_dc < 200 {
+        min_dc.min(max_dc) + (rand % (max_dc - min_dc + 1).max(1) as u32) as i32
+    } else {
+        3 + (level / 5) as i32
+    };
+    (attack - 1).max(1)
 }
 
 /// 已持有 state 锁时向同图玩家发包，避免重复加锁。
@@ -289,7 +320,9 @@ pub fn player_attack(
         });
 
         let target = guard.world.monsters.iter()
-            .find(|(_, m)| m.respawn_at.is_none() && m.x == tx && m.y == ty)
+            // C# Guard/ArcherGuard 的 Attacked/Struck 不支持伤害；中立守卫不可被玩家攻击。
+            .find(|(_, m)| m.respawn_at.is_none() && m.x == tx && m.y == ty
+                && !is_invulnerable_guard_ai(m.ai))
             .map(|(id, _)| *id);
         if let Some(target_id) = target {
             let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
@@ -439,7 +472,7 @@ pub fn player_range_attack(
 
         let (mx, my, monster_dir, defence, monster_level) = {
             let Some(monster) = guard.world.monsters.get(&target_id) else { return };
-            if monster.respawn_at.is_some() { return; }
+            if monster.respawn_at.is_some() || is_invulnerable_guard_ai(monster.ai) { return; }
             (monster.x, monster.y, monster.direction,
              monster.min_ac.max(0).min(30), monster.level)
         };
@@ -557,13 +590,13 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 character.buffs.retain(|buff| buff.until > now);
             }
         }
-        let players: Vec<(u64, u32, i32, i32)> = guard.sessions.values()
+        let players: Vec<(u64, u32, i32, i32, i32)> = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game)
             .filter_map(|s| {
                 let account = s.account.as_ref()?;
                 let character = guard.accounts.get(account)?
                     .characters.iter().find(|c| Some(c.index) == s.char_index)?;
-                Some((s.id, s.object_id, character.x, character.y))
+                Some((s.id, s.object_id, character.x, character.y, character.pk_points))
             })
             .collect();
 
@@ -596,7 +629,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
 
         // 中毒跳伤：每 tick 结算一次，层数耗尽后移除 Buff。
         let poisoned: Vec<u32> = guard.world.monsters.iter()
-            .filter(|(_, m)| m.poison_ticks > 0 && m.respawn_at.is_none())
+            .filter(|(_, m)| m.poison_ticks > 0 && m.respawn_at.is_none()
+                && !is_invulnerable_guard_ai(m.ai))
             .map(|(id, _)| *id).collect();
         for id in poisoned {
             let (damage, name, exp, level, x, y, direction) = {
@@ -689,7 +723,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     let (dx, dy) = step(dir);
                     let (nx, ny) = (px + dx, py + dy);
                     let occupied = guard.monster_cell_taken(nx, ny)
-                        || players.iter().any(|(_, _, x, y)| *x == nx && *y == ny);
+                        || players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny);
                     if grid.is_walkable(nx, ny) && !occupied {
                         if let Some(pet) = guard.world.monsters.get_mut(&id) {
                             pet.direction = dir;
@@ -737,24 +771,25 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             let snapshot = {
                 let Some(m) = guard.world.monsters.get(&id) else { continue };
                 if m.respawn_at.is_some() || m.is_pet { continue; }
-                (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level,
+                (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
                  m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
                  m.last_move, m.attack_speed_ms, m.move_speed_ms)
             };
-            let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, last_attack,
+            let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, ai, last_attack,
                  sx, sy, spread, last_move, attack_speed_ms, move_speed_ms) = snapshot;
 
             let target = players.iter()
-                .filter(|(_, _, px, py)| (mx - *px).abs().max((my - *py).abs()) <= view)
-                .min_by_key(|(_, _, px, py)| (mx - *px).abs() + (my - *py).abs())
+                .filter(|(_, _, px, py, pk)| (mx - *px).abs().max((my - *py).abs()) <= view
+                    && monster_can_target_player(ai, *pk))
+                .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
                 .copied();
 
             let move_ready = last_move
                 .map(|last| now.duration_since(last) >= Duration::from_millis(move_speed_ms as u64))
                 .unwrap_or(true);
-            let Some((session_id, player_object_id, px, py)) = target else {
+            let Some((session_id, player_object_id, px, py, _pk)) = target else {
                 // 无人时按数据库移动速度小幅巡逻，保持地图有生气。
-                if move_ready && roll % 8 == 0 {
+                if move_speed_ms > 0 && move_ready && roll % 8 == 0 {
                     let direction = ((roll >> 3) % 8) as u8;
                     let (dx, dy) = step(direction);
                     let (nx, ny) = (mx + dx, my + dy);
@@ -780,7 +815,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 monster.direction = direction;
             }
 
-            if distance <= 1 {
+            let attack_range = monster_attack_range(ai, view);
+            if distance <= attack_range {
                 let ready = last_attack
                     .map(|last| now.duration_since(last) >= Duration::from_millis(attack_speed_ms as u64))
                     .unwrap_or(true);
@@ -790,15 +826,18 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 if let Some(monster) = guard.world.monsters.get_mut(&id) {
                     monster.last_attack = Some(now);
                 }
-                let attack = if max_dc > 0 && max_dc < 200 {
-                    guard.rand_between(min_dc.min(max_dc), max_dc)
+                let damage = monster_attack_damage(min_dc, max_dc, monster_level, ai, roll);
+                if matches!(ai, 57 | 113) {
+                    // C# TownArcher/ArcherGuard 用远程动画，不播放近战挥刀。
+                    broadcast.push(ServerMessage::ObjectRangeAttack {
+                        object_id: id, x: mx, y: my, direction,
+                        target_id: player_object_id, target_x: px, target_y: py, spell: 0,
+                    });
                 } else {
-                    3 + (monster_level / 5) as i32
-                };
-                let damage = (attack - 1).max(1);
-                broadcast.push(ServerMessage::ObjectAttack {
-                    object_id: id, x: mx, y: my, direction, spell: 0, level: 1, kind: 0,
-                });
+                    broadcast.push(ServerMessage::ObjectAttack {
+                        object_id: id, x: mx, y: my, direction, spell: 0, level: 1, kind: 0,
+                    });
+                }
                 broadcast.push(ServerMessage::ObjectStruck {
                     object_id: player_object_id, attacker_id: id, x: px, y: py, direction,
                 });
@@ -840,11 +879,11 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         hp: character.hp, mp: character.mp,
                     }));
                 }
-            } else if move_ready {
+            } else if move_speed_ms > 0 && move_ready {
                 let (dx, dy) = step(direction);
                 let (nx, ny) = (mx + dx, my + dy);
                 let occupied = guard.monster_cell_taken(nx, ny)
-                    || players.iter().any(|(_, _, x, y)| *x == nx && *y == ny);
+                    || players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny);
                 if grid.is_walkable(nx, ny) && !occupied {
                     if let Some(monster) = guard.world.monsters.get_mut(&id) {
                         monster.x = nx;
@@ -922,6 +961,30 @@ mod tests {
         let npc = guard.world.npcs.values()
             .find(|n| n.info_id == 1).expect("传送石应存在");
         assert_eq!((npc.x, npc.y), (287, 615));
+    }
+
+    #[test]
+    fn town_guards_use_database_ai_and_are_neutral() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+
+        let guards: Vec<_> = guard.world.monsters.values()
+            .filter(|m| is_guard_ai(m.ai)).collect();
+        assert!(!guards.is_empty(), "比奇省应按 MapInfo 刷出卫士/弓箭护卫");
+        for monster in guards {
+            let info = guard.entities.monsters.get(&monster.info_id).unwrap();
+            assert_eq!(monster.ai, info.ai, "守卫 AI 必须来自 GameData.db");
+            assert_eq!(monster.image, info.image, "守卫外观必须来自 GameData.db");
+            assert_eq!(monster.max_hp, info.max_hp.clamp(1, 100_000));
+            assert_eq!(monster.move_speed_ms, 0, "原版守卫固定在刷怪点，不应巡逻");
+            let ServerMessage::ObjectMonster(packet) = monster_packet(monster) else { panic!("应下发怪物包") };
+            assert_eq!(packet.name_colour, 0x87CEEB, "守卫名字为 C# Color.SkyBlue");
+        }
+        assert!(!monster_can_target_player(6, 0), "普通玩家不是守卫目标");
+        assert!(monster_can_target_player(6, 200), "红名玩家应被守卫攻击");
+        assert!(is_invulnerable_guard_ai(57), "弓箭护卫按中立守卫展示且不可伤害");
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn player_snapshot(guard: &RuntimeState, session_id: u64) -> Option<PlayerSnapsh
         level: character.level as i64,
         gold: character.gold as i64,
         class_id: character.class_id as i64,
-        pk_point: 0,
+        pk_point: character.pk_points as i64,
         map: character.map.clone(),
         inventory_count: character.inventory.len(),
         free_slots: 40usize.saturating_sub(character.inventory.len()),

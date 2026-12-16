@@ -8,7 +8,7 @@ mod gfx;
 mod ui;
 
 use gfx::{Resources, FLOOR_ITEMS_LIB};
-use rustcrystal_common::data::MapGrid;
+use rustcrystal_common::data::{is_guard_ai, MapGrid};
 use rustcrystal_common::library::LibFrame;
 use rustcrystal_common::protocol::{
     self, CharacterStatsView, ClientMagicView, ClientMessage, FriendView, GuildRankView,
@@ -266,6 +266,8 @@ struct MonsterView {
     name: String, x: i32, y: i32, hp: i32, max_hp: i32, buffs: Vec<u8>,
     /// C# `BaseImage`：怪物外观号（决定 `Data/Monster/*.Lib` 或 Gate/Siege/Pet/Dragon 图库）。
     image: u16,
+    /// 原版数据库 AI：6/57/58/113 为中立城镇守卫（不可攻击、无血条、天蓝色名字）。
+    ai: u8,
     direction: u8,
     /// C# `S.ObjectMonster.ExtraByte`：GrandFoxSpirit/HellLord 等特殊怪物的阶段。
     stage: u8,
@@ -884,7 +886,8 @@ impl App {
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
                     name: m.name.clone(), x: m.x, y: m.y,
                     hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
-                    image: m.image, direction: m.direction, stage: m.extra_byte, dead: m.dead,
+                    image: m.image, ai: m.ai, direction: m.direction,
+                    stage: m.extra_byte, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
                     action_at: now, stand_phase_ms: stand_phase(m.object_id),
                     move_from: (m.x, m.y),
@@ -897,6 +900,7 @@ impl App {
                 }
                 entry.name = m.name; entry.x = m.x; entry.y = m.y;
                 entry.image = m.image;
+                entry.ai = m.ai;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
                 if entry.stage != m.extra_byte {
@@ -2203,6 +2207,7 @@ impl App {
                 marker: WorldMarker::Monster {
                     name: m.name.clone(), hp: m.hp, max_hp: m.max_hp,
                     buffs: m.buffs.clone(), targeted: target == Some(id),
+                    neutral: is_guard_ai(m.ai),
                     image: m.image, dir: m.direction, stage: m.stage,
                     phase_ms: m.stand_phase_ms, action, elapsed_ms, offset,
                 } });
@@ -2675,7 +2680,7 @@ impl App {
                     let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
                 }
             }
-            WorldMarker::Monster { name, hp, max_hp, buffs, targeted,
+            WorldMarker::Monster { name, hp, max_hp, buffs, targeted, neutral,
                                    image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
                 let sprite = self.draw_monster_sprite(
                     canvas, *image, *dir, *stage, *phase_ms, *action, *elapsed_ms, (sx, sy));
@@ -2692,7 +2697,8 @@ impl App {
                     }
                 };
                 if self.name_view {
-                    if *max_hp > 0 {
+                    // 中立守卫不可被玩家伤害：与 C# Guard 一样显示天蓝色名字，不显示血条与血量。
+                    if !*neutral && *max_hp > 0 {
                         canvas.set_draw_color(Color::RGB(110, 230, 100));
                         let ratio = ((*hp).max(0) as f32 / (*max_hp).max(1) as f32).clamp(0.0, 1.0);
                         let _ = canvas.fill_rect(Rect::new(cx - 12, label_y + 12, (24.0 * ratio) as u32, 3));
@@ -2704,9 +2710,15 @@ impl App {
                         self.draw_text(canvas, &icons, centered(&icons, 11), label_y - 16, 11,
                             Color::RGB(180, 240, 180));
                     }
-                    let label = format!("{} {}", name, hp);
-                    self.draw_text(canvas, &label, centered(&label, 11), label_y, 11,
-                        if *targeted { Color::RGB(255, 150, 120) } else { Color::RGB(255, 210, 170) });
+                    let label = if *neutral { name.clone() } else { format!("{} {}", name, hp) };
+                    let color = if *neutral {
+                        Color::RGB(135, 206, 235) // C# Color.SkyBlue
+                    } else if *targeted {
+                        Color::RGB(255, 150, 120)
+                    } else {
+                        Color::RGB(255, 210, 170)
+                    };
+                    self.draw_text(canvas, &label, centered(&label, 11), label_y, 11, color);
                 }
             }
             WorldMarker::Corpse { image, dir, stage, elapsed_ms } => {
@@ -3258,7 +3270,7 @@ enum WorldMarker {
     GroundItem { name: String, image: u16 },
     Npc { name: String, image: u16, dir: u8 },
     Monster {
-        name: String, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool,
+        name: String, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool, neutral: bool,
         image: u16, dir: u8, stage: u8, phase_ms: u64,
         action: u8, elapsed_ms: u64, offset: (i32, i32),
     },
@@ -3670,7 +3682,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = MonsterView {
             name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![],
-            image: 9, direction: 2, stage: 0, dead: false,
+            image: 9, ai: 29, direction: 2, stage: 0, dead: false,
             action: ACT_WALKING, action_at: t0, stand_phase_ms: 0, move_from: (10, 10),
         };
         // 默认行走帧表 6 帧 × 100ms = 600ms；300ms 为第 4 帧，向右 1 格偏移 -16。
@@ -3990,7 +4002,7 @@ mod tests {
         app.game.x = 5; app.game.y = 5;
         app.game.monsters.insert(10, MonsterView {
             name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![],
-            image: 3, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
+            image: 3, ai: 9, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
             action_at: Instant::now(), stand_phase_ms: 0, move_from: (6, 5),
         });
         app.game.target = Some(10);

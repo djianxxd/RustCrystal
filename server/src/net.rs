@@ -418,6 +418,7 @@ fn handle(
                         mp: 1,
                         exp: 0,
                         gold,
+                        pk_points: 0,
                         inventory,
                         equipment,
                         magics,
@@ -1258,7 +1259,8 @@ mod tests {
             let grid = guard.grid.clone().expect("地图网格应已加载");
             let around: [(u8, i32, i32); 4] = [(2, 1, 0), (6, -1, 0), (4, 0, 1), (0, 0, -1)];
             let mut chosen = None;
-            for monster in guard.world.monsters.values() {
+            // 中立守卫不可被攻击，不能作为战斗测试目标。
+            for monster in guard.world.monsters.values().filter(|m| !rustcrystal_common::data::is_guard_ai(m.ai)) {
                 for (_dir, dx, dy) in around {
                     let (px, py) = (monster.x + dx, monster.y + dy);
                     if !grid.is_walkable(px, py) { continue; }
@@ -1380,6 +1382,7 @@ mod tests {
             let mut guard = state.lock().unwrap();
             let grid = guard.grid.clone().expect("地图网格应已加载");
             let positions: Vec<(u32, i32, i32)> = guard.world.monsters.values()
+                .filter(|m| !rustcrystal_common::data::is_guard_ai(m.ai))
                 .map(|m| (m.object_id, m.x, m.y)).collect();
             let mut chosen = None;
             for (id, mx, my) in positions {
@@ -1681,9 +1684,10 @@ mod tests {
         // 准备：低血量、高蓝量，清空怪物后放一只可控目标，并补学毒/召唤技能。
         let target_id = {
             let mut guard = state.lock().unwrap();
-            let Some(monster) = guard.world.monsters.values().next().cloned() else {
-                panic!("地图应刷出怪物");
-            };
+            // 中立守卫不可被技能伤害，测试目标必须是普通怪。
+            let Some(monster) = guard.world.monsters.values()
+                .find(|m| !rustcrystal_common::data::is_guard_ai(m.ai)).cloned()
+            else { panic!("地图应刷出可攻击怪物"); };
             guard.world.monsters.clear();
             let mut target = monster;
             target.x = 300;

@@ -3,7 +3,7 @@
 
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{Character, CharacterBuff, CharacterItem, RuntimeState, Stage};
-use rustcrystal_common::data::MagicEffect;
+use rustcrystal_common::data::{is_invulnerable_guard_ai, MagicEffect};
 use rustcrystal_common::protocol::{
     CharacterStatsView, ClientMagicView, ItemInfoView, ObjectItemPacket, ServerMessage, UserItemView,
 };
@@ -616,7 +616,9 @@ fn damage_monster(
 ) -> Option<(String, u32, bool)> {
     let (tx, ty, tdir) = {
         let monster = guard.world.monsters.get(&target_id)?;
-        if monster.respawn_at.is_some() || monster.is_pet {
+        // 城镇守卫（C# Guard/ArcherGuard）的 Attacked/Struck 不接受伤害。
+        if monster.respawn_at.is_some() || monster.is_pet
+            || is_invulnerable_guard_ai(monster.ai) {
             return None;
         }
         (monster.x, monster.y, monster.direction)
@@ -655,12 +657,14 @@ fn resolve_target(
 ) -> Option<u32> {
     if target_id != 0 {
         return guard.world.monsters.get(&target_id)
-            .filter(|m| m.respawn_at.is_none() && !m.is_pet)
+            .filter(|m| m.respawn_at.is_none() && !m.is_pet
+                && !is_invulnerable_guard_ai(m.ai))
             .map(|_| target_id);
     }
     let (dx, dy) = dir_step(direction);
     guard.world.monsters.values()
         .find(|m| m.respawn_at.is_none() && !m.is_pet
+            && !is_invulnerable_guard_ai(m.ai)
             && (m.x - px - dx).abs() <= range && (m.y - py - dy).abs() <= range)
         .map(|m| m.object_id)
 }
@@ -1135,7 +1139,7 @@ mod tests {
         Character {
             index: 1, name: "外观测试".into(), gender: 1, class_id: 0, level: 20,
             x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
-            inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
+            pk_points: 0, inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
             lover_index: 0, lover_date: 0, mentor_index: 0, mentee_exp: 0,
             allow_marriage: true, allow_mentor: true,
         }

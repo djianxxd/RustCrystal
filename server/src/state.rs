@@ -54,6 +54,8 @@ pub struct Character {
     pub mp: i32,
     pub exp: i64,
     pub gold: u32,
+    /// PK 值：C# `PlayerObject.PKPoints`，达到 200 为红名，守卫才会攻击。
+    pub pk_points: i32,
     pub inventory: Vec<CharacterItem>,
     pub equipment: Vec<Option<CharacterItem>>,
     pub magics: Vec<CharacterMagic>,
@@ -891,6 +893,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     mp: parts.get(10).and_then(|v| v.parse().ok()).unwrap_or(100),
                     exp: parts.get(11).and_then(|v| v.parse().ok()).unwrap_or(0),
                     gold: parts.get(15).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    pk_points: parts.get(22).and_then(|v| v.parse().ok()).unwrap_or(0),
                     inventory,
                     equipment,
                     magics,
@@ -991,13 +994,13 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
             let mag = c.magics.iter()
                 .map(|m| format!("{}:{}:{}:{}", m.spell, m.level, m.experience, m.key))
                 .collect::<Vec<_>>().join("|");
-            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
                 inv, equ, mag, c.gold,
                 c.lover_index, c.lover_date, c.mentor_index, c.mentee_exp,
                 if c.allow_marriage { 1 } else { 0 },
-                if c.allow_mentor { 1 } else { 0 })
+                if c.allow_mentor { 1 } else { 0 }, c.pk_points)
         }).collect::<Vec<_>>().join(";");
         let friends = account.friends.iter().map(|f| {
             format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },

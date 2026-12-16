@@ -257,6 +257,19 @@ pub struct LoadedData {
     pub maps: Vec<MapInfoEntry>,
 }
 
+/// C# `MonsterObject.GetMonster` 中的城镇守卫类 AI：
+/// 6 大刀卫士（Guard）、57 弓箭护卫（TownArcher）、58 道士守卫（Guard）、113 弓箭守卫（ArcherGuard）。
+/// 它们不主动攻击普通玩家、不参与掉落；Client 侧按中立怪显示（天蓝色名字、无血条）。
+pub fn is_guard_ai(ai: u8) -> bool {
+    matches!(ai, 6 | 57 | 58 | 113)
+}
+
+/// AI 6/58/113 的守卫类在 C# 中重写了 `Attacked`/`Struck`，玩家无法造成伤害；
+/// 57（TownArcher）虽可被攻击，但同样按中立守卫展示，本实现一并设为不可伤害。
+pub fn is_invulnerable_guard_ai(ai: u8) -> bool {
+    is_guard_ai(ai)
+}
+
 /// GameData.db 中怪物表的战斗相关字段。
 #[derive(Clone, Debug, Default)]
 pub struct MonsterInfo {
@@ -1500,5 +1513,24 @@ mod tests {
         }
         assert!(xor_backed > 100_000, "3.map 地面图块数量异常：{xor_backed}");
         assert!(with_front > 10_000, "3.map 前景物体数量异常：{with_front}");
+    }
+
+    #[test]
+    fn guard_ai_and_database_records_match_original_monsters() {
+        assert!(is_guard_ai(6) && is_guard_ai(57) && is_guard_ai(58) && is_guard_ai(113));
+        assert!(!is_guard_ai(1));
+        assert!(is_invulnerable_guard_ai(57));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..").join("Crystal").join("Build").join("Server").join("Release");
+        let entities = load_game_entities(&root).unwrap();
+        let sword = entities.monsters.get(&502).expect("比奇_卫士应在数据库中");
+        assert_eq!(sword.ai, 6);
+        assert_eq!(sword.image, crate::monster::monster_image_from_name("Guard").unwrap());
+        assert_eq!(sword.max_hp, 999_999);
+        let archer = entities.monsters.get(&503).expect("比奇_弓箭护卫应在数据库中");
+        assert_eq!(archer.ai, 57);
+        assert_eq!(archer.image, crate::monster::monster_image_from_name("ArcherGuard").unwrap());
+        assert_eq!(archer.name, "比奇_弓箭护卫");
     }
 }

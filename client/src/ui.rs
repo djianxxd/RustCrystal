@@ -1916,8 +1916,10 @@ impl App {
             self.send(ClientMessage::CallNpc { object_id: id, key: "@main".into() });
             return true;
         }
+        // 守卫是中立怪，和 C# 一样点击不会锁定攻击。
         let target = self.game.monsters.iter()
-            .filter(|(_, m)| (m.x - wx).abs() <= 2 && (m.y - wy).abs() <= 2)
+            .filter(|(_, m)| !rustcrystal_common::data::is_guard_ai(m.ai)
+                && (m.x - wx).abs() <= 2 && (m.y - wy).abs() <= 2)
             .min_by_key(|(_, m)| (m.x - wx).abs() + (m.y - wy).abs())
             .map(|(id, m)| (*id, m.x, m.y));
         if let Some((id, mx, my)) = target {
