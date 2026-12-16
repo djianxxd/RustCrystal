@@ -1379,9 +1379,26 @@ impl App {
         }
     }
 
+    /// 自己行走/奔跑时的镜头平移（像素）：世界（地面/物件/实体）整体反向平移，
+    /// 使人物在移动期间始终固定在屏幕焦点（对应 C# 用 `User.OffSetMove` 平移地面与对象）。
+    fn camera_pan(&self, now: Instant) -> (i32, i32) {
+        let Some(anim) = self.game.self_anim else { return (0, 0); };
+        if !matches!(anim.action, ACT_WALKING | ACT_RUNNING) {
+            return (0, 0);
+        }
+        let duration = player_frame_def(anim.action)
+            .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
+            .unwrap_or(600);
+        let elapsed = now.saturating_duration_since(anim.at).as_millis() as u64;
+        if elapsed >= duration {
+            return (0, 0);
+        }
+        let (ox, oy) = move_offset_px(anim.from, (self.game.x, self.game.y), elapsed, duration);
+        (-ox, -oy)
+    }
+
     /// 取当前视野内所有需要绘制的实体快照，按行（y）排序，供对象层逐行穿插绘制。
-    fn snapshot_world_entities(&mut self) -> Vec<WorldEntity> {
-        let now = Instant::now();
+    fn snapshot_world_entities(&mut self, now: Instant) -> Vec<WorldEntity> {
         let mut ents = Vec::new();
         for (_, g) in self.game.ground_gold.iter() {
             ents.push(WorldEntity { x: g.1, y: g.2, order: 0,
@@ -1441,13 +1458,15 @@ impl App {
 
     fn draw_world(&mut self, canvas: &mut Canvas<Window>) {
         let Some(grid) = self.game.grid.clone() else { return };
-        let ents = self.snapshot_world_entities();
-        self.draw_map_floor(canvas, &grid);
-        self.draw_map_objects(canvas, &grid, &ents);
+        let now = Instant::now();
+        let pan = self.camera_pan(now);
+        let ents = self.snapshot_world_entities(now);
+        self.draw_map_floor(canvas, &grid, pan);
+        self.draw_map_objects(canvas, &grid, &ents, pan);
     }
 
     /// 地面层（对应 C# `GameScene.DrawFloor`）：偶数格 Back 图、整格大小的 Middle/Front 图。
-    fn draw_map_floor(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid) {
+    fn draw_map_floor(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid, pan: (i32, i32)) {
         let (ref_x, ref_y) = (self.game.x, self.game.y);
         let (off_x, off_y) = cell_view_offset();
         let view_x = off_x + 6;
@@ -1459,13 +1478,13 @@ impl App {
         for y in (ref_y - view_y)..=last_y {
             if y <= 0 { continue; }
             if y >= grid.height as i32 { break; }
-            let draw_y = (y - ref_y + off_y) * CELL_H;
+            let draw_y = (y - ref_y + off_y) * CELL_H + pan.1;
             for x in start_x..=end_x {
                 if x < 0 { continue; }
                 if x >= grid.width as i32 { break; }
                 let Some(cell) = grid.cell(x, y) else { continue };
                 let cell = *cell;
-                let draw_x = (x - ref_x + off_x) * CELL_W - off_x;
+                let draw_x = (x - ref_x + off_x) * CELL_W - off_x + pan.0;
 
                 // Back：每 2x2 格一张 96x64 地面块，只画在偶数格上。
                 if y % 2 == 0 && x % 2 == 0 && y <= end_y && cell.back_image != 0 && cell.back_index >= 0 {
@@ -1498,7 +1517,8 @@ impl App {
     }
 
     /// 对象层（对应 C# `GameScene.DrawObjects`）：动画地表、大号 Middle 图、前景物件，以及本行实体。
-    fn draw_map_objects(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid, ents: &[WorldEntity]) {
+    fn draw_map_objects(&mut self, canvas: &mut Canvas<Window>, grid: &MapGrid,
+                        ents: &[WorldEntity], pan: (i32, i32)) {
         let (ref_x, ref_y) = (self.game.x, self.game.y);
         let (off_x, off_y) = cell_view_offset();
         let view_x = off_x + 6;
@@ -1508,11 +1528,11 @@ impl App {
         let end_x = ref_x + view_x;
         let mut ent_idx = 0usize;
         for y in (ref_y - view_y)..=(ref_y + view_y + 25) {
-            let draw_y_obj = (y - ref_y + off_y + 1) * CELL_H;
+            let draw_y_obj = (y - ref_y + off_y + 1) * CELL_H + pan.1;
             for x in start_x..=end_x {
                 let Some(cell) = grid.cell(x, y) else { continue };
                 let cell = *cell;
-                let draw_x = (x - ref_x + off_x) * CELL_W - off_x;
+                let draw_x = (x - ref_x + off_x) * CELL_W - off_x + pan.0;
 
                 // 动画地表层（Shanda/Mir3 的 TileAnimation，槽位 190）。
                 let tai = cell.tile_anim_image as i32;
@@ -1609,7 +1629,7 @@ impl App {
             }
             let mut k = ent_idx;
             while k < ents.len() && ents[k].y == y {
-                self.draw_world_entity(canvas, &ents[k]);
+                self.draw_world_entity(canvas, &ents[k], pan);
                 k += 1;
             }
             ent_idx = k;
@@ -1808,13 +1828,14 @@ impl App {
 
     /// 实体绘制：NPC / 怪物 / 尸体 / 地面物品与金币走原版图库帧；
     /// 其他玩家与自己是原版纸娃娃（CArmour/CHair/CWeapon 等分层）。
-    fn draw_world_entity(&mut self, canvas: &mut Canvas<Window>, ent: &WorldEntity) {
+    fn draw_world_entity(&mut self, canvas: &mut Canvas<Window>, ent: &WorldEntity, pan: (i32, i32)) {
         let cell = self.world_to_object_screen(ent.x, ent.y);
         let offset = match &ent.marker {
             WorldMarker::Monster { offset, .. } | WorldMarker::Player { offset, .. } => *offset,
             _ => (0, 0),
         };
-        let (sx, sy) = (cell.0 + offset.0, cell.1 + offset.1);
+        // 实体锚点同样叠加镜头平移：自己身上的 `offset` 与 `pan` 正好抵消，保持屏幕焦点不动。
+        let (sx, sy) = (cell.0 + offset.0 + pan.0, cell.1 + offset.1 + pan.1);
         let cx = sx + CELL_W / 2;
         let feet = sy + CELL_H;
         let centered = |text: &str, size: u16| -> i32 {
@@ -2853,6 +2874,35 @@ mod tests {
             (ACT_STANDING, 0, (0, 0)));
         // 死亡状态固定显示 Dead。
         assert_eq!(player_anim_state(ACT_STANDING, t0, (0, 0), (0, 0), true, at(0)).0, ACT_DEAD);
+    }
+
+    #[test]
+    fn camera_pan_keeps_self_fixed_at_screen_focus_while_walking() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.x = 101;
+        app.game.y = 100;
+        let t0 = Instant::now();
+        app.game.self_anim = Some(AnimState { action: ACT_WALKING, at: t0, from: (100, 100) });
+        let base = app.world_to_object_screen(101, 100);
+        for (ms, expected_pan) in [(0u64, CELL_W), (300, CELL_W / 2), (600, 0)] {
+            let now = t0 + Duration::from_millis(ms);
+            let pan = app.camera_pan(now);
+            assert_eq!(pan, (expected_pan, 0));
+            let (_, _, offset) =
+                player_anim_state(ACT_WALKING, t0, (100, 100), (101, 100), false, now);
+            assert_eq!((base.0 + offset.0 + pan.0, base.1 + offset.1 + pan.1), base,
+                "人物在移动中应固定在屏幕焦点 ms={ms}");
+        }
+        // 奔跑两格：镜头按相同比例平移，人物锚点不变。
+        app.game.x = 102;
+        app.game.self_anim = Some(AnimState { action: ACT_RUNNING, at: t0, from: (100, 100) });
+        assert_eq!(app.camera_pan(t0 + Duration::from_millis(300)), (CELL_W, 0));
+        // 非移动动作与空闲时镜头不偏移。
+        app.game.self_anim = Some(AnimState { action: ACT_ATTACK1, at: t0, from: (102, 100) });
+        assert_eq!(app.camera_pan(t0 + Duration::from_millis(100)), (0, 0));
+        app.game.self_anim = None;
+        assert_eq!(app.camera_pan(t0), (0, 0));
     }
 
     #[test]
