@@ -3,8 +3,9 @@
 
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{GameWorld, Monster, Npc, RuntimeState, Stage};
-use rustcrystal_common::data::{MapGrid, MapInfoEntry};
+use rustcrystal_common::data::{MapGrid, MapInfoEntry, SpawnInfo};
 use rustcrystal_common::protocol::{ObjectMonsterPacket, ObjectNpcPacket, ServerMessage};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,65 +26,34 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
         ..Default::default()
     };
 
-    let mut spawned = 0;
+    // 原版 RESPAWN 覆盖全图，出生点附近也有怪。若按 MapInfo 顺序刷到上限，
+    // 后面的近点会被前面的远点吃光额度，玩家进图一只怪都看不到。
+    // 因此先按「离出生点距离」优先，再按原顺序给每个刷怪点保底一只。
+    let origin = map.start
+        .or_else(|| map.spawns.first().map(|s| (s.x, s.y)))
+        .unwrap_or(guard.start_pos);
+    let mut ordered: Vec<&SpawnInfo> = map.spawns.iter().collect();
+    ordered.sort_by_key(|s| {
+        (s.x.abs_diff(origin.0) + s.y.abs_diff(origin.1), s.index)
+    });
+    let per_spawn = (guard.monster_cap / ordered.len().max(1)).clamp(1, 6) as i32;
+    let mut taken = HashSet::new();
+    for spawn in &ordered {
+        spawn_from(guard, grid, &mut world, &mut taken, spawn, spawn.count.min(per_spawn));
+    }
+    // 剩余额度再按原配置顺序补齐，保持原版怪物密度分布。
     for spawn in &map.spawns {
-        if spawned >= guard.monster_cap {
-            break;
-        }
-        let Some(info) = guard.entities.monsters.get(&spawn.monster_id).cloned() else {
-            continue;
-        };
-        for _ in 0..spawn.count {
-            if spawned >= guard.monster_cap {
-                break;
-            }
-            let Some((x, y)) = find_spawn_cell(guard, grid, spawn.x, spawn.y, spawn.spread) else {
-                continue;
-            };
-            let object_id = world.next_object_id;
-            world.next_object_id += 1;
-            let max_hp = info.max_hp.clamp(1, 100_000);
-            world.monsters.insert(object_id, Monster {
-                object_id,
-                info_id: info.id,
-                name: info.name.clone(),
-                image: info.image,
-                ai: info.ai,
-                effect: info.effect,
-                light: info.light,
-                level: info.level,
-                view: info.view.clamp(2, 16),
-                exp: info.exp.min(100_000),
-                min_ac: info.min_ac,
-                max_ac: info.max_ac,
-                min_dc: info.min_dc,
-                max_dc: info.max_dc,
-                x,
-                y,
-                direction: spawn.direction,
-                hp: max_hp,
-                max_hp,
-                spawn: spawn.clone(),
-                respawn_at: None,
-                last_attack: None,
-                attack_speed_ms: speed_or(info.attack_speed, 2500),
-                move_speed_ms: speed_or(info.move_speed, 1800),
-                last_move: None,
-                buffs: Vec::new(),
-                poison_damage: 0,
-                poison_ticks: 0,
-                is_pet: false,
-                owner_session: None,
-            });
-            spawned += 1;
-        }
+        if world.monsters.len() >= guard.monster_cap { break; }
+        spawn_from(guard, grid, &mut world, &mut taken, spawn, spawn.count);
     }
 
     let npc_ids: Vec<i32> = guard.entities.npcs_by_map
         .get(&map.file).cloned().unwrap_or_default();
     for id in npc_ids {
         let Some(info) = guard.entities.npcs.get(&id).cloned() else { continue };
-        let (x, y) = find_spawn_cell(guard, grid, info.x, info.y, 8).unwrap_or((info.x, info.y));
+        // C# `Map.Load` 用 `ValidPoint(info.Location)` 直接摆放 NPC，不做随机偏移；
+        // 偏移会让 NPC 离开原地图标注点，也让大地图点位与实际位置对不上。
+        if !grid.is_walkable(info.x, info.y) { continue; }
         let object_id = world.next_object_id;
         world.next_object_id += 1;
         world.npcs.insert(object_id, Npc {
@@ -91,8 +61,8 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
             info_id: info.id,
             name: info.name.clone(),
             image: info.image,
-            x,
-            y,
+            x: info.x,
+            y: info.y,
             direction: 4,
         });
     }
@@ -100,25 +70,86 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
     guard.world = world;
 }
 
+/// 从单个 RESPAWN 点生成至多 `limit` 只怪，返回实际生成数量。
+fn spawn_from(
+    guard: &mut RuntimeState,
+    grid: &MapGrid,
+    world: &mut GameWorld,
+    taken: &mut HashSet<(i32, i32)>,
+    spawn: &SpawnInfo,
+    limit: i32,
+) -> usize {
+    let Some(info) = guard.entities.monsters.get(&spawn.monster_id).cloned() else {
+        return 0;
+    };
+    let mut spawned = 0;
+    for _ in 0..limit {
+        if world.monsters.len() >= guard.monster_cap { break; }
+        let Some((x, y)) = find_spawn_cell(guard, grid, taken, spawn.x, spawn.y, spawn.spread) else {
+            continue;
+        };
+        let object_id = world.next_object_id;
+        world.next_object_id += 1;
+        let max_hp = info.max_hp.clamp(1, 100_000);
+        world.monsters.insert(object_id, Monster {
+            object_id,
+            info_id: info.id,
+            name: info.name.clone(),
+            image: info.image,
+            ai: info.ai,
+            effect: info.effect,
+            light: info.light,
+            level: info.level,
+            view: info.view.clamp(2, 16),
+            exp: info.exp.min(100_000),
+            min_ac: info.min_ac,
+            max_ac: info.max_ac,
+            min_dc: info.min_dc,
+            max_dc: info.max_dc,
+            x,
+            y,
+            direction: spawn.direction,
+            hp: max_hp,
+            max_hp,
+            spawn: spawn.clone(),
+            respawn_at: None,
+            last_attack: None,
+            attack_speed_ms: speed_or(info.attack_speed, 2500),
+            move_speed_ms: speed_or(info.move_speed, 1800),
+            last_move: None,
+            buffs: Vec::new(),
+            poison_damage: 0,
+            poison_ticks: 0,
+            is_pet: false,
+            owner_session: None,
+        });
+        taken.insert((x, y));
+        spawned += 1;
+    }
+    spawned
+}
+
 fn find_spawn_cell(
     guard: &mut RuntimeState,
     grid: &MapGrid,
+    taken: &HashSet<(i32, i32)>,
     cx: i32,
     cy: i32,
     spread: i32,
 ) -> Option<(i32, i32)> {
     if spread <= 0 {
-        return grid.is_walkable(cx, cy).then_some((cx, cy));
+        return grid.is_walkable(cx, cy).then_some((cx, cy))
+            .filter(|(x, y)| !taken.contains(&(*x, *y)));
     }
     for _ in 0..48 {
         let x = cx + guard.rand_between(-spread, spread);
         let y = cy + guard.rand_between(-spread, spread);
-        if grid.is_walkable(x, y) && !guard.monster_cell_taken(x, y) {
+        if grid.is_walkable(x, y) && !taken.contains(&(x, y)) {
             return Some((x, y));
         }
     }
     let (x, y) = grid.find_walkable(Some((cx, cy)))?;
-    (!guard.monster_cell_taken(x, y)).then_some((x, y))
+    (!taken.contains(&(x, y))).then_some((x, y))
 }
 
 pub fn monster_packet(monster: &Monster) -> ServerMessage {
@@ -537,6 +568,10 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             .collect();
 
         // 先处理复活：find_spawn_cell 需要 &mut guard，不能和 monster 的可变借用并存。
+        let mut taken: HashSet<(i32, i32)> = guard.world.monsters.values()
+            .filter(|m| m.respawn_at.is_none())
+            .map(|m| (m.x, m.y))
+            .collect();
         let due: Vec<u32> = guard.world.monsters.iter()
             .filter(|(_, m)| m.respawn_at.map(|at| now >= at).unwrap_or(false))
             .map(|(id, _)| *id)
@@ -546,12 +581,13 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 let monster = guard.world.monsters.get(&id).unwrap();
                 (monster.spawn.x, monster.spawn.y, monster.spawn.spread, monster.max_hp)
             };
-            let position = find_spawn_cell(&mut guard, &grid, sx, sy, spread);
+            let position = find_spawn_cell(&mut guard, &grid, &taken, sx, sy, spread);
             if let Some(monster) = guard.world.monsters.get_mut(&id) {
                 monster.respawn_at = None;
                 if let Some((x, y)) = position {
                     monster.x = x;
                     monster.y = y;
+                    taken.insert((x, y));
                 }
                 monster.hp = max_hp;
                 broadcast.push(monster_packet(monster));
@@ -846,5 +882,59 @@ pub fn ai_loop(state: SharedState, logs: SharedLog, stop: Arc<AtomicBool>) {
         for message in tick(&state) {
             push_log(&logs, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustcrystal_common::data::{load_all, load_map_grid};
+    use std::path::{Path, PathBuf};
+
+    fn test_state() -> (RuntimeState, Vec<MapInfoEntry>) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..").join("Crystal").join("Build").join("Server").join("Release");
+        let maps = load_all(&root).unwrap().maps;
+        let state = RuntimeState::new(&root, PathBuf::from("accounts_test.txt"), true);
+        (state, maps)
+    }
+
+    #[test]
+    fn world_spawns_monsters_near_start_and_places_npcs_at_database_coordinates() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+
+        let origin = map.start.unwrap();
+        let near = guard.world.monsters.values()
+            .filter(|m| (m.x - origin.0).abs().max((m.y - origin.1).abs()) <= 60)
+            .count();
+        assert!(near >= 3, "出生点附近应有可见怪物，实际 {near} 只");
+
+        let cells: HashSet<_> = guard.world.monsters.values().map(|m| (m.x, m.y)).collect();
+        assert_eq!(cells.len(), guard.world.monsters.len(), "怪物不应叠在同一格");
+
+        for npc in guard.world.npcs.values() {
+            let info = guard.entities.npcs.get(&npc.info_id).unwrap();
+            assert_eq!((npc.x, npc.y), (info.x, info.y), "NPC 必须落在数据库原坐标");
+        }
+        let npc = guard.world.npcs.values()
+            .find(|n| n.info_id == 1).expect("传送石应存在");
+        assert_eq!((npc.x, npc.y), (287, 615));
+    }
+
+    #[test]
+    fn big_map_uses_original_npc_coordinates() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+
+        let Some(ServerMessage::NewMapInfo { info, .. }) =
+            crate::mapinfo::map_info_message(&mut guard, map.index, &maps)
+        else { panic!("应生成大地图记录") };
+        let npc = info.npcs.iter().find(|n| n.index == 1).unwrap();
+        assert_eq!((npc.x, npc.y), (287, 615), "大地图标点应使用 NPCs 表坐标");
     }
 }

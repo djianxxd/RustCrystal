@@ -22,7 +22,7 @@
   - 尸体：`ObjectDied` 后服务端虽同批 `ObjectRemove`，客户端仍保留尸体播放 `Die` 帧，播完停在 `Dead` 帧，约 2.7 秒后清理。
   - 地面物品与金币：`DNItems.Lib` 帧按非透明包围盒在 48×32 格内居中（同 C# `ItemObject`），金币按金额用 112~116 帧；物品名/金币数标在精灵上方。
   - 其他玩家与自己使用原版纸娃娃分层绘制：按职业/性别/发型/装备叠画衣服（`CArmour`，刺客/弓手替换动作时 `AArmour`/`ARArmour`）、头发（`CHair`/`AHair`/`ARHair`）、武器（`CWeapon`；刺客/弓手职业武器走 `AWeapon`/`ARWeapon`）、武器发光（`CWeaponEffect`，Add 混合）与翅膀（`CHumEffect`）；朝左/上类方向武器先于身体绘制，朝右/下类方向武器最后绘制，弓手职业武器双次叠画；动作按 `FrameSet.Player` 播放 Standing/Walking/Running/Stance/Attack1-4/Spell/Struck/Die/Dead 等，行走/跑步在起止格间线性插值，一次性动作播完回站立，死亡停留 Dead；装备/卸下外观变化由 `PlayerUpdate` 即时同步；怪物名字旁显示血量条与状态图标。
-- 每张地图独立保存怪物、NPC 与地面掉落；进图按 `RESPAWN(...)` 刷怪（单图上限 180），并按 NPC 表摆放 NPC。
+- 每张地图独立保存怪物、NPC 与地面掉落；进图按 `RESPAWN(...)` 刷怪（单图上限 180）：先按离出生点距离优先、每个刷怪点保底生成，剩余额度再按原配置顺序补齐，避免远处刷怪点吃光额度导致出生点附近看不到怪；NPC 严格按 `NPCs` 表 `X/Y` 原坐标摆放（不可走格按原版跳过），大地图标点也使用同一原始坐标。
 - NPC 脚本的 `MOVE` 动作触发换图：保存旧图世界 → 构建新图世界 → 旧图玩家收到 `ObjectRemove` → 换图玩家收到 `MapChanged` 与新图对象。
 
 ## 战斗

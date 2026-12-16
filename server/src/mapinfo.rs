@@ -38,7 +38,10 @@ pub fn map_info_message(
                 .and_then(|w| w.npcs.values().find(|n| n.info_id == info.id))
                 .map(|n| (n.x, n.y, n.object_id))
         };
-        let (x, y, object_id) = placed.unwrap_or((info.x, info.y, 0));
+        // 大地图点位始终用 NPCs 表的原始坐标（C# `ClientNPCInfo.Location`），
+        // 不用世界内实际摆放位置，避免远处未建图/随机偏移导致标点漂移。
+        let object_id = placed.map(|(_, _, object_id)| object_id).unwrap_or(0);
+        let (x, y) = (info.x, info.y);
         npcs.push(MapNpcView {
             index: info.id,
             file_name: info.script.clone(),
