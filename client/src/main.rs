@@ -111,6 +111,184 @@ const PLAYER_FRAMES: &[(u8, LibFrame)] = &[
 /// 死亡动画播完后尸体继续停留的时长（毫秒）。
 const CORPSE_EXTRA_MS: u64 = 1500;
 
+/// 交易栏格子数（C# `TradeDialog.Grid` / `User.Trade` 均为 10 格）。
+const TRADE_SLOTS: usize = 10;
+
+// C# `PlayerObject` 的 `MirAction.Spell` 帧表（`FrameSet.Player` 296 起 6 帧 × 100ms），
+// 施法特效时长 `Frame.Count * FrameInterval` 即 600ms。
+const PLAYER_SPELL_MS: u64 = 600;
+
+/// 施法特效锚点（C# `Effect` 构造的重载）：
+/// - `Caster`：`new Effect(lib, base, count, duration, owner)`，跟随施法者实体（`this`）；
+/// - `Cell`：`new Effect(lib, base, count, duration, CurrentLocation)`，固定在地图格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FxAnchor { Caster, Cell }
+
+/// 一条施法特效定义，对应 C# `PlayerObject` 施法分支里的 `new Effect(...)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpellCastFx {
+    lib: &'static str,
+    base: usize,
+    count: usize,
+    duration_ms: u64,
+    delay_ms: u64,
+    anchor: FxAnchor,
+}
+
+const fn cast_fx(lib: &'static str, base: usize, count: usize, duration_ms: u64) -> SpellCastFx {
+    SpellCastFx { lib, base, count, duration_ms, delay_ms: 0, anchor: FxAnchor::Caster }
+}
+
+const fn cell_fx(lib: &'static str, base: usize, count: usize, duration_ms: u64,
+                 delay_ms: u64) -> SpellCastFx {
+    SpellCastFx { lib, base, count, duration_ms, delay_ms, anchor: FxAnchor::Cell }
+}
+
+/// 技能施法特效表，逐条移植 C# `Client/MirObjects/PlayerObject.cs` 的
+/// `case MirAction.Spell:` 分支（`Libraries.Magic` → `Magic`、`Magic2` → `Magic2`、
+/// `Magic3` → `Magic3`）。`duration_ms` 为原式的 `Frame.Count * FrameInterval`（600ms）
+/// 或原文写死的时长；方向相关的起始帧按 `direction` 偏移。
+fn spell_cast_effects(spell: u8, direction: u8) -> Vec<SpellCastFx> {
+    let dir = direction.min(7) as usize;
+    match spell {
+        // Wizard
+        31 => vec![cast_fx("Magic", 0, 10, PLAYER_SPELL_MS)], // FireBall
+        32 => vec![cast_fx("Magic", 900, 6, PLAYER_SPELL_MS)], // Repulsion
+        33 => vec![cast_fx("Magic", 1560, 10, PLAYER_SPELL_MS)], // ElectricShock
+        34 => vec![cast_fx("Magic", 400, 10, PLAYER_SPELL_MS)], // GreatFireBall
+        35 => vec![cast_fx("Magic", 920, 10, PLAYER_SPELL_MS)], // HellFire
+        36 => vec![cast_fx("Magic2", 20, 3, 300)], // ThunderBolt
+        37 | 151 => vec![cast_fx("Magic", 1590, 10, PLAYER_SPELL_MS)], // Teleport / Blink
+        38 => vec![cast_fx("Magic", 1650, 10, PLAYER_SPELL_MS)], // FireBang
+        39 => vec![cast_fx("Magic", 1620, 10, PLAYER_SPELL_MS)], // FireWall
+        41 => vec![cast_fx("Magic2", 400, 10, PLAYER_SPELL_MS)], // FrostCrunch
+        42 => vec![cell_fx("Magic", 1680, 10, PLAYER_SPELL_MS, 0)], // ThunderStorm
+        43 => vec![cast_fx("Magic", 3880, 10, PLAYER_SPELL_MS)], // MagicShield
+        44 => vec![cast_fx("Magic", 3920, 10, PLAYER_SPELL_MS)], // TurnUndead
+        45 => vec![cast_fx("Magic2", 1040, 7, PLAYER_SPELL_MS)], // Vampirism
+        46 => vec![cast_fx("Magic", 3840, 10, PLAYER_SPELL_MS)], // IceStorm
+        47 => vec![cast_fx("Magic2", 130, 6, PLAYER_SPELL_MS)], // FlameDisruptor
+        48 => vec![cast_fx("Magic2", 650, 10, PLAYER_SPELL_MS)], // Mirroring
+        49 => vec![cell_fx("Magic2", 910, 23, 1800, 0)], // FlameField
+        50 => vec![cast_fx("Magic2", 1540, 8, PLAYER_SPELL_MS)], // Blizzard
+        51 => vec![cast_fx("Magic3", 80, 9, 900)], // MagicBooster
+        52 => vec![cast_fx("Magic2", 1590, 10, PLAYER_SPELL_MS)], // MeteorStrike
+        55 => vec![cast_fx("Magic3", 590, 10, PLAYER_SPELL_MS)], // StormEscape
+        // Taoist
+        61 => vec![cast_fx("Magic", 200, 10, PLAYER_SPELL_MS)], // Healing
+        63 => vec![cast_fx("Magic", 600, 10, PLAYER_SPELL_MS)], // Poisoning
+        65 => vec![cast_fx("Magic", 1500, 10, PLAYER_SPELL_MS)], // SummonSkeleton
+        67 => vec![cast_fx("Magic", 1520, 10, PLAYER_SPELL_MS)], // Hiding
+        70 => vec![cast_fx("Magic", 3960, 20, 1200)], // Revelation
+        72 => vec![cast_fx("Magic2", 190, 6, PLAYER_SPELL_MS)], // EnergyRepulsor
+        73 => vec![cast_fx("Magic", 1380, 10, PLAYER_SPELL_MS)], // TrapHexagon
+        74 => vec![cast_fx("Magic2", 600, 10, PLAYER_SPELL_MS)], // Purification
+        75 => vec![cast_fx("Magic", 1790, 10, PLAYER_SPELL_MS)], // MassHealing
+        77 => vec![cast_fx("Magic2", 160, 15, 1000)], // UltimateEnhancer
+        78 => vec![cast_fx("Magic2", 0, 10, PLAYER_SPELL_MS)], // SummonShinsu
+        85 => vec![cast_fx("Magic3", 200, 8, 800)], // PetEnhancer
+        86 => vec![cast_fx("Magic3", 620, 10, PLAYER_SPELL_MS)], // HealingCircle
+        // Warrior
+        6 => vec![cast_fx("Magic2", 210, 6, 500)], // TwinDrakeBlade
+        7 => vec![cast_fx("Magic2", 990, 10, PLAYER_SPELL_MS)], // Entrapment
+        9 | 153 => vec![cast_fx("Magic2", 710, 20, 1200)], // LionRoar / BattleCry
+        11 => vec![cast_fx("Magic2", 740 + dir * 20, 15, 1500)], // BladeAvalanche
+        12 => vec![cast_fx("Magic2", 1520, 10, PLAYER_SPELL_MS)], // ProtectionField
+        13 => vec![cast_fx("Magic2", 1510, 10, PLAYER_SPELL_MS)], // Rage
+        14 => vec![ // CounterAttack
+            cast_fx("Magic", 3480 + dir * 10, 10, 1000),
+            cast_fx("Magic3", 140, 2, 200),
+        ],
+        15 => vec![cell_fx("Magic2", 1700 + dir * 10, 9, 900, 300)], // SlashingBurst（延迟 300ms）
+        16 => vec![ // Fury
+            cast_fx("Magic3", 200, 8, 800),
+            cast_fx("Magic3", 187, 10, 1000),
+        ],
+        17 => vec![ // ImmortalSkin
+            cast_fx("Magic3", 550, 17, PLAYER_SPELL_MS * 4),
+            cast_fx("Magic3", 570, 5, PLAYER_SPELL_MS),
+        ],
+        // Assassin / Archer
+        93 => vec![cast_fx("Magic2", 2140 + dir * 10, 6, PLAYER_SPELL_MS)], // Haste
+        95 => vec![cast_fx("Magic2", 2470, 10, PLAYER_SPELL_MS)], // LightBody
+        96 => vec![cast_fx("Magic2", 2230 + dir * 10, 8, 800)], // HeavenlySword
+        97 => vec![cast_fx("Magic2", 2320, 10, PLAYER_SPELL_MS)], // FireBurst
+        98 => vec![cast_fx("Magic2", 2340, 11, 1100)], // Trap
+        99 => vec![cast_fx("Magic2", 2490 + dir * 10, 10, PLAYER_SPELL_MS + 500)], // PoisonSword
+        100 => vec![cast_fx("Magic2", 2380, 10, PLAYER_SPELL_MS)], // MoonLight
+        102 => vec![cast_fx("Magic2", 2440, 16, 1600)], // SwiftFeet
+        103 => vec![cast_fx("Magic2", 2580, 10, 1000)], // DarkBody
+        105 => vec![cast_fx("Magic2", 2620 + dir * 20, 20, 2000)], // CrescentSlash
+        106 => vec![cell_fx("Magic3", 680, 25, 1800, 0)], // MoonMist
+        131 => vec![cast_fx("Magic3", 1880, 8, PLAYER_SPELL_MS)], // ElementalBarrier
+        133 => vec![cast_fx("Magic3", 2300, 8, 1000)], // PoisonShot
+        139 => vec![cell_fx("Magic3", 2710, 8, 1200, 0)], // OneWithNature
+        154 | 155 => vec![cast_fx("Magic", 400, 10, PLAYER_SPELL_MS)], // FireBounce / MeteorShower
+        _ => Vec::new(),
+    }
+}
+
+/// 技能施法音效编号（C# `SoundManager.PlaySound(20000 + (ushort)Spell * 10 ...)`）：
+/// 部分技能带性别偏移（+0 男 / +1 女）、`CounterAttack` 用 +5，
+/// `FireBounce`/`MeteorShower` 借用 `GreatFireBall` 的音效；`ThunderBolt`、
+/// `FlameDisruptor`、`PoisonShot`、`Reincarnation` 在原版里不播音效。
+fn spell_cast_sounds(spell: u8, gender: u8) -> Vec<i32> {
+    let base = 20000 + spell as i32 * 10;
+    let g = if gender == 1 { 1 } else { 0 };
+    match spell {
+        // 带性别偏移的施法吼声（男 +0 / 女 +1）
+        9 | 94 | 105 | 153 => vec![base + g],
+        14 => vec![base + 5], // CounterAttack
+        154 | 155 => vec![20000 + 34 * 10], // FireBounce / MeteorShower 用 GreatFireBall
+        // 原版施法分支不播音效的技能
+        36 | 47 | 79 | 133 => Vec::new(),
+        // 其余在 C# 施法分支显式播放 20000 + Spell*10 的技能（含仅音效的 SoulFireBall）
+        6 | 7 | 11 | 12 | 13 | 15 | 16 | 17
+        | 31 | 32 | 33 | 34 | 35 | 37 | 38 | 39 | 41 | 42 | 43 | 44 | 45 | 46 | 48 | 49 | 50 | 51 | 52 | 55
+        | 61 | 63 | 64 | 65 | 67 | 70 | 72 | 73 | 74 | 75 | 77 | 78 | 85 | 86
+        | 93 | 95 | 96 | 97 | 98 | 99 | 100 | 102 | 103 | 106 | 131 | 139 | 151 => vec![base],
+        _ => Vec::new(),
+    }
+}
+
+/// 运行中的施法特效实例（C# `Effect`）：按 `duration / count` 切帧，超时移除。
+#[derive(Clone, Debug)]
+struct SpellFx {
+    lib: &'static str,
+    base: usize,
+    count: usize,
+    duration_ms: u64,
+    delay_ms: u64,
+    /// 锚定的实体 object_id（0 表示固定在地图格 `(x, y)` 上）。
+    anchor_id: u32,
+    x: i32,
+    y: i32,
+    at: Instant,
+}
+
+impl SpellFx {
+    /// 当前帧号（0..count-1）；延迟未到或已结束返回 `None`。
+    /// 对应 C# `Effect.NextFrame = Start + (Duration / Count) * (CurrentFrame + 1)`。
+    fn current_frame(&self, now: Instant) -> Option<usize> {
+        let elapsed = now.saturating_duration_since(self.at).as_millis() as u64;
+        if elapsed < self.delay_ms {
+            return None;
+        }
+        let t = elapsed - self.delay_ms;
+        if t >= self.duration_ms {
+            return None;
+        }
+        let count = self.count.max(1);
+        let step = (self.duration_ms / count as u64).max(1);
+        Some(((t / step) as usize).min(count - 1))
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_millis() as u64;
+        elapsed >= self.delay_ms + self.duration_ms
+    }
+}
+
 // C# LoginScene / SelectScene / NewCharacterDialog 使用 1024x768 下的固定坐标。
 const LOGIN_PANEL: (i32, i32) = (348, 274);   // Prguse 1084，328x220
 const REGISTER_DIALOG: (i32, i32) = (218, 154); // Prguse 63，588x460
@@ -226,6 +404,11 @@ struct GameState {
     /// 正在播放 / 已播完死亡动画的尸体（服务端 `ObjectDied` 后紧跟着 `ObjectRemove`）。
     corpses: Vec<CorpseView>,
     effects: Vec<DamageEffect>,
+    /// 技能施法特效（Magic / Magic2 / Magic3 图库帧），按 `SpellFx::current_frame` 推进。
+    spell_effects: Vec<SpellFx>,
+    /// 待消耗的一次施法去重标记：`MagicCast` 触发施法后记下 `(object_id, spell)`，
+    /// 紧随其后的同一次 `ObjectMagic`（广播包含自己）命中后跳过，避免特效/音效双份。
+    pending_cast_dedupe: Option<(u32, u8)>,
     exp: i64,
     gold: u32,
     /// 当前攻击间隔（毫秒，来自角色属性面板公式 1400 - 攻速*60 - min(370, 等级*14)）。
@@ -250,6 +433,20 @@ struct GameState {
     item_data: HashMap<i32, ItemDataView>,
     /// 当前地图的 RESPAWN 刷怪点（服务端下发，供大地图标记怪物分布）。
     spawn_points: Vec<SpawnPointView>,
+    /// 交易状态（C# `TradeDialog` / `GuestTradeDialog` / `S.Trade*`）。
+    trade_active: bool,
+    /// 交易对方名字（`S.TradeAccept.Name`，显示在 GuestTradeDialog 标题栏）。
+    trade_partner: String,
+    /// 自己交易栏 10 格（`User.Trade`，8 方向布局中 slot = 2*x + y）。
+    trade_items: Vec<Option<UserItemView>>,
+    /// 自己已放入交易栏的金币（`User.TradeGoldAmount`）。
+    trade_gold: u32,
+    /// 自己是否已锁定交易（`User.TradeLocked`）。
+    trade_locked: bool,
+    /// 对方交易栏 10 格（`GuestTradeDialog.GuestItems`）。
+    guest_items: Vec<Option<UserItemView>>,
+    /// 对方已放入的金币（`GuestTradeDialog.GuestGold`）。
+    guest_gold: u32,
 }
 
 impl GameState {
@@ -261,6 +458,44 @@ impl GameState {
             self.chat.remove(0);
             if !self.chat_types.is_empty() { self.chat_types.remove(0); }
         }
+    }
+
+    /// 开始交易（C# `TradeDialog.TradeAccept`）：重置双方交易栏/金币/锁定状态。
+    pub(crate) fn begin_trade(&mut self, partner: String) {
+        self.trade_active = true;
+        self.trade_partner = partner;
+        self.trade_items = vec![None; TRADE_SLOTS];
+        self.trade_gold = 0;
+        self.trade_locked = false;
+        self.guest_items = vec![None; TRADE_SLOTS];
+        self.guest_gold = 0;
+        self.selected_item = None;
+    }
+
+    /// 结束交易（C# `TradeDialog.TradeReset`）：清空双方交易栏/金币/锁定并关闭窗口。
+    pub(crate) fn end_trade(&mut self) {
+        self.trade_active = false;
+        self.trade_partner.clear();
+        self.trade_items.clear();
+        self.trade_gold = 0;
+        self.trade_locked = false;
+        self.guest_items.clear();
+        self.guest_gold = 0;
+    }
+
+    /// 自己交易栏第 `slot` 格物品（越界/未开始交易返回 `None`）。
+    pub(crate) fn trade_item(&self, slot: usize) -> Option<UserItemView> {
+        self.trade_items.get(slot).cloned().flatten()
+    }
+
+    /// 对方交易栏第 `slot` 格物品（越界/未开始交易返回 `None`）。
+    pub(crate) fn guest_item(&self, slot: usize) -> Option<UserItemView> {
+        self.guest_items.get(slot).cloned().flatten()
+    }
+
+    /// 自己交易栏第一个空格下标（满了返回 `None`）。
+    pub(crate) fn first_free_trade_slot(&self) -> Option<usize> {
+        (0..TRADE_SLOTS).find(|&i| self.trade_item(i).is_none())
     }
 }
 
@@ -279,6 +514,8 @@ struct MonsterView {
     image: u16,
     /// 原版数据库 AI：6/57/58/113 为中立城镇守卫（不可攻击、无血条、天蓝色名字）。
     ai: u8,
+    /// 怪物稀有度（0 普通 / 1 罕见 / 2 稀有 / 3 精英；对应 C# `MonsterType`）。
+    rarity: u8,
     direction: u8,
     /// C# `S.ObjectMonster.ExtraByte`：GrandFoxSpirit/HellLord 等特殊怪物的阶段。
     stage: u8,
@@ -365,6 +602,8 @@ pub(crate) enum InputAction {
     /// 邮件：先输入收件人，再输入正文（正文动作携带收件人）。
     MailRecipient,
     MailBody(String),
+    /// 交易：点击自己交易窗口的金币标签后输入要放入的金币数（`C.TradeGold`）。
+    TradeGold,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +629,8 @@ pub(crate) enum ConfirmAction {
     MentorInvite,
     DeleteMail(u64),
     CollectParcel(u64),
+    /// 收到交易邀请（`S.TradeRequest`）：Yes 回 `C.TradeReply{AcceptInvite=true}`。
+    TradeInvite,
 }
 
 #[derive(Clone, Debug)]
@@ -926,8 +1167,8 @@ impl App {
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
                     name: db_name.clone(), x: m.x, y: m.y,
                     hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
-                    image: db_image, level: db_level, ai: m.ai, direction: m.direction,
-                    stage: m.extra_byte, dead: m.dead,
+                    image: db_image, level: db_level, ai: m.ai, rarity: m.rarity,
+                    direction: m.direction, stage: m.extra_byte, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
                     action_at: now, stand_phase_ms: stand_phase(m.object_id),
                     move_from: (m.x, m.y),
@@ -942,6 +1183,7 @@ impl App {
                 entry.image = db_image;
                 entry.level = db_level;
                 entry.ai = m.ai;
+                entry.rarity = m.rarity;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
                 if entry.stage != m.extra_byte {
@@ -1165,11 +1407,24 @@ impl App {
                     text: label, at: Instant::now(),
                 });
             }
-            ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. } => {}
+            ServerMessage::MagicCast { object_id, spell, .. } => {
+                // 自己的施法回包只带 spell（方向取本地当前朝向）；随后同批的 `ObjectMagic`
+                // 会命中 `pending_cast_dedupe` 而不再重复播放特效。
+                let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
+                self.game.pending_cast_dedupe = Some((object_id, spell));
+                self.apply_spell_cast(object_id, x, y, direction, spell);
+            }
+            ServerMessage::ObjectMagic { object_id, x, y, direction, spell, .. } => {
+                // C# `GameScene.ObjectMagic`：给对象排队 MirAction.Spell 动作（含自己）。
+                if self.game.pending_cast_dedupe.take() != Some((object_id, spell)) {
+                    self.apply_spell_cast(object_id, x, y, direction, spell);
+                }
+            }
             ServerMessage::KeepAlive { time } => { self.send(ClientMessage::KeepAlive { time }); }
             ServerMessage::Disconnect { reason } => {
                 self.status = format!("服务端断开连接（原因码 {reason}）");
                 self.net = None;
+                self.game.end_trade();
                 self.screen = Screen::Login;
             }
             // ---- 大地图 ----
@@ -1304,6 +1559,72 @@ impl App {
                 }
             }
             ServerMessage::MailCost { cost } => self.mail_cost = cost,
+            // ---- 交易（原版 GameScene.TradeRequest/TradeAccept/TradeGold/TradeItem/...）----
+            ServerMessage::TradeRequest { name } => {
+                self.confirm_box = Some(ConfirmState {
+                    text: format!("「{name}」请求与你交易，是否同意？"),
+                    action: ConfirmAction::TradeInvite,
+                });
+            }
+            ServerMessage::TradeAccept { name } => {
+                self.game.begin_trade(name);
+                self.push_hint("交易开始：先点选背包物品再点交易格放入，右键交易格取回");
+            }
+            ServerMessage::TradeGold { amount } => {
+                self.game.guest_gold = amount;
+                self.game.trade_locked = false;
+            }
+            ServerMessage::TradeItem { trade_items } => {
+                let mut slots = trade_items;
+                slots.resize(TRADE_SLOTS, None);
+                self.game.guest_items = slots;
+                self.game.trade_locked = false;
+            }
+            ServerMessage::TradeConfirm => {
+                self.game.end_trade();
+            }
+            ServerMessage::TradeCancel { unlock } => {
+                if unlock {
+                    self.game.trade_locked = false;
+                } else {
+                    let was_active = self.game.trade_active;
+                    self.game.end_trade();
+                    if was_active { self.push_hint("交易已取消"); }
+                }
+            }
+            ServerMessage::DepositTradeItem { from, to, success } => {
+                if success && from >= 0 && (from as usize) < self.game.inventory.len() {
+                    let item = self.game.inventory.remove(from as usize);
+                    if self.game.trade_items.len() < TRADE_SLOTS {
+                        self.game.trade_items.resize(TRADE_SLOTS, None);
+                    }
+                    if to >= 0 && (to as usize) < TRADE_SLOTS {
+                        self.game.trade_items[to as usize] = Some(item);
+                    }
+                    self.game.selected_item = None;
+                }
+            }
+            ServerMessage::RetrieveTradeItem { from, to, success } => {
+                if success {
+                    if self.game.trade_items.len() < TRADE_SLOTS {
+                        self.game.trade_items.resize(TRADE_SLOTS, None);
+                    }
+                    let item = if from >= 0 && (from as usize) < self.game.trade_items.len() {
+                        self.game.trade_items[from as usize].take()
+                    } else {
+                        None
+                    };
+                    if let Some(item) = item {
+                        let pos = if to < 0 { 0 } else { (to as usize).min(self.game.inventory.len()) };
+                        self.game.inventory.insert(pos, item);
+                    }
+                }
+            }
+            ServerMessage::LoseGold { gold } => {
+                self.game.gold = self.game.gold.saturating_sub(gold);
+                self.game.trade_gold = self.game.trade_gold.saturating_add(gold);
+                self.game.trade_locked = false;
+            }
             ServerMessage::GameData(data) => {
                 // 服务端下发它读取的怪物/物品定义与当前地图刷怪点；按批次合并进本地表。
                 match data.kind {
@@ -1430,6 +1751,12 @@ impl App {
                 self.show_mail = true;
                 self.show_mail_compose = true;
             }
+            InputAction::TradeGold => {
+                match value.parse::<u32>() {
+                    Ok(amount) if amount > 0 => self.send(ClientMessage::TradeGold { amount }),
+                    _ => self.push_hint("请输入有效的金币数量"),
+                }
+            }
         }
     }
 
@@ -1470,6 +1797,9 @@ impl App {
             }
             ConfirmAction::CollectParcel(mail_id) => {
                 if yes { self.send(ClientMessage::CollectParcel { mail_id }); }
+            }
+            ConfirmAction::TradeInvite => {
+                self.send(ClientMessage::TradeReply { accept: yes });
             }
         }
     }
@@ -1534,6 +1864,42 @@ impl App {
         for event in events { self.handle_event(event); }
     }
 
+    /// 处理一次施法：切换施法动作（C# `MirAction.Spell`）、挂上 Magic 图库特效并播放施法音效。
+    fn apply_spell_cast(&mut self, object_id: u32, x: i32, y: i32, direction: u8, spell: u8) {
+        let now = Instant::now();
+        let direction = direction & 7;
+        let mut gender = 0u8;
+        if object_id == self.game.object_id {
+            self.game.direction = direction;
+            self.game.self_anim = Some(AnimState {
+                action: ACT_SPELL, at: now, from: (self.game.x, self.game.y),
+            });
+            gender = self.game.gender;
+        } else if let Some(p) = self.game.others.get_mut(&object_id) {
+            p.x = x; p.y = y; p.direction = direction; p.move_from = (x, y);
+            if !p.dead { p.action = ACT_SPELL; p.action_at = now; }
+            gender = p.looks.gender;
+        } else if let Some(m) = self.game.monsters.get_mut(&object_id) {
+            m.x = x; m.y = y; m.direction = direction; m.move_from = (x, y);
+            if !m.dead { m.action = ACT_SPELL; m.action_at = now; }
+        }
+        for fx in spell_cast_effects(spell, direction) {
+            let anchor_id = if fx.anchor == FxAnchor::Caster { object_id } else { 0 };
+            self.game.spell_effects.push(SpellFx {
+                lib: fx.lib, base: fx.base, count: fx.count,
+                duration_ms: fx.duration_ms, delay_ms: fx.delay_ms,
+                anchor_id, x, y, at: now,
+            });
+        }
+        if self.game.spell_effects.len() > 64 {
+            let drop = self.game.spell_effects.len() - 64;
+            self.game.spell_effects.drain(0..drop);
+        }
+        for sound in spell_cast_sounds(spell, gender) {
+            if let Some(engine) = &self.sound { engine.play(sound); }
+        }
+    }
+
     fn reset_select_anim(&mut self) {
         self.select_frame = 0;
         self.select_frame_at = Instant::now();
@@ -1569,6 +1935,7 @@ impl App {
             self.map_anim_at = now;
         }
         self.game.effects.retain(|e| e.at.elapsed() < Duration::from_millis(900));
+        self.game.spell_effects.retain(|fx| !fx.expired(now));
         self.game.buffs.retain(|(_, until)| *until > now);
         // 尸体：Die 动画 + 停留时间结束后清理（`tick_animation_at` 的 `now` 可注入，便于测试）。
         self.game.corpses.retain(|c| {
@@ -1946,6 +2313,10 @@ impl App {
                 self.focus = InputFocus::None;
             } else if self.confirm_box.is_some() {
                 self.confirm_box = None;
+            } else if self.game.trade_active {
+                self.send(ClientMessage::TradeCancel);
+                self.game.end_trade();
+                self.push_hint("已取消交易");
             } else if self.show_mail_compose {
                 self.show_mail_compose = false;
             } else if self.mail_read.is_some() {
@@ -2321,13 +2692,20 @@ impl App {
                 marker: WorldMarker::Npc { name: npc.name.clone(), image: npc.image, dir: npc.direction } });
         }
         let target = self.game.target;
+        // 完整 RESPAWN 可让单图怪物达到上千只：只对镜头附近 ±24 格做动作状态与图库取帧，
+        // 视野外的怪直接跳过，避免每帧为全图怪物解帧拖慢渲染。
+        let (cam_x, cam_y) = (self.game.x, self.game.y);
+        const VIEW_CULL: i32 = 24;
         for (&id, m) in self.game.monsters.iter() {
+            if (m.x - cam_x).abs() > VIEW_CULL || (m.y - cam_y).abs() > VIEW_CULL {
+                continue;
+            }
             let (action, elapsed_ms, offset) = monster_anim_state(&mut self.gfx, m, now);
             ents.push(WorldEntity { x: m.x, y: m.y, order: 3,
                 marker: WorldMarker::Monster {
                     name: m.name.clone(), level: m.level, hp: m.hp, max_hp: m.max_hp,
                     buffs: m.buffs.clone(), targeted: target == Some(id),
-                    neutral: is_guard_ai(m.ai),
+                    neutral: is_guard_ai(m.ai), rarity: m.rarity,
                     image: m.image, dir: m.direction, stage: m.stage,
                     phase_ms: m.stand_phase_ms, action, elapsed_ms, offset,
                 } });
@@ -2361,6 +2739,25 @@ impl App {
         for e in self.game.effects.iter() {
             ents.push(WorldEntity { x: e.x, y: e.y, order: 6,
                 marker: WorldMarker::Effect { text: e.text.clone() } });
+        }
+        // 施法特效（Magic / Magic2 / Magic3）：跟随施法者或固定在地图格，Add 混合绘制。
+        for fx in self.game.spell_effects.iter() {
+            let Some(frame) = fx.current_frame(now) else { continue };
+            let (x, y) = if fx.anchor_id == 0 {
+                (fx.x, fx.y)
+            } else if fx.anchor_id == self.game.object_id {
+                (self.game.x, self.game.y)
+            } else if let Some(m) = self.game.monsters.get(&fx.anchor_id) {
+                (m.x, m.y)
+            } else if let Some(p) = self.game.others.get(&fx.anchor_id) {
+                (p.x, p.y)
+            } else {
+                (fx.x, fx.y)
+            };
+            ents.push(WorldEntity { x, y, order: 6,
+                marker: WorldMarker::SpellEffect {
+                    lib: fx.lib, index: fx.base + frame, additive: true,
+                } });
         }
         ents.sort_by_key(|e| (e.y, e.x, e.order));
         ents
@@ -2801,7 +3198,7 @@ impl App {
                 }
             }
             WorldMarker::Monster { name, level, hp, max_hp, buffs, targeted, neutral,
-                                   image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
+                                   rarity, image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
                 let sprite = self.draw_monster_sprite(
                     canvas, *image, *dir, *stage, *phase_ms, *action, *elapsed_ms, (sx, sy));
                 let label_y = match sprite {
@@ -2843,7 +3240,13 @@ impl App {
                     } else if *targeted {
                         Color::RGB(255, 150, 120)
                     } else {
-                        Color::RGB(255, 210, 170)
+                        // 稀有度名字颜色对应 C# `MonsterRarityData`：浅绿 / 深天蓝 / 金色。
+                        match *rarity {
+                            1 => Color::RGB(144, 238, 144),
+                            2 => Color::RGB(0, 191, 255),
+                            3 => Color::RGB(255, 215, 0),
+                            _ => Color::RGB(255, 210, 170),
+                        }
                     };
                     self.draw_text(canvas, &label, centered(&label, 11), label_y, 11, color);
                 }
@@ -2879,6 +3282,9 @@ impl App {
                     self.draw_text(canvas, text, centered(text, 16), sy - 8, 16,
                         Color::RGB(255, 200, 90));
                 }
+            }
+            WorldMarker::SpellEffect { lib, index, additive } => {
+                let _ = self.draw_entity_frame(canvas, lib, *index as i32, (sx, sy), *additive);
             }
         }
     }
@@ -3398,6 +3804,7 @@ enum WorldMarker {
     Npc { name: String, image: u16, dir: u8 },
     Monster {
         name: String, level: u16, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool, neutral: bool,
+        rarity: u8,
         image: u16, dir: u8, stage: u8, phase_ms: u64,
         action: u8, elapsed_ms: u64, offset: (i32, i32),
     },
@@ -3407,6 +3814,8 @@ enum WorldMarker {
         offset: (i32, i32),
     },
     Effect { text: String },
+    /// 施法特效帧：`lib` 为 `Magic` / `Magic2` / `Magic3`，`index` 为当前帧号。
+    SpellEffect { lib: &'static str, index: usize, additive: bool },
 }
 
 /// 对象层每一行要画的实体（地面物、NPC、怪物、其他玩家、自己、伤害数字）。
@@ -3725,6 +4134,14 @@ mod tests {
         let deer = app.game.monsters.get(&10).unwrap();
         assert_eq!(deer.image, 120, "定义晚到时也应回填外观");
         assert_eq!(deer.level, 3, "定义晚到时也应回填等级");
+
+        // 稀有度随实体包保存（名字颜色按稀有度绘制）。
+        let mut rare = ObjectMonsterPacket::default();
+        rare.object_id = 11;
+        rare.name = "鹿".into();
+        rare.rarity = 2;
+        app.handle_event(Ok(ServerMessage::ObjectMonster(rare)));
+        assert_eq!(app.game.monsters.get(&11).unwrap().rarity, 2);
     }
 
     #[test]
@@ -3784,6 +4201,29 @@ mod tests {
         // 关闭。
         app.gamedata_click(dx + 560 - 26 + 2, dy + 4 + 2);
         assert!(!app.show_game_data);
+    }
+
+    #[test]
+    fn gamedata_spawn_rows_show_wave_ticks_and_patrol_route() {
+        let mut app = test_app();
+        app.game.spawn_points.push(SpawnPointView {
+            map_file: "0".into(), x: 353, y: 238, monster_id: 502, count: 1, interval: 7,
+            respawn_ticks: 3, route: "BichonWall/Guard-NorthEast".into(),
+            ..Default::default()
+        });
+        app.game.spawn_points.push(SpawnPointView {
+            map_file: "0".into(), x: 10, y: 20, monster_id: 29, count: 5,
+            interval: 5, random_delay: 2, ..Default::default()
+        });
+        app.game_data_tab = 2;
+        let rows = app.gamedata_rows();
+        let route_row = rows.iter().find(|r| r.contains(" 353,")).unwrap();
+        assert!(route_row.contains("间隔波次3"), "TICKS 点应显示波次：{route_row}");
+        assert!(route_row.contains("路线BichonWall/Guard-NorthEast"),
+            "带 ROUTE 的点应显示路线名：{route_row}");
+        let fixed_row = rows.iter().find(|r| r.contains("(  10,  20)")).unwrap();
+        assert!(fixed_row.contains("3-7分"), "普通点仍显示分钟随机间隔：{fixed_row}");
+        assert!(!fixed_row.contains("路线"), "无 ROUTE 的点不显示路线：{fixed_row}");
     }
 
     #[test]
@@ -3965,7 +4405,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = MonsterView {
             name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![], level: 0,
-            image: 9, ai: 29, direction: 2, stage: 0, dead: false,
+            image: 9, ai: 29, rarity: 0, direction: 2, stage: 0, dead: false,
             action: ACT_WALKING, action_at: t0, stand_phase_ms: 0, move_from: (10, 10),
         };
         // 默认行走帧表 6 帧 × 100ms = 600ms；300ms 为第 4 帧，向右 1 格偏移 -16。
@@ -4285,7 +4725,7 @@ mod tests {
         app.game.x = 5; app.game.y = 5;
         app.game.monsters.insert(10, MonsterView {
             name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![], level: 0,
-            image: 3, ai: 9, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
+            image: 3, ai: 9, rarity: 0, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
             action_at: Instant::now(), stand_phase_ms: 0, move_from: (6, 5),
         });
         app.game.target = Some(10);
@@ -4356,5 +4796,216 @@ mod tests {
         // 受击飘字继续扣血
         app.handle_event(Ok(ServerMessage::DamageIndicator { damage: 10, kind: 0, object_id: 7 }));
         assert_eq!(app.game.monsters.get(&7).map(|m| m.hp), Some(50));
+    }
+
+    #[test]
+    fn spell_cast_effect_table_follows_crystal_player_object() {
+        // FireBall：Magic 0 起 10 帧、600ms，跟随施法者。
+        assert_eq!(spell_cast_effects(31, 0), vec![
+            cast_fx("Magic", 0, 10, 600),
+        ]);
+        // Healing：Magic 200。
+        assert_eq!(spell_cast_effects(61, 0), vec![cast_fx("Magic", 200, 10, 600)]);
+        // ThunderBolt：Magic2 20 起 3 帧、300ms。
+        assert_eq!(spell_cast_effects(36, 0), vec![cast_fx("Magic2", 20, 3, 300)]);
+        // Haste：跟随方向偏移 `2140 + dir * 10`，6 帧。
+        assert_eq!(spell_cast_effects(93, 3), vec![cast_fx("Magic2", 2170, 6, 600)]);
+        // MoonMist：固定在地图格（Magic3 680、25 帧、1800ms）。
+        assert_eq!(spell_cast_effects(106, 2), vec![cell_fx("Magic3", 680, 25, 1800, 0)]);
+        // SlashingBurst：地图格 + 方向偏移 + 延迟 300ms。
+        assert_eq!(spell_cast_effects(15, 2), vec![cell_fx("Magic2", 1720, 9, 900, 300)]);
+        // CounterAttack：两条特效（Magic 方向偏移 + Magic3 140）。
+        assert_eq!(spell_cast_effects(14, 1), vec![
+            cast_fx("Magic", 3490, 10, 1000),
+            cast_fx("Magic3", 140, 2, 200),
+        ]);
+        // 原版无施法特效的技能与未知技能为空。
+        assert!(spell_cast_effects(64, 0).is_empty(), "SoulFireBall 只有音效");
+        assert!(spell_cast_effects(79, 0).is_empty(), "Reincarnation 无特效");
+        assert!(spell_cast_effects(200, 0).is_empty());
+    }
+
+    #[test]
+    fn spell_cast_sound_table_follows_crystal() {
+        assert_eq!(spell_cast_sounds(31, 0), vec![20310], "FireBall");
+        assert_eq!(spell_cast_sounds(9, 0), vec![20090], "LionRoar 男");
+        assert_eq!(spell_cast_sounds(9, 1), vec![20091], "LionRoar 女");
+        assert_eq!(spell_cast_sounds(14, 0), vec![20145], "CounterAttack +5");
+        assert_eq!(spell_cast_sounds(154, 0), vec![20340], "FireBounce 借 GreatFireBall");
+        assert_eq!(spell_cast_sounds(64, 0), vec![20640], "SoulFireBall 仅音效");
+        assert!(spell_cast_sounds(36, 0).is_empty(), "ThunderBolt 无音效");
+        assert!(spell_cast_sounds(47, 0).is_empty(), "FlameDisruptor 无音效");
+        assert!(spell_cast_sounds(133, 0).is_empty(), "PoisonShot 无音效");
+        assert!(spell_cast_sounds(0, 0).is_empty());
+    }
+
+    #[test]
+    fn spell_fx_frame_timing_and_expiry() {
+        let at = Instant::now();
+        let fx = SpellFx {
+            lib: "Magic", base: 0, count: 10, duration_ms: 600, delay_ms: 0,
+            anchor_id: 0, x: 0, y: 0, at,
+        };
+        let at_ms = |ms| at + Duration::from_millis(ms);
+        assert_eq!(fx.current_frame(at), Some(0));
+        assert_eq!(fx.current_frame(at_ms(59)), Some(0));
+        assert_eq!(fx.current_frame(at_ms(60)), Some(1), "每 60ms 切一帧");
+        assert_eq!(fx.current_frame(at_ms(599)), Some(9));
+        assert_eq!(fx.current_frame(at_ms(600)), None, "播完即结束");
+        assert!(fx.expired(at_ms(600)));
+        // 延迟特效：延迟期间不显示，延迟结束后从第 0 帧开始计时。
+        let delayed = SpellFx { delay_ms: 300, ..fx.clone() };
+        assert_eq!(delayed.current_frame(at_ms(299)), None);
+        assert_eq!(delayed.current_frame(at_ms(300)), Some(0));
+        assert_eq!(delayed.current_frame(at_ms(359)), Some(0));
+        assert_eq!(delayed.current_frame(at_ms(360)), Some(1));
+        assert!(!delayed.expired(at_ms(899)));
+        assert!(delayed.expired(at_ms(900)), "延迟 300ms + 时长 600ms 共 900ms");
+    }
+
+    #[test]
+    fn self_magic_cast_plays_spell_action_and_dedupes_object_magic() {
+        let mut app = test_app();
+        app.game.object_id = 5;
+        app.game.x = 10; app.game.y = 10; app.game.direction = 2;
+        app.handle_event(Ok(ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 0 }));
+        let anim = app.game.self_anim.expect("施法应设置施法动作");
+        assert_eq!(anim.action, ACT_SPELL);
+        assert_eq!(anim.from, (10, 10));
+        assert_eq!(app.game.spell_effects.len(), 1);
+        let fx = &app.game.spell_effects[0];
+        assert_eq!((fx.lib, fx.base, fx.count, fx.anchor_id), ("Magic", 0, 10, 5));
+        // 紧随其后的同一次施法 ObjectMagic 不应重复生成特效或重置动作。
+        let before = app.game.spell_effects.len();
+        app.handle_event(Ok(ServerMessage::ObjectMagic {
+            object_id: 5, x: 10, y: 10, direction: 2, spell: 31, target_id: 0,
+        }));
+        assert_eq!(app.game.spell_effects.len(), before, "MagicCast/ObjectMagic 同一次施法应去重");
+        // 紧接着的第二次真实施法仍应触发（去重只消耗一次配对包）。
+        app.handle_event(Ok(ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 0 }));
+        assert_eq!(app.game.spell_effects.len(), before + 1, "新的施法应再次生成特效");
+        app.game.spell_effects.truncate(before);
+        // 过期后 tick 清理。
+        let past = Instant::now().checked_sub(Duration::from_millis(700)).unwrap();
+        app.game.spell_effects[0].at = past;
+        app.tick_animation_at(Instant::now());
+        assert!(app.game.spell_effects.is_empty());
+        // 地图格特效（MoonMist）：anchor_id 为 0，方向取 ObjectMagic。
+        app.handle_event(Ok(ServerMessage::ObjectMagic {
+            object_id: 5, x: 10, y: 10, direction: 4, spell: 106, target_id: 0,
+        }));
+        assert_eq!(app.game.direction, 4);
+        assert_eq!(app.game.spell_effects.len(), 1);
+        let fx = &app.game.spell_effects[0];
+        assert_eq!((fx.lib, fx.base, fx.count, fx.anchor_id), ("Magic3", 680, 25, 0));
+        assert_eq!((fx.x, fx.y), (10, 10));
+    }
+
+    #[test]
+    fn other_player_object_magic_plays_cast_action_and_follows_caster() {
+        let mut app = test_app();
+        app.game.object_id = 5;
+        app.game.others.insert(9, OtherPlayer {
+            name: "法师".into(), x: 3, y: 4, direction: 0,
+            looks: PlayerLooks { gender: 1, ..Default::default() },
+            ..Default::default()
+        });
+        app.handle_event(Ok(ServerMessage::ObjectMagic {
+            object_id: 9, x: 7, y: 8, direction: 6, spell: 93, target_id: 0,
+        }));
+        let p = app.game.others.get(&9).unwrap();
+        assert_eq!((p.x, p.y, p.direction, p.action), (7, 8, 6, ACT_SPELL));
+        assert_eq!(app.game.spell_effects.len(), 1);
+        let fx = &app.game.spell_effects[0];
+        assert_eq!((fx.lib, fx.base, fx.count, fx.anchor_id), ("Magic2", 2200, 6, 9));
+        assert_eq!((fx.x, fx.y), (7, 8));
+    }
+
+    #[test]
+    fn trade_packets_drive_dialog_state() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.name = "测试侠".into();
+        app.game.gold = 5000;
+        // 收到邀请 → 弹出 Yes/No 确认框；确认后本地尚未进入交易。
+        app.handle_event(Ok(ServerMessage::TradeRequest { name: "对手".into() }));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+                         Some(ConfirmAction::TradeInvite)));
+        app.confirm_message_box(true);
+        assert!(app.confirm_box.is_none());
+        assert!(!app.game.trade_active, "接受前尚未进入交易");
+        // S.TradeAccept 打开交易窗口并初始化双方 10 格。
+        app.handle_event(Ok(ServerMessage::TradeAccept { name: "对手".into() }));
+        assert!(app.game.trade_active);
+        assert_eq!(app.game.trade_partner, "对手");
+        assert_eq!(app.game.trade_items.len(), TRADE_SLOTS);
+        assert_eq!(app.game.guest_items.len(), TRADE_SLOTS);
+        // 对方放入物品与金币并解除锁定。
+        app.game.trade_locked = true;
+        app.handle_event(Ok(ServerMessage::TradeItem {
+            trade_items: vec![Some(UserItemView {
+                unique_id: 9001, name: "木剑".into(), item_index: 221, count: 1, ..Default::default()
+            })],
+        }));
+        assert_eq!(app.game.guest_items.len(), TRADE_SLOTS);
+        assert_eq!(app.game.guest_item(0).map(|i| i.unique_id), Some(9001));
+        assert!(!app.game.trade_locked);
+        app.handle_event(Ok(ServerMessage::TradeGold { amount: 1234 }));
+        assert_eq!(app.game.guest_gold, 1234);
+        // 自己放入物品：背包 from=1 移到交易栏 to=3。
+        app.game.inventory = vec![
+            UserItemView { unique_id: 1, item_index: 658, count: 5, ..Default::default() },
+            UserItemView { unique_id: 2, item_index: 221, count: 1, ..Default::default() },
+        ];
+        app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 1, to: 3, success: true }));
+        assert_eq!(app.game.inventory.len(), 1);
+        assert_eq!(app.game.trade_item(3).map(|i| i.unique_id), Some(2));
+        // 失败回包不移动物品。
+        app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 0, to: 4, success: false }));
+        assert_eq!(app.game.inventory.len(), 1);
+        assert!(app.game.trade_item(4).is_none());
+        // 取回：交易栏 from=3 插回背包 to=1。
+        app.handle_event(Ok(ServerMessage::RetrieveTradeItem { from: 3, to: 1, success: true }));
+        assert!(app.game.trade_item(3).is_none());
+        assert_eq!(app.game.inventory.len(), 2);
+        assert_eq!(app.game.inventory[1].unique_id, 2);
+        // 自己放金币：LoseGold 扣钱并记入交易栏金额。
+        app.handle_event(Ok(ServerMessage::LoseGold { gold: 600 }));
+        assert_eq!(app.game.gold, 4400);
+        assert_eq!(app.game.trade_gold, 600);
+        // S.TradeCancel{Unlock=true} 仅解锁；Unlock=false 关闭交易。
+        app.game.trade_locked = true;
+        app.handle_event(Ok(ServerMessage::TradeCancel { unlock: true }));
+        assert!(app.game.trade_active);
+        assert!(!app.game.trade_locked);
+        app.handle_event(Ok(ServerMessage::TradeCancel { unlock: false }));
+        assert!(!app.game.trade_active);
+        assert!(app.game.trade_items.is_empty());
+        // S.TradeConfirm 关闭交易界面。
+        app.handle_event(Ok(ServerMessage::TradeAccept { name: "对手".into() }));
+        app.handle_event(Ok(ServerMessage::TradeConfirm));
+        assert!(!app.game.trade_active);
+        assert!(app.game.trade_partner.is_empty());
+    }
+
+    #[test]
+    fn trade_gold_input_and_escape_cancel() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.gold = 100;
+        app.open_input_box("输入交易金币", "", InputAction::TradeGold);
+        app.on_text("250");
+        app.confirm_input_box();
+        assert!(app.input_box.is_none());
+        assert!(!app.game.chat.iter().any(|c| c.contains("有效的金币")));
+        app.open_input_box("输入交易金币", "", InputAction::TradeGold);
+        app.on_text("abc");
+        app.confirm_input_box();
+        assert!(app.game.chat.iter().any(|c| c.contains("有效的金币")));
+        // ESC 关闭交易窗口并取消交易。
+        app.game.begin_trade("对手".into());
+        assert!(!app.escape_pressed());
+        assert!(!app.game.trade_active);
+        assert!(app.game.chat.iter().any(|c| c.contains("已取消交易")));
     }
 }

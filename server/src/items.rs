@@ -173,19 +173,26 @@ pub fn roll_drops(
     y: i32,
     luck: i32,
     monster_level: u16,
+    rarity: u8,
     messages: &mut Vec<ServerMessage>,
 ) {
     let Some(entries) = guard.entities.drops.get(monster_name).cloned() else { return };
     let luck_bonus = luck.clamp(0, 20);
+    let profile = guard.monster_rarity.profile(rarity);
     let mut spawned = 0;
     for entry in entries {
         if spawned >= 4 {
             break;
         }
-        let denominator = entry.denominator.max(1);
-        let chance = (entry.numerator.max(1) + luck_bonus).min(denominator);
+        let is_gold = entry.item_name.eq_ignore_ascii_case("gold") || entry.item_name.contains("金币");
+        // 稀有度掉落加成（C# `DropInfo.AttemptDrop` 的 percentage offset：提高命中率），
+        // 再叠加幸运值；统一放大 100 倍避免浮点误差。
+        let bonus = if is_gold { profile.gold_drop_bonus } else { profile.item_drop_bonus };
+        let denominator = entry.denominator.max(1) as i64;
+        let chance = (entry.numerator.max(1) as i64 * (100 + bonus.max(0) as i64)
+            + luck_bonus as i64 * 100).min(denominator * 100);
         // numerator/denominator 是 Crystal 的 1/N 概率写法。
-        if guard.rand() as i32 % denominator >= chance {
+        if guard.rand() as i64 % (denominator * 100) >= chance {
             continue;
         }
         let nx = x + (guard.rand() as i32 % 3) - 1;
@@ -193,10 +200,13 @@ pub fn roll_drops(
         let object_id = guard.world.next_object_id;
         guard.world.next_object_id += 1;
 
-        if entry.item_name.eq_ignore_ascii_case("gold") || entry.item_name.contains("金币") {
-            let amount = (entry.count.max(1) as u32)
+        if is_gold {
+            let base_amount = (entry.count.max(1) as u32)
                 .saturating_mul(8 + monster_level as u32 * 3)
                 .max(10);
+            // C# `ApplyGoldModifier`：金币数量再乘以稀有度金币倍率。
+            let amount = ((base_amount as f64) * profile.gold.max(0.0))
+                .round().clamp(1.0, u32::MAX as f64) as u32;
             guard.world.ground_items.insert(object_id, crate::state::GroundItem {
                 object_id,
                 item: CharacterItem::default(),
@@ -358,14 +368,8 @@ pub fn pick_up(
         }
     }
     if !broadcast.is_empty() {
-        if let Ok(guard) = state.lock() {
-            let payloads: Vec<Vec<u8>> = broadcast.iter().map(|m| m.encode()).collect();
-            for session in guard.sessions.values().filter(|s| {
-                s.stage == Stage::Game && s.id != session_id
-                    && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str())
-            }) {
-                for payload in &payloads { let _ = session.tx.send(payload.clone()); }
-            }
+        if let Ok(mut guard) = state.lock() {
+            crate::world::broadcast_locked(&mut guard, broadcast, Some(session_id));
         }
     }
     if let Some(line) = log_line {
@@ -480,10 +484,9 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
         guard.save();
     }
     deliver(&state, session_id, to_session);
-    if let Ok(guard) = state.lock() {
-        let payloads: Vec<Vec<u8>> = broadcast.iter().map(|m| m.encode()).collect();
-        for session in guard.sessions.values().filter(|s| s.stage == Stage::Game && s.id != session_id) {
-            for payload in &payloads { let _ = session.tx.send(payload.clone()); }
+    if !broadcast.is_empty() {
+        if let Ok(mut guard) = state.lock() {
+            crate::world::broadcast_locked(&mut guard, broadcast, Some(session_id));
         }
     }
 }
@@ -614,37 +617,40 @@ fn damage_monster(
     luck: i32,
     broadcast: &mut Vec<ServerMessage>,
 ) -> Option<(String, u32, bool)> {
-    let (tx, ty, tdir) = {
+    let (tx, ty, tdir, name, exp, max_hp, rarity) = {
         let monster = guard.world.monsters.get(&target_id)?;
         // 城镇守卫（C# Guard/ArcherGuard）的 Attacked/Struck 不接受伤害。
-        if monster.respawn_at.is_some() || monster.is_pet
-            || is_invulnerable_guard_ai(monster.ai) {
+        if monster.is_pet || is_invulnerable_guard_ai(monster.ai) {
             return None;
         }
-        (monster.x, monster.y, monster.direction)
+        (monster.x, monster.y, monster.direction, monster.name.clone(),
+         monster.exp, monster.max_hp, monster.rarity)
     };
-    let (name, exp, dead) = {
+    let (hp_after, dead) = {
         let monster = guard.world.monsters.get_mut(&target_id)?;
         monster.hp -= damage;
-        let dead = monster.hp <= 0;
-        if dead {
-            monster.respawn_at = Some(Instant::now()
-                + Duration::from_secs(monster.spawn.interval.max(3) as u64));
-        }
-        (monster.name.clone(), monster.exp, dead)
+        (monster.hp, monster.hp <= 0)
     };
     broadcast.push(ServerMessage::ObjectStruck {
         object_id: target_id, attacker_id, x: tx, y: ty, direction: tdir,
     });
     broadcast.push(ServerMessage::DamageIndicator { damage, kind: 0, object_id: target_id });
     if dead {
+        // 死亡即下榜并归还刷怪点名额；补刷由刷怪点计时器生成新 object_id 的怪物。
+        crate::world::remove_monster(guard, target_id);
         broadcast.push(ServerMessage::ObjectDied {
             object_id: target_id, x: tx, y: ty, direction: tdir, kind: 0,
         });
         broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
-        roll_drops(guard, &name, tx, ty, luck, monster_level, broadcast);
+        roll_drops(guard, &name, tx, ty, luck, monster_level, rarity, broadcast);
+    } else {
+        broadcast.push(ServerMessage::ObjectHealth {
+            object_id: target_id,
+            percent: (hp_after * 100 / max_hp.max(1)).clamp(0, 100) as u8,
+            expire: 0,
+        });
     }
-    Some((name, exp, dead))
+    Some((name, if dead { exp } else { 0 }, dead))
 }
 
 fn resolve_target(
@@ -657,13 +663,12 @@ fn resolve_target(
 ) -> Option<u32> {
     if target_id != 0 {
         return guard.world.monsters.get(&target_id)
-            .filter(|m| m.respawn_at.is_none() && !m.is_pet
-                && !is_invulnerable_guard_ai(m.ai))
+            .filter(|m| !m.is_pet && !is_invulnerable_guard_ai(m.ai))
             .map(|_| target_id);
     }
     let (dx, dy) = dir_step(direction);
     guard.world.monsters.values()
-        .find(|m| m.respawn_at.is_none() && !m.is_pet
+        .find(|m| !m.is_pet
             && !is_invulnerable_guard_ai(m.ai)
             && (m.x - px - dx).abs() <= range && (m.y - py - dy).abs() <= range)
         .map(|m| m.object_id)
@@ -932,6 +937,7 @@ pub fn cast_magic(
                         image: 60,
                         ai: 1,
                         effect: 0,
+                        rarity: 0,
                         light: 0,
                         level: level as u16,
                         view: 8,
@@ -946,7 +952,8 @@ pub fn cast_magic(
                         hp,
                         max_hp: hp,
                         spawn: Default::default(),
-                        respawn_at: None,
+                        spawn_slot: None,
+                        wake_at: Instant::now(),
                         last_attack: None,
                         attack_speed_ms: 1300,
                         move_speed_ms: 600,
@@ -956,6 +963,10 @@ pub fn cast_magic(
                         poison_ticks: 0,
                         is_pet: true,
                         owner_session: Some(session_id),
+                        route: Vec::new(),
+                        route_point: 0,
+                        route_waiting: false,
+                        roam_at: None,
                     };
                     guard.world.monsters.insert(pet_id, pet);
                     if let Some(pet) = guard.world.monsters.get(&pet_id) {
@@ -975,7 +986,7 @@ pub fn cast_magic(
                         let (tx, ty) = guard.world.monsters.get(&tid)
                             .map(|m| (m.x, m.y)).unwrap_or((px, py));
                         let mut extra: Vec<u32> = guard.world.monsters.iter()
-                            .filter(|(id, m)| **id != tid && m.respawn_at.is_none() && !m.is_pet
+                            .filter(|(id, m)| **id != tid && !m.is_pet
                                 && (m.x - tx).abs() <= 2 && (m.y - ty).abs() <= 2)
                             .map(|(id, _)| *id).collect();
                         extra.sort_unstable();
@@ -1045,14 +1056,8 @@ pub fn cast_magic(
         }
     }
     if !broadcast.is_empty() {
-        if let Ok(guard) = state.lock() {
-            let payloads: Vec<Vec<u8>> = broadcast.iter().map(|m| m.encode()).collect();
-            for session in guard.sessions.values().filter(|s| {
-                s.stage == Stage::Game
-                    && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str())
-            }) {
-                for payload in &payloads { let _ = session.tx.send(payload.clone()); }
-            }
+        if let Ok(mut guard) = state.lock() {
+            crate::world::broadcast_locked(&mut guard, broadcast, None);
         }
     }
     if let Some(line) = log_line {

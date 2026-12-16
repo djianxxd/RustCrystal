@@ -26,7 +26,8 @@ fn spawns_for_map(maps: &[MapInfoEntry], map_file: &str) -> Vec<SpawnPointView> 
     map.spawns.iter().map(|s| SpawnPointView {
         map_file: map.file.clone(), x: s.x, y: s.y, monster_id: s.monster_id,
         count: s.count, spread: s.spread, interval: s.interval,
-        direction: s.direction, index: s.index,
+        random_delay: s.random_delay, direction: s.direction, index: s.index,
+        respawn_ticks: s.respawn_ticks, route: s.route.clone(),
     }).collect()
 }
 
@@ -157,7 +158,12 @@ mod tests {
                 npc_object_id: None, npc_page: String::new(), allow_group: true,
                 group_invite: None, marriage_invite: None, divorce_invite: None,
                 mentor_invite: None, world_map_setup_sent: false,
-                next_teleport_at: None, next_attack_at: None, tx,
+                next_teleport_at: None, next_attack_at: None,
+                visible: std::collections::HashSet::new(), world_ready: true,
+                allow_trade: true, trade_invite: None, trade_partner: None,
+                trade_items: vec![None; crate::state::TRADE_SLOTS], trade_gold: 0,
+                trade_locked: false, next_trade_at: None,
+                tx,
             });
             id
         };

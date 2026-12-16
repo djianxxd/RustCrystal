@@ -3,8 +3,10 @@ mod items;
 mod mapinfo;
 mod net;
 mod npc;
+mod rarity;
 mod social;
 mod state;
+mod trade;
 mod world;
 
 use eframe::egui;
@@ -140,6 +142,12 @@ impl ServerApp {
                 {
                     let mut guard = self.shared_state.lock().unwrap();
                     guard.maps_dir = root.join("Maps");
+                    guard.routes_dir = root.join("Envir").join("Routes");
+                    guard.respawn_tick = state::RespawnTimer::load(&root);
+                    guard.monster_rarity = rarity::MonsterRarity::load(&root);
+                    guard.spawn_multiplier = rarity::load_spawn_multiplier(&root);
+                    guard.respawn_saves_path = root.join("Configs").join("RespawnSaves.txt");
+                    guard.respawn_saves = state::load_respawn_saves(&guard.respawn_saves_path);
                     match rustcrystal_common::data::load_game_entities(&root) {
                         Ok(entities) => {
                             push_log(&self.logs, format!(
@@ -310,13 +318,13 @@ impl eframe::App for ServerApp {
                 {
                     let guard = self.shared_state.lock().unwrap();
                     ui.label(format!(
-                        "当前世界：地图 {}，怪物 {} / {}，NPC {}，刷怪点 {}",
+                        "当前世界：地图 {}，怪物 {}，NPC {}，刷怪点 {}（已激活 {}）",
                         guard.world.map_file,
                         guard.world.monsters.len(),
-                        guard.monster_cap,
                         guard.world.npcs.len(),
                         data.maps.iter().find(|m| m.file == guard.world.map_file)
                             .map(|m| m.spawns.len()).unwrap_or(0),
+                        guard.world.respawns.len(),
                     ));
                 }
                 ui.label(format!("物品示例：{}", stats.sample_items.join("、")));

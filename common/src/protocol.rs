@@ -73,6 +73,15 @@ pub mod ids {
         pub const REMOVE_FRIEND: i16 = 128;
         pub const REFRESH_FRIENDS: i16 = 129;
         pub const ADD_MEMO: i16 = 130;
+        /// 玩家交易（C# 包号 30 / 31 / 46 / 96..100）。
+        pub const DEPOSIT_TRADE_ITEM: i16 = 30;
+        pub const RETRIEVE_TRADE_ITEM: i16 = 31;
+        pub const CHANGE_TRADE: i16 = 46;
+        pub const TRADE_REQUEST: i16 = 96;
+        pub const TRADE_REPLY: i16 = 97;
+        pub const TRADE_GOLD: i16 = 98;
+        pub const TRADE_CONFIRM: i16 = 99;
+        pub const TRADE_CANCEL: i16 = 100;
     }
 
     pub mod s {
@@ -163,6 +172,16 @@ pub mod ids {
         pub const MAIL_COST: i16 = 236;
         /// 纵切扩展：服务端批量下发它从 GameData.db 读取的数据（原版逐条 NewMonsterInfo/NewItemInfo）。
         pub const GAME_DATA: i16 = 269;
+        /// 玩家交易（C# 包号 50 / 51 / 68 / 192..197）。
+        pub const DEPOSIT_TRADE_ITEM: i16 = 50;
+        pub const RETRIEVE_TRADE_ITEM: i16 = 51;
+        pub const LOSE_GOLD: i16 = 68;
+        pub const TRADE_REQUEST: i16 = 192;
+        pub const TRADE_ACCEPT: i16 = 193;
+        pub const TRADE_GOLD: i16 = 194;
+        pub const TRADE_ITEM: i16 = 195;
+        pub const TRADE_CONFIRM: i16 = 196;
+        pub const TRADE_CANCEL: i16 = 197;
     }
 }
 
@@ -424,8 +443,14 @@ pub struct SpawnPointView {
     pub count: i32,
     pub spread: i32,
     pub interval: u32,
+    /// 补刷间隔的随机波动（分钟；0 表示固定间隔）。
+    pub random_delay: u32,
     pub direction: u8,
     pub index: i32,
+    /// 全局波次间隔（C# `RespawnInfo.RespawnTicks`，0 表示按本点间隔补刷）。
+    pub respawn_ticks: u16,
+    /// 巡逻路线名（C# `RespawnInfo.RoutePath`，空表示无路线）。
+    pub route: String,
 }
 
 /// 纵切扩展：`S.GameData` 单批数据载荷，配合 `game_data_kind` 标记本批类型。
@@ -497,14 +522,18 @@ impl SpawnPointView {
         let mut w = PacketWriter::new();
         w.string(&self.map_file); w.i32(self.x); w.i32(self.y);
         w.i32(self.monster_id); w.i32(self.count); w.i32(self.spread);
-        w.u32(self.interval); w.u8(self.direction); w.i32(self.index);
+        w.u32(self.interval); w.u32(self.random_delay);
+        w.u8(self.direction); w.i32(self.index);
+        w.u16(self.respawn_ticks); w.string(&self.route);
         w.into_inner()
     }
     pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
         Ok(Self {
             map_file: r.string()?, x: r.i32()?, y: r.i32()?,
             monster_id: r.i32()?, count: r.i32()?, spread: r.i32()?,
-            interval: r.u32()?, direction: r.u8()?, index: r.i32()?,
+            interval: r.u32()?, random_delay: r.u32()?,
+            direction: r.u8()?, index: r.i32()?,
+            respawn_ticks: r.u16()?, route: r.string()?,
         })
     }
 }
@@ -1180,6 +1209,15 @@ pub enum ClientMessage {
         direction: u8,
         target_id: u32,
     },
+    // ---- 玩家交易（字段与 C# 同名包一致）----
+    DepositTradeItem { from: i32, to: i32 },
+    RetrieveTradeItem { from: i32, to: i32 },
+    ChangeTrade { allow: bool },
+    TradeRequest,
+    TradeReply { accept: bool },
+    TradeGold { amount: u32 },
+    TradeConfirm { locked: bool },
+    TradeCancel,
     // ---- 社交（组队 / 婚姻 / 师徒 / 好友），字段与 C# 同名包一致 ----
     SwitchGroup { allow: bool },
     AddMember { name: String },
@@ -1301,6 +1339,8 @@ pub enum ServerMessage {
     ObjectMagic { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, target_id: u32 },
     CharacterStats(CharacterStatsView),
     GainGold { amount: u32, total: u32 },
+    /// C# `S.LoseGold`（包号 68）：交易放入金币时从玩家身上扣除。
+    LoseGold { gold: u32 },
     ObjectGold { object_id: u32, amount: u32, x: i32, y: i32 },
     StatusEffect { target_id: u32, effect: u8, duration_secs: u16, value: i32 },
     // ---- 社交状态推送 ----
@@ -1330,6 +1370,16 @@ pub enum ServerMessage {
     MailSent { result: u8 },
     ParcelCollected { result: u8 },
     MailCost { cost: u32 },
+    // ---- 玩家交易 ----
+    DepositTradeItem { from: i32, to: i32, success: bool },
+    RetrieveTradeItem { from: i32, to: i32, success: bool },
+    TradeRequest { name: String },
+    TradeAccept { name: String },
+    TradeGold { amount: u32 },
+    /// 对方交易栏 10 格的当前内容（`None` 表示空格）。
+    TradeItem { trade_items: Vec<Option<UserItemView>> },
+    TradeConfirm,
+    TradeCancel { unlock: bool },
 }
 
 pub struct PacketWriter {
@@ -1652,6 +1702,20 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             for _ in 0..5 { items_idx.push(r.u64()?); }
             ClientMessage::MailCost { gold, items_idx, stamped: r.bool()? }
         }
+        ids::c::DEPOSIT_TRADE_ITEM => ClientMessage::DepositTradeItem {
+            from: r.i32()?,
+            to: r.i32()?,
+        },
+        ids::c::RETRIEVE_TRADE_ITEM => ClientMessage::RetrieveTradeItem {
+            from: r.i32()?,
+            to: r.i32()?,
+        },
+        ids::c::CHANGE_TRADE => ClientMessage::ChangeTrade { allow: r.bool()? },
+        ids::c::TRADE_REQUEST => ClientMessage::TradeRequest,
+        ids::c::TRADE_REPLY => ClientMessage::TradeReply { accept: r.bool()? },
+        ids::c::TRADE_GOLD => ClientMessage::TradeGold { amount: r.u32()? },
+        ids::c::TRADE_CONFIRM => ClientMessage::TradeConfirm { locked: r.bool()? },
+        ids::c::TRADE_CANCEL => ClientMessage::TradeCancel,
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2110,6 +2174,37 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::MAIL_SENT => ServerMessage::MailSent { result: r.u8()? },
         ids::s::PARCEL_COLLECTED => ServerMessage::ParcelCollected { result: r.u8()? },
         ids::s::MAIL_COST => ServerMessage::MailCost { cost: r.u32()? },
+        ids::s::LOSE_GOLD => ServerMessage::LoseGold { gold: r.u32()? },
+        ids::s::DEPOSIT_TRADE_ITEM => ServerMessage::DepositTradeItem {
+            from: r.i32()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
+        ids::s::RETRIEVE_TRADE_ITEM => ServerMessage::RetrieveTradeItem {
+            from: r.i32()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
+        ids::s::TRADE_REQUEST => ServerMessage::TradeRequest { name: r.string()? },
+        ids::s::TRADE_ACCEPT => ServerMessage::TradeAccept { name: r.string()? },
+        ids::s::TRADE_GOLD => ServerMessage::TradeGold { amount: r.u32()? },
+        ids::s::TRADE_ITEM => {
+            let count = r.i32()?;
+            if !(0..=16).contains(&count) {
+                return Err("交易物品数量非法".into());
+            }
+            let mut trade_items = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                if r.bool()? {
+                    trade_items.push(Some(UserItemView::decode(&mut r)?));
+                } else {
+                    trade_items.push(None);
+                }
+            }
+            ServerMessage::TradeItem { trade_items }
+        }
+        ids::s::TRADE_CONFIRM => ServerMessage::TradeConfirm,
+        ids::s::TRADE_CANCEL => ServerMessage::TradeCancel { unlock: r.bool()? },
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2668,6 +2763,57 @@ impl ServerMessage {
                 w.u32(*cost);
                 framed(ids::s::MAIL_COST, w.into_inner())
             }
+            ServerMessage::LoseGold { gold } => {
+                let mut w = PacketWriter::new();
+                w.u32(*gold);
+                framed(ids::s::LOSE_GOLD, w.into_inner())
+            }
+            ServerMessage::DepositTradeItem { from, to, success } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::DEPOSIT_TRADE_ITEM, w.into_inner())
+            }
+            ServerMessage::RetrieveTradeItem { from, to, success } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::RETRIEVE_TRADE_ITEM, w.into_inner())
+            }
+            ServerMessage::TradeRequest { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::TRADE_REQUEST, w.into_inner())
+            }
+            ServerMessage::TradeAccept { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::s::TRADE_ACCEPT, w.into_inner())
+            }
+            ServerMessage::TradeGold { amount } => {
+                let mut w = PacketWriter::new();
+                w.u32(*amount);
+                framed(ids::s::TRADE_GOLD, w.into_inner())
+            }
+            ServerMessage::TradeItem { trade_items } => {
+                let mut w = PacketWriter::new();
+                w.i32(trade_items.len() as i32);
+                for item in trade_items {
+                    w.bool(item.is_some());
+                    if let Some(item) = item {
+                        w.bytes(&item.encode());
+                    }
+                }
+                framed(ids::s::TRADE_ITEM, w.into_inner())
+            }
+            ServerMessage::TradeConfirm => framed(ids::s::TRADE_CONFIRM, Vec::new()),
+            ServerMessage::TradeCancel { unlock } => {
+                let mut w = PacketWriter::new();
+                w.bool(*unlock);
+                framed(ids::s::TRADE_CANCEL, w.into_inner())
+            }
         }
     }
 }
@@ -2936,6 +3082,40 @@ impl ClientMessage {
                 w.bool(*stamped);
                 framed(ids::c::MAIL_COST, w.into_inner())
             }
+            ClientMessage::DepositTradeItem { from, to } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                framed(ids::c::DEPOSIT_TRADE_ITEM, w.into_inner())
+            }
+            ClientMessage::RetrieveTradeItem { from, to } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                framed(ids::c::RETRIEVE_TRADE_ITEM, w.into_inner())
+            }
+            ClientMessage::ChangeTrade { allow } => {
+                let mut w = PacketWriter::new();
+                w.bool(*allow);
+                framed(ids::c::CHANGE_TRADE, w.into_inner())
+            }
+            ClientMessage::TradeRequest => framed(ids::c::TRADE_REQUEST, Vec::new()),
+            ClientMessage::TradeReply { accept } => {
+                let mut w = PacketWriter::new();
+                w.bool(*accept);
+                framed(ids::c::TRADE_REPLY, w.into_inner())
+            }
+            ClientMessage::TradeGold { amount } => {
+                let mut w = PacketWriter::new();
+                w.u32(*amount);
+                framed(ids::c::TRADE_GOLD, w.into_inner())
+            }
+            ClientMessage::TradeConfirm { locked } => {
+                let mut w = PacketWriter::new();
+                w.bool(*locked);
+                framed(ids::c::TRADE_CONFIRM, w.into_inner())
+            }
+            ClientMessage::TradeCancel => framed(ids::c::TRADE_CANCEL, Vec::new()),
         }
     }
 }
@@ -3122,7 +3302,8 @@ mod tests {
 
         let spawn = SpawnPointView {
             map_file: "0".into(), x: 100, y: 200, monster_id: 101, count: 5,
-            spread: 8, interval: 20000, direction: 4, index: 1,
+            spread: 8, interval: 5, random_delay: 2, direction: 4, index: 1,
+            respawn_ticks: 3, route: "BichonWall/Guard-NorthEast".into(),
         };
         let spawn_frame = ServerMessage::GameData(GameData {
             kind: game_data_kind::SPAWNS, chunk: 0, chunks: 1,
@@ -3134,10 +3315,91 @@ mod tests {
                 assert_eq!(data.kind, game_data_kind::SPAWNS);
                 assert_eq!(data.spawns[0].x, 100);
                 assert_eq!(data.spawns[0].monster_id, 101);
-                assert_eq!(data.spawns[0].interval, 20000);
+                assert_eq!(data.spawns[0].interval, 5);
+                assert_eq!(data.spawns[0].random_delay, 2);
+                assert_eq!(data.spawns[0].count, 5);
+                assert_eq!(data.spawns[0].respawn_ticks, 3);
+                assert_eq!(data.spawns[0].route, "BichonWall/Guard-NorthEast");
             }
             other => panic!("刷怪点数据包解析错误：{other:?}"),
         }
+    }
+
+    #[test]
+    fn trade_packets_roundtrip() {
+        // 客户端 -> 服务端
+        let mut cbuf = Vec::new();
+        cbuf.extend(ClientMessage::DepositTradeItem { from: 1, to: 2 }.encode());
+        cbuf.extend(ClientMessage::RetrieveTradeItem { from: 2, to: 5 }.encode());
+        cbuf.extend(ClientMessage::ChangeTrade { allow: false }.encode());
+        cbuf.extend(ClientMessage::TradeRequest.encode());
+        cbuf.extend(ClientMessage::TradeReply { accept: true }.encode());
+        cbuf.extend(ClientMessage::TradeGold { amount: 1234 }.encode());
+        cbuf.extend(ClientMessage::TradeConfirm { locked: true }.encode());
+        cbuf.extend(ClientMessage::TradeCancel.encode());
+        let frames = take_frames(&mut cbuf).unwrap();
+        assert_eq!(frames.len(), 8);
+        let ids_seen: Vec<i16> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(ids_seen, vec![
+            ids::c::DEPOSIT_TRADE_ITEM, ids::c::RETRIEVE_TRADE_ITEM, ids::c::CHANGE_TRADE,
+            ids::c::TRADE_REQUEST, ids::c::TRADE_REPLY, ids::c::TRADE_GOLD,
+            ids::c::TRADE_CONFIRM, ids::c::TRADE_CANCEL,
+        ]);
+        // 包号与 C# ClientPacketIds 一致
+        assert_eq!(ids_seen, vec![30, 31, 46, 96, 97, 98, 99, 100]);
+        let decoded: Vec<ClientMessage> = frames.iter()
+            .map(|(id, body)| decode_client(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(decoded[0], ClientMessage::DepositTradeItem { from: 1, to: 2 }));
+        assert!(matches!(decoded[1], ClientMessage::RetrieveTradeItem { from: 2, to: 5 }));
+        assert!(matches!(decoded[2], ClientMessage::ChangeTrade { allow: false }));
+        assert!(matches!(decoded[3], ClientMessage::TradeRequest));
+        assert!(matches!(decoded[4], ClientMessage::TradeReply { accept: true }));
+        assert!(matches!(decoded[5], ClientMessage::TradeGold { amount: 1234 }));
+        assert!(matches!(decoded[6], ClientMessage::TradeConfirm { locked: true }));
+        assert!(matches!(decoded[7], ClientMessage::TradeCancel));
+
+        // 服务端 -> 客户端
+        let item = UserItemView {
+            unique_id: 7001, item_index: 221, name: "木剑".into(), image: 10,
+            count: 1, current_dura: 4, max_dura: 5, grade: 0, shape: 1, effect: 0,
+        };
+        let mut sbuf = Vec::new();
+        sbuf.extend(ServerMessage::DepositTradeItem { from: 1, to: 2, success: true }.encode());
+        sbuf.extend(ServerMessage::RetrieveTradeItem { from: 2, to: 5, success: false }.encode());
+        sbuf.extend(ServerMessage::LoseGold { gold: 500 }.encode());
+        sbuf.extend(ServerMessage::TradeRequest { name: "甲".into() }.encode());
+        sbuf.extend(ServerMessage::TradeAccept { name: "乙".into() }.encode());
+        sbuf.extend(ServerMessage::TradeGold { amount: 300 }.encode());
+        sbuf.extend(ServerMessage::TradeItem {
+            trade_items: vec![Some(item.clone()), None, None, None, None],
+        }.encode());
+        sbuf.extend(ServerMessage::TradeConfirm.encode());
+        sbuf.extend(ServerMessage::TradeCancel { unlock: true }.encode());
+        let frames = take_frames(&mut sbuf).unwrap();
+        assert_eq!(frames.len(), 9);
+        let ids_seen: Vec<i16> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(ids_seen, vec![50, 51, 68, 192, 193, 194, 195, 196, 197]);
+        let decoded: Vec<ServerMessage> = frames.iter()
+            .map(|(id, body)| decode_server(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(decoded[0], ServerMessage::DepositTradeItem { from: 1, to: 2, success: true }));
+        assert!(matches!(decoded[1], ServerMessage::RetrieveTradeItem { from: 2, to: 5, success: false }));
+        assert!(matches!(decoded[2], ServerMessage::LoseGold { gold: 500 }));
+        assert!(matches!(&decoded[3], ServerMessage::TradeRequest { name } if name == "甲"));
+        assert!(matches!(&decoded[4], ServerMessage::TradeAccept { name } if name == "乙"));
+        assert!(matches!(decoded[5], ServerMessage::TradeGold { amount: 300 }));
+        match &decoded[6] {
+            ServerMessage::TradeItem { trade_items } => {
+                assert_eq!(trade_items.len(), 5);
+                let got = trade_items[0].as_ref().expect("首格应有物品");
+                assert_eq!(got.unique_id, 7001);
+                assert_eq!(got.name, "木剑");
+                assert_eq!(got.current_dura, 4);
+                assert!(trade_items[1].is_none());
+            }
+            other => panic!("TradeItem 解析错误：{other:?}"),
+        }
+        assert!(matches!(decoded[7], ServerMessage::TradeConfirm));
+        assert!(matches!(decoded[8], ServerMessage::TradeCancel { unlock: true }));
     }
 
     #[test]

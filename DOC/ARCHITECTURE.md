@@ -11,7 +11,7 @@ RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标�
 - `data.rs`：只读加载配置与游戏数据。
   - `IniConfig` 解析 `Configs/Setup.ini`。
   - `MapGrid` 解析 `Maps/*.map`，支持 v0/v1/v6/v7；`load_map_grid()` 按文件名读取。除 `walkable` 外还保存每格的 `MapCell`（`back_index/back_image`、`middle_*`、`front_*`、门与动画字段、`light`），字段与 C# `CellInfo` 对齐，按 `y * width + x` 索引。
-  - `MapInfoEntry` / `LoadedData` 解析 `Envir/MapInfo.txt` 及 `RESPAWN(...)` 刷怪点。
+  - `MapInfoEntry` / `LoadedData` 解析 `Envir/MapInfo.txt` 及 `RESPAWN(...)` 刷怪点；`RoutePoint` / `parse_route_line` / `load_route` 解析 `Envir/Routes/<路线>.txt` 巡逻路线（`x,y[,停留毫秒]`）。
   - `GameEntities` 聚合怪物、NPC、物品、技能、掉落配置与 NPC 脚本。
   - `ItemInfo::equip_slot()` / `ItemInfo::special()`、`MagicInfo`、`spell_value()`、`MagicEffect` 等玩法数据辅助。
 - `protocol.rs`： Crystal 帧格式与所有消息结构。
@@ -24,11 +24,12 @@ RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标�
 
 - `main.rs`：egui 管理窗口，提供数据目录/监听设置、统计面板、连接列表与日志；解析 `--root/--accounts/--ip/--port`。
 - `net.rs`：TCP 监听、会话管理、帧收发与消息分发；端到端测试在此文件中。
-- `state.rs`：内存状态与账号持久化。
+- `state.rs`：内存状态与账号持久化（含 `RespawnSaveEntry` / `load_respawn_saves` 与 `save_respawn_saves`，对应 C# `RespawnSave` / `SavedSpawns`）。
   - `Character`：坐标、等级、HP/MP/经验、金币、背包、14 格装备、技能、临时 Buff。
   - `RuntimeState`：账号表、会话表、活动地图世界缓存（`worlds`/`grids`）、实体表。
   - `character_effects()`：汇总装备与 Buff 的攻防、幸运、暴击、吸血等。
-- `world.rs`：世界构建、怪物 AI、玩家攻击、NPC 问候；`tick()` 每 250ms 逐图处理。
+- `world.rs`：世界构建（按 `RESPAWN` 全量刷怪并建立 `RespawnPoint` 补刷队列，按 `ROUTE[...]` 读取 `Envir/Routes` 路线文件，`SAVETIME` 点恢复 `Configs/RespawnSaves.txt` 进度）、刷怪点计时/波次补刷（`process_respawns`）、路线巡逻（`process_route`，对应 C# `ProcessRoute`/`MoveTo`）、怪物 AI、玩家攻击、NPC 问候、视野同步（`DATA_RANGE=16`，`sync_player_visibility` / `sync_mover_visibility` / `broadcast_events`）；`tick()` 每 250ms 先推进全局 `RespawnTimer`，再只处理有玩家在线的地图。
+- `rarity.rs`：怪物稀有度配置与结算（读 `Configs/MonsterRarity.ini`，`MonsterRarity::roll_with` 掷稀有度、`scaled_monster` 缩放属性、`name_colour` 给名字颜色）与 `Setup.ini` 的 `SpawnMultiplier` 读取。
 - `items.rs`：物品/装备/技能/掉落逻辑，包括 `send_loadout()`、`roll_drops()`、`pick_up()`、`use_item()`、`equip_item()`/`remove_item()`、`cast_magic()`；`character_looks()` 由装备槽计算外观（武器/武器发光/衣服/翅膀），`broadcast_looks()` 在穿脱装备变化时向同图广播 `PlayerUpdate`。
 - `npc.rs`：NPC 脚本执行器，条件判断、动作执行、商店购买与换图调用。
 
@@ -50,9 +51,9 @@ SDL3 客户端，两个源文件：
 
 ## 世界与地图模型
 
-服务端以地图文件名为键维护多张 `GameWorld`，每张地图独立持有怪物、NPC、地面掉落。`RuntimeState::activate_world()` 在角色操作时把对应地图设为活动世界；`tick()` 会逐张地图切换处理怪物 AI、Buff 到期与召唤兽行为。
+服务端以地图文件名为键维护多张 `GameWorld`，每张地图独立持有怪物、NPC、地面掉落与刷怪点状态 `respawns: Vec<RespawnPoint>`（`spawn` / `alive` / `next_at` / `next_tick` / `error_count` / `route`，对应 C# `MapRespawn`）。`RuntimeState` 还持有 `monster_rarity`（稀有度配置）、`spawn_multiplier`（刷怪数量倍率）、`respawn_saves` / `respawn_saves_path`（`SAVETIME` 进度）。每个 `Session` 用 `visible: HashSet<u32>` 记录客户端已知实体：`broadcast_events` 把 `ObjectMonster`/`ObjectNpc`/`ObjectItem`/`ObjectGold`/`ObjectPlayer` 按发送对象坐标 ±16 格裁剪并写入可见集合；`sync_player_visibility` 在进图/换图/移动/世界 tick 时对比并增量补发或 `ObjectRemove`。`Session.world_ready` 在 `enter_game` / `teleport_player` 完成握手与首次视野同步入队前置为 `false`，期间世界 tick 与其它玩家的广播跳过该会话（避免实体包抢在 `StartGame`/`MapInformation`/`UserInformation`/`MapChanged` 之前），完成后再置 `true`。全局波次状态 `RespawnTimer`（`base_spawn_rate` / `current_tick_counter` / `options`，对应 C# `Envir.RespawnTick`，配置 `Envir/SpawnTick.txt`）挂在 `RuntimeState`，`TICKS(n)` 点按 `current_tick_counter >= next_tick` 判定补刷；`Monster` 携带 `route` / `route_point` / `route_waiting` / `roam_at` 记录巡逻进度。`RuntimeState::activate_world()` 在角色操作时把对应地图设为活动世界；`RuntimeState::active_maps()` 只返回当前有 Game 阶段玩家的地图，`tick()` 逐张切换处理刷怪点补刷、怪物 AI 与召唤兽行为，不再空转无玩家的地图。
 
-跨地图广播按 `Session.map` 过滤，避免一个地图的战斗/移动包泄露到其他地图。换图由 `net.rs::teleport_player()` 完成：解析目标地图 → 保存旧图世界 → 构建新图世界 → 通知旧图玩家移除对象 → 给换图玩家下发 `MapChanged`、`UserLocation` 与新图全部对象 → 把玩家广播给新图玩家。
+跨地图广播按 `Session.map` 过滤，避免一个地图的战斗/移动包泄露到其他地图。换图由 `net.rs::teleport_player()` 完成：解析目标地图 → 保存旧图世界 → 构建新图世界 → 通知旧图玩家移除对象 → 给换图玩家下发 `MapChanged`、`UserLocation` 与视野内对象（±16 格）→ 把玩家广播给新图范围内玩家。
 
 ## 数据加载流程
 
@@ -67,9 +68,11 @@ SDL3 客户端，两个源文件：
 
 帧格式为 `u16 长度 + i16 包 ID + .NET BinaryWriter body`，字符串为 UTF-8 长度前缀。服务端使用 `TcpListener` + 每会话收发线程；会话状态保存在 `Arc<Mutex<RuntimeState>>`。Windows 上 `TcpListener::try_clone()` 不继承 nonblocking，监听线程需再次 `set_nonblocking(true)` 以便 `stop()` 能及时 `join()`。
 
+玩家交易集中在 `server/src/trade.rs`，状态挂在 `Session` 上（`trade_invite` / `trade_partner` / `trade_items` 10 格 / `trade_gold` / `trade_locked` / `allow_trade` / `next_trade_at`）。`request` 校验发起冷却、相邻 1 格与互相面对；`reply` 建立交易并重置双方交易栏；`deposit`/`retrieve` 在角色背包（`Vec<CharacterItem>` 紧凑数组，下标即协议槽位）与交易栏之间移动物品并同步对方 `TradeItem`；`gold` 扣款并同步 `LoseGold`/`TradeGold`；`confirm` 在双方锁定后校验同图、`DATA_RANGE`、面对关系、背包空位与金币上限，成功则交换物品/金币并清理状态；`cancel`/`on_disconnect` 归还双方报价（背包满走 `MailRecord` 系统邮件），失败时通过 `TradeCancel{unlock}` 通知。客户端 `GameState` 维护对应的交易字段，`ui.rs` 的 `trade_origin`/`guest_trade_origin`/`trade_cell_pos` 对齐 C# `TradeDialog`/`GuestTradeDialog` 坐标与列优先格号。
+
 ## 测试结构
 
 - `common`：协议回环测试、真实数据加载、地图解析、NPC 脚本解析（含真实传送员脚本）。
 - `server`：端到端测试，通过真实 TCP 连接完成登录→建角色→进游戏→移动→聊天→战斗→物品技能→专属效果→NPC 脚本与换图的全链路。
 
-端到端测试中进图会收到大量世界包（约 180 怪 + NPC），新增包的接收循环需要容忍所有可能穿插的包类型。
+端到端测试中进图会收到大量世界包（比奇省按 RESPAWN 全量约 1900 只怪 + NPC）；只关心后续协议交互的测试可在进图后调用测试辅助 `Peer::discard_world_monsters()` 丢弃已入队的 `ObjectMonster`（其余初始化包保留），新增包的接收循环需容忍所有可能穿插的包类型。

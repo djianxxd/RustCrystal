@@ -2,9 +2,11 @@
 //! 所有写入都在持有 RuntimeState 锁时完成，发包在放锁后统一发出。
 
 use crate::net::{push_log, SharedLog, SharedState};
-use crate::state::{GameWorld, Monster, Npc, RuntimeState, Stage};
+use crate::rarity::{MonsterRarity, RARITY_NORMAL};
+use crate::state::{GameWorld, GroundItem, Monster, Npc, RespawnPoint, RuntimeState, Stage};
 use rustcrystal_common::data::{
-    is_guard_ai, is_invulnerable_guard_ai, MapGrid, MapInfoEntry, SpawnInfo,
+    is_guard_ai, is_invulnerable_guard_ai, load_route, GameEntities, MapGrid, MapInfoEntry,
+    MonsterInfo, RoutePoint, SpawnInfo,
 };
 use rustcrystal_common::protocol::{ObjectMonsterPacket, ObjectNpcPacket, ServerMessage};
 use std::collections::HashSet;
@@ -14,40 +16,185 @@ use std::time::{Duration, Instant};
 
 const WORLD_OBJECT_BASE: u32 = 100_000_000;
 const MONSTER_ATTACK_COOLDOWN: Duration = Duration::from_millis(1300);
+/// 新刷出的怪物出生保护（C# `MonsterObject.Spawned`：`ActionTime = Envir.Time + 2000`）。
+const SPAWN_ACTION_DELAY: Duration = Duration::from_millis(2000);
+/// 刷怪点生成失败后的重试冷却（C# `Map.ProcessRespawns`：`RespawnTime = now + 1 分钟`）。
+const SPAWN_FAIL_RETRY: Duration = Duration::from_secs(60);
+/// 连续失败达到该次数后写一条告警日志（C# `ErrorCount` 到 5 后再失败一次时记录）。
+const SPAWN_ERROR_LOG_THRESHOLD: u32 = 5;
+/// 巡逻路线两次寻路尝试的最小间隔（C# `MonsterObject.ProcessRoute`：`RoamTime = now + 500`）。
+const ROUTE_STEP_INTERVAL: Duration = Duration::from_millis(500);
+/// 路线点停留延时之外的额外缓冲（C# `MonsterObject.RoamDelay = 1000` 毫秒）。
+const ROUTE_WAIT_BUFFER: Duration = Duration::from_millis(1000);
 /// 弓手最大射程（C# `Globals.MaxAttackRange`）。
 pub const MAX_ATTACK_RANGE: i32 = 9;
+/// 玩家客户端可见范围（C# `Globals.DataRange`：以玩家为中心的 ±16 格方形）。
+pub const DATA_RANGE: i32 = 16;
+
+/// 两个坐标是否在视野同步距离内（C# `Functions.InRange`：方形判定）。
+fn within_data_range(ax: i32, ay: i32, bx: i32, by: i32) -> bool {
+    (ax - bx).abs() <= DATA_RANGE && (ay - by).abs() <= DATA_RANGE
+}
+
+/// 波次刷怪目标计数器：`current + RespawnTicks`，超过 `long.MaxValue` 时减去它以防溢出
+/// （C# `Map.ProcessRespawns`）。
+fn advance_tick(counter: u64, ticks: u16) -> u64 {
+    let next = counter.wrapping_add(ticks as u64);
+    if next > i64::MAX as u64 { next - i64::MAX as u64 } else { next }
+}
+
+/// 与 `RuntimeState::rand` 相同的 xorshift，便于在拆分借用时独立取随机数。
+fn next_rand(rng: &mut u64) -> u32 {
+    let mut x = *rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *rng = x;
+    (x >> 16) as u32
+}
+
+/// 刷怪点补刷间隔：`max(1, Delay - RandomDelay + rand(0..2*RandomDelay))` 分钟
+/// （C# `Map.ProcessRespawns`，`Settings.Minute = 60000`）。`RandomDelay == 0` 时无波动。
+pub fn roll_respawn_delay(spawn: &SpawnInfo, rng: &mut u64) -> Duration {
+    let delay = spawn.interval as i64;
+    let jitter = spawn.random_delay as i64;
+    let minutes = if jitter > 0 {
+        (delay - jitter + (next_rand(rng) % (jitter * 2) as u32) as i64).max(1)
+    } else {
+        delay.max(1)
+    };
+    Duration::from_secs(minutes as u64 * 60)
+}
+
+/// 在 RESPAWN 的方形范围内均匀随机取一个可走格（对应 C# `MapRespawn.WalkableCells`
+/// 里等概率随机选一格）；`occupied` 非空时尽量避开已有怪物/玩家/NPC 的格子。
+fn pick_spawn_cell(
+    grid: &MapGrid,
+    rng: &mut u64,
+    cx: i32,
+    cy: i32,
+    spread: i32,
+    occupied: Option<&HashSet<(i32, i32)>>,
+) -> Option<(i32, i32)> {
+    let free = |x: i32, y: i32| {
+        grid.is_walkable(x, y) && !occupied.map(|set| set.contains(&(x, y))).unwrap_or(false)
+    };
+    if spread <= 0 {
+        return free(cx, cy).then_some((cx, cy));
+    }
+    let side = spread * 2 + 1;
+    // 先做均匀随机采样：正常地形几次就能命中可走空格。
+    for _ in 0..128 {
+        let x = cx - spread + (next_rand(rng) % side as u32) as i32;
+        let y = cy - spread + (next_rand(rng) % side as u32) as i32;
+        if free(x, y) {
+            return Some((x, y));
+        }
+    }
+    // 稀疏地形兜底：遍历方形范围做蓄水池抽样，保证均匀且不漏掉可走格。
+    let mut picked = None;
+    let mut count = 0u32;
+    for y in (cy - spread)..=(cy + spread) {
+        for x in (cx - spread)..=(cx + spread) {
+            if free(x, y) {
+                count += 1;
+                if next_rand(rng) % count == 0 {
+                    picked = Some((x, y));
+                }
+            }
+        }
+    }
+    picked
+}
+
+/// 随机落点：优先不叠格；若范围内所有可走格都被占满，则退回任意可走格
+/// （C# `MapRespawn.Spawn` 不检查占格，保证刷怪不会因拥挤而失败）。
+fn random_spawn_cell(
+    grid: &MapGrid,
+    rng: &mut u64,
+    cx: i32,
+    cy: i32,
+    spread: i32,
+    occupied: &HashSet<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    pick_spawn_cell(grid, rng, cx, cy, spread, Some(occupied))
+        .or_else(|| pick_spawn_cell(grid, rng, cx, cy, spread, None))
+}
 
 /// 进图时构建该地图的怪物/NPC；同一张地图只构建一次。
 pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid) {
-    if guard.world.map_file == map.file && !guard.world.monsters.is_empty() {
+    if guard.world.map_file == map.file && guard.world.built {
         return;
     }
+    let now = Instant::now();
+    let entities = guard.entities.clone();
     let mut world = GameWorld {
         map_file: map.file.clone(),
+        built: true,
         next_object_id: WORLD_OBJECT_BASE,
         ..Default::default()
     };
 
-    // 原版 RESPAWN 覆盖全图，出生点附近也有怪。若按 MapInfo 顺序刷到上限，
-    // 后面的近点会被前面的远点吃光额度，玩家进图一只怪都看不到。
-    // 因此先按「离出生点距离」优先，再按原顺序给每个刷怪点保底一只。
-    let origin = map.start
-        .or_else(|| map.spawns.first().map(|s| (s.x, s.y)))
-        .unwrap_or(guard.start_pos);
-    let mut ordered: Vec<&SpawnInfo> = map.spawns.iter().collect();
-    ordered.sort_by_key(|s| {
-        (s.x.abs_diff(origin.0) + s.y.abs_diff(origin.1), s.index)
-    });
-    let per_spawn = (guard.monster_cap / ordered.len().max(1)).clamp(1, 6) as i32;
-    let mut taken = HashSet::new();
-    for spawn in &ordered {
-        spawn_from(guard, grid, &mut world, &mut taken, spawn, spawn.count.min(per_spawn));
-    }
-    // 剩余额度再按原配置顺序补齐，保持原版怪物密度分布。
+    // 与 C# `Map.Load` 一致：怪物定义缺失的 RESPAWN 点直接跳过。
     for spawn in &map.spawns {
-        if world.monsters.len() >= guard.monster_cap { break; }
-        spawn_from(guard, grid, &mut world, &mut taken, spawn, spawn.count);
+        if !entities.monsters.contains_key(&spawn.monster_id) {
+            continue;
+        }
+        // 路线文件读不到时该点退化为普通刷怪点（C# `MapRespawn.LoadRoutes` 容错）。
+        let route = load_route(&guard.routes_dir, &spawn.route);
+        world.respawns.push(RespawnPoint {
+            spawn: spawn.clone(),
+            alive: 0,
+            next_at: None,
+            next_tick: 0,
+            error_count: 0,
+            route,
+        });
     }
+
+    // 首次刷新：每个点按 Count × SpawnMultiplier 一次补满并排定下次补刷时刻
+    // （对应 C# 地图加载后第一轮 `ProcessRespawns`）。
+    // `SAVETIME + TICKS` 点若存在跨重启存档（C# `RespawnSave`）：恢复 `NextSpawnTick`；
+    // 存档时满员的立即补满，未满员的不刷，等波次计数器到点后由 `ProcessRespawns` 补。
+    let tick_counter = guard.respawn_tick.current_tick_counter;
+    let spawn_multiplier = guard.spawn_multiplier.max(1);
+    let mut occupied = HashSet::new();
+    let mut packets = Vec::new();
+    for slot in 0..world.respawns.len() {
+        let spawn = world.respawns[slot].spawn.clone();
+        let saved = (spawn.save_respawn_time && spawn.respawn_ticks != 0)
+            .then(|| guard.respawn_saves.get(&(map.file.clone(), spawn.index)).copied())
+            .flatten();
+        let target = (spawn.count * spawn_multiplier).max(0);
+        let fill = match saved {
+            Some(entry) => {
+                world.respawns[slot].next_tick = entry.next_tick;
+                if entry.spawned { target } else { 0 }
+            }
+            None => target,
+        };
+        let spawned = if fill > 0 {
+            spawn_at_slot(&entities, &mut guard.rng, &guard.monster_rarity, &mut world,
+                grid, slot, fill, &mut occupied, now, &mut packets)
+        } else {
+            0
+        };
+        let point = &mut world.respawns[slot];
+        if fill > 0 && spawned == 0 {
+            point.next_at = Some(now + SPAWN_FAIL_RETRY);
+            point.error_count = 1;
+            // TICKS 点生成失败时不推进 next_tick：下一次世界 tick 立即重试（同 C#）。
+        } else {
+            let delay = roll_respawn_delay(&point.spawn, &mut guard.rng);
+            point.next_at = Some(now + delay);
+            // 存档存在时保留恢复的 next_tick；没有存档的 TICKS 点按当前波次排下一目标。
+            if spawn.respawn_ticks != 0 && saved.is_none() {
+                point.next_tick = advance_tick(tick_counter, spawn.respawn_ticks);
+            }
+        }
+    }
+    // 首次刷新的怪物包由进图流程的 world_packets 统一下发，这里丢弃即可。
+    drop(packets);
 
     let npc_ids: Vec<i32> = guard.entities.npcs_by_map
         .get(&map.file).cloned().unwrap_or_default();
@@ -72,95 +219,221 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
     guard.world = world;
 }
 
-/// 从单个 RESPAWN 点生成至多 `limit` 只怪，返回实际生成数量。
-fn spawn_from(
-    guard: &mut RuntimeState,
-    grid: &MapGrid,
-    world: &mut GameWorld,
-    taken: &mut HashSet<(i32, i32)>,
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn build_monster(
+    info: &MonsterInfo,
     spawn: &SpawnInfo,
+    slot: usize,
+    object_id: u32,
+    x: i32,
+    y: i32,
+    direction: u8,
+    route: Vec<RoutePoint>,
+    rarity: u8,
+    rarity_cfg: &MonsterRarity,
+    now: Instant,
+) -> Monster {
+    // 稀有度倍率（C# `ApplyMonsterTypeBonuses`）：HP / 防御 / 攻击 / 经验一起缩放。
+    let (max_hp, min_ac, max_ac, min_dc, max_dc, exp) =
+        rarity_cfg.scaled_monster(info, rarity);
+    let has_route = !route.is_empty();
+    Monster {
+        object_id,
+        info_id: info.id,
+        name: info.name.clone(),
+        image: info.image,
+        ai: info.ai,
+        effect: info.effect,
+        rarity,
+        light: info.light,
+        level: info.level,
+        view: info.view.clamp(2, 16),
+        exp,
+        min_ac,
+        max_ac,
+        min_dc,
+        max_dc,
+        x,
+        y,
+        direction,
+        hp: max_hp,
+        max_hp,
+        spawn: spawn.clone(),
+        spawn_slot: Some(slot),
+        route,
+        route_point: 0,
+        route_waiting: false,
+        roam_at: None,
+        wake_at: now + SPAWN_ACTION_DELAY,
+        last_attack: None,
+        attack_speed_ms: speed_or(info.attack_speed, 2500),
+        // C# Guard/TownArcher 的 CanMove 为 `Route.Count > 0 && ...`：没有路线的守卫固定
+        // 站在 RESPAWN 点，带 ROUTE 的守卫/弓箭护卫按数据库速度沿路线巡逻。
+        move_speed_ms: if is_guard_ai(info.ai) && !has_route {
+            0
+        } else {
+            speed_or(info.move_speed, 1800)
+        },
+        last_move: None,
+        buffs: Vec::new(),
+        poison_damage: 0,
+        poison_ticks: 0,
+        is_pet: false,
+        owner_session: None,
+    }
+}
+
+/// 为指定刷怪点生成 `limit` 只怪，返回实际生成数量。
+/// 每只怪都是新 `object_id`，落点在 RESPAWN 范围内均匀随机可走空格；
+/// 新刷出的 `ObjectMonster` 包写入 `broadcast`，由调用方发给同图玩家。
+#[allow(clippy::too_many_arguments)]
+fn spawn_at_slot(
+    entities: &GameEntities,
+    rng: &mut u64,
+    rarity_cfg: &MonsterRarity,
+    world: &mut GameWorld,
+    grid: &MapGrid,
+    slot: usize,
     limit: i32,
+    occupied: &mut HashSet<(i32, i32)>,
+    now: Instant,
+    broadcast: &mut Vec<ServerMessage>,
 ) -> usize {
-    let Some(info) = guard.entities.monsters.get(&spawn.monster_id).cloned() else {
-        return 0;
-    };
+    let Some(spawn) = world.respawns.get(slot).map(|p| p.spawn.clone()) else { return 0 };
+    let Some(info) = entities.monsters.get(&spawn.monster_id).cloned() else { return 0 };
+    let route = world.respawns.get(slot).map(|p| p.route.clone()).unwrap_or_default();
     let mut spawned = 0;
-    for _ in 0..limit {
-        if world.monsters.len() >= guard.monster_cap { break; }
-        let Some((x, y)) = find_spawn_cell(guard, grid, taken, spawn.x, spawn.y, spawn.spread) else {
-            continue;
+    for _ in 0..limit.max(0) {
+        let Some((x, y)) = random_spawn_cell(grid, rng, spawn.x, spawn.y, spawn.spread, occupied)
+        else {
+            break;
         };
         let object_id = world.next_object_id;
         world.next_object_id += 1;
-        let max_hp = info.max_hp.clamp(1, 100_000);
-        world.monsters.insert(object_id, Monster {
-            object_id,
-            info_id: info.id,
-            name: info.name.clone(),
-            image: info.image,
-            ai: info.ai,
-            effect: info.effect,
-            light: info.light,
-            level: info.level,
-            view: info.view.clamp(2, 16),
-            exp: info.exp.min(100_000),
-            min_ac: info.min_ac,
-            max_ac: info.max_ac,
-            min_dc: info.min_dc,
-            max_dc: info.max_dc,
-            x,
-            y,
-            direction: spawn.direction,
-            hp: max_hp,
-            max_hp,
-            spawn: spawn.clone(),
-            respawn_at: None,
-            last_attack: None,
-            attack_speed_ms: speed_or(info.attack_speed, 2500),
-            // C# Guard/TownArcher/ArcherGuard 的 CanMove 恒为 false：守卫固定站在 RESPAWN 点。
-            move_speed_ms: if is_guard_ai(info.ai) { 0 } else { speed_or(info.move_speed, 1800) },
-            last_move: None,
-            buffs: Vec::new(),
-            poison_damage: 0,
-            poison_ticks: 0,
-            is_pet: false,
-            owner_session: None,
-        });
-        taken.insert((x, y));
+        // C# `MonsterObject` 构造时朝向随机 0..7；`MapRespawn.Spawn` 逐只掷稀有度。
+        let direction = (next_rand(rng) % 8) as u8;
+        let rarity = rarity_cfg.roll_with(next_rand(rng) % 10_000);
+        let monster = build_monster(&info, &spawn, slot, object_id, x, y, direction,
+            route.clone(), rarity, rarity_cfg, now);
+        broadcast.push(monster_packet(&monster));
+        world.monsters.insert(object_id, monster);
+        if let Some(point) = world.respawns.get_mut(slot) {
+            point.alive += 1;
+        }
+        occupied.insert((x, y));
         spawned += 1;
     }
     spawned
 }
 
-fn find_spawn_cell(
-    guard: &mut RuntimeState,
-    grid: &MapGrid,
-    taken: &HashSet<(i32, i32)>,
-    cx: i32,
-    cy: i32,
-    spread: i32,
-) -> Option<(i32, i32)> {
-    if spread <= 0 {
-        return grid.is_walkable(cx, cy).then_some((cx, cy))
-            .filter(|(x, y)| !taken.contains(&(*x, *y)));
-    }
-    for _ in 0..48 {
-        let x = cx + guard.rand_between(-spread, spread);
-        let y = cy + guard.rand_between(-spread, spread);
-        if grid.is_walkable(x, y) && !taken.contains(&(x, y)) {
-            return Some((x, y));
+/// 从地图移除一只怪物（死亡/清理统一入口）：归还其所属刷怪点名额。
+/// 正常死亡流程由调用方在移除后广播 `ObjectDied` / `ObjectRemove` 并结算掉落。
+pub fn remove_monster(guard: &mut RuntimeState, object_id: u32) -> Option<Monster> {
+    let monster = guard.world.monsters.remove(&object_id)?;
+    if let Some(slot) = monster.spawn_slot {
+        if let Some(point) = guard.world.respawns.get_mut(slot) {
+            point.alive = (point.alive - 1).max(0);
         }
     }
-    let (x, y) = grid.find_walkable(Some((cx, cy)))?;
-    (!taken.contains(&(x, y))).then_some((x, y))
+    Some(monster)
+}
+
+/// 到点补刷（对应 C# `Map.ProcessRespawns`）：每个刷怪点独立计时，
+/// 普通点按 `RespawnTime` 到点补足存活数到 Count；`TICKS(n)` 点改为按全局波次计数器
+/// （`current_tick_counter >= next_tick`）判定。成功则按 `Delay ± RandomDelay` 排下一轮
+/// （TICKS 点同时把 `next_tick` 推进 n 个波次），失败则 1 分钟后重试并累计失败次数。
+fn process_respawns(
+    guard: &mut RuntimeState,
+    grid: &MapGrid,
+    now: Instant,
+    players: &[(u64, u32, i32, i32, i32)],
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    let tick_counter = guard.respawn_tick.current_tick_counter;
+    let due_slots: Vec<usize> = guard.world.respawns.iter().enumerate()
+        .filter(|(_, r)| {
+            if r.spawn.respawn_ticks != 0 {
+                tick_counter >= r.next_tick
+            } else {
+                r.next_at.map(|at| now >= at).unwrap_or(false)
+            }
+        })
+        .map(|(slot, _)| slot)
+        .collect();
+    if due_slots.is_empty() {
+        return;
+    }
+    let entities = guard.entities.clone();
+    let map_file = guard.world.map_file.clone();
+    let mut occupied: HashSet<(i32, i32)> = guard.world.monsters.values()
+        .map(|m| (m.x, m.y))
+        .collect();
+    for (_, _, px, py, _) in players {
+        occupied.insert((*px, *py));
+    }
+    for npc in guard.world.npcs.values() {
+        occupied.insert((npc.x, npc.y));
+    }
+    let spawn_multiplier = guard.spawn_multiplier.max(1);
+    for slot in due_slots {
+        let (spawn, alive) = {
+            let point = &guard.world.respawns[slot];
+            (point.spawn.clone(), point.alive)
+        };
+        let target = (spawn.count * spawn_multiplier).max(0);
+        let missing = (target - alive).max(0);
+        let spawned = if missing > 0 {
+            spawn_at_slot(&entities, &mut guard.rng, &guard.monster_rarity, &mut guard.world,
+                grid, slot, missing, &mut occupied, now, broadcast)
+        } else {
+            0
+        };
+        let failed = missing > 0 && spawned == 0;
+        if failed {
+            let point = &mut guard.world.respawns[slot];
+            point.next_at = Some(now + SPAWN_FAIL_RETRY);
+            // 与 C# 一致：TICKS 点失败时 next_tick 保持不变，下轮立即重试；
+            // ErrorCount 到 5 后再失败一次时记录一次告警（上限 6）。
+            if point.error_count < SPAWN_ERROR_LOG_THRESHOLD {
+                point.error_count += 1;
+            } else if point.error_count == SPAWN_ERROR_LOG_THRESHOLD {
+                point.error_count += 1;
+                logs.push(format!(
+                    "[刷怪] 地图 {} 刷怪点 ({},{}) 怪物 {} 连续 {} 次生成失败（范围内无可走空格）",
+                    map_file, spawn.x, spawn.y, spawn.monster_id, point.error_count
+                ));
+            }
+        } else {
+            let delay = roll_respawn_delay(&spawn, &mut guard.rng);
+            let next_tick = (spawn.respawn_ticks != 0)
+                .then(|| advance_tick(tick_counter, spawn.respawn_ticks));
+            let point = &mut guard.world.respawns[slot];
+            point.next_at = Some(now + delay);
+            if let Some(next_tick) = next_tick {
+                point.next_tick = next_tick;
+            }
+            point.error_count = 0;
+        }
+    }
 }
 
 pub fn monster_packet(monster: &Monster) -> ServerMessage {
+    // C# `Guard` 构造把 NameColour 设为 SkyBlue；非守卫的稀有怪用稀有度名字颜色
+    // （Uncommon 浅绿 / Rare 深天蓝 / Elite 金色）。
+    let name_colour = if is_guard_ai(monster.ai) {
+        0x87CEEB
+    } else if monster.rarity != RARITY_NORMAL {
+        crate::rarity::MonsterRarity::default().name_colour(monster.rarity)
+    } else {
+        -1
+    };
     ServerMessage::ObjectMonster(ObjectMonsterPacket {
         object_id: monster.object_id,
         name: monster.name.clone(),
-        // C# `Guard` 构造把 NameColour 设为 SkyBlue；弓箭守卫继承同一颜色。
-        name_colour: if is_guard_ai(monster.ai) { 0x87CEEB } else { -1 },
+        name_colour,
+        rarity: monster.rarity,
         x: monster.x,
         y: monster.y,
         image: monster.image,
@@ -168,7 +441,9 @@ pub fn monster_packet(monster: &Monster) -> ServerMessage {
         effect: monster.effect,
         ai: monster.ai,
         light: monster.light,
-        dead: monster.respawn_at.is_some(),
+        // 死亡怪物立即从地图移除（尸体动画由客户端按 ObjectDied 播放），
+        // 补刷出来的是新 object_id 的满血怪，因此这里恒为存活。
+        dead: false,
         buffs: monster.buffs.clone(),
         hp: monster.hp,
         max_hp: monster.max_hp,
@@ -222,25 +497,236 @@ fn monster_attack_damage(min_dc: i32, max_dc: i32, level: u16, ai: u8, rand: u32
     (attack - 1).max(1)
 }
 
-/// 已持有 state 锁时向同图玩家发包，避免重复加锁。
-pub fn broadcast_locked(
-    guard: &RuntimeState,
+/// 地面掉落物的实体包（金币用 `ObjectGold`，物品用 `ObjectItem`）。
+pub fn ground_item_packet(item: &GroundItem) -> ServerMessage {
+    if item.is_gold {
+        ServerMessage::ObjectGold {
+            object_id: item.object_id,
+            amount: item.gold_amount,
+            x: item.x,
+            y: item.y,
+        }
+    } else {
+        ServerMessage::ObjectItem(rustcrystal_common::protocol::ObjectItemPacket {
+            object_id: item.object_id,
+            name: item.name.clone(),
+            name_colour: -1,
+            x: item.x,
+            y: item.y,
+            image: item.image,
+            grade: item.grade,
+            from_monster: item.from_monster,
+        })
+    }
+}
+
+/// 实体进入视野的包：返回 (object_id, x, y)，用于按 `DATA_RANGE` 裁剪并记入可见集合。
+fn entity_add_target(message: &ServerMessage) -> Option<(u32, i32, i32)> {
+    match message {
+        ServerMessage::ObjectMonster(m) => Some((m.object_id, m.x, m.y)),
+        ServerMessage::ObjectNpc(n) => Some((n.object_id, n.x, n.y)),
+        ServerMessage::ObjectItem(i) => Some((i.object_id, i.x, i.y)),
+        ServerMessage::ObjectGold { object_id, x, y, .. } => Some((*object_id, *x, *y)),
+        ServerMessage::ObjectPlayer(p) => Some((p.object_id, p.x, p.y)),
+        _ => None,
+    }
+}
+
+/// 已持有 state 锁时的视野感知广播（供世界 AI / 玩家行为 / 物品 / 技能共用）：
+/// - 实体进入包（怪物/NPC/掉落/其他玩家）：只发给 `±DATA_RANGE` 内的同图玩家，
+///   并记入该玩家可见集合（对应 C# `MapObject.Add(observer)`）；
+/// - `ObjectRemove`：发给可见集合里包含该 id 的玩家（以及同图玩家）并从集合移除；
+/// - 其它事件包：发给当前地图（`guard.current_map`）的全部在线玩家，客户端忽略未知 id。
+pub fn broadcast_events(
+    guard: &mut RuntimeState,
     messages: Vec<ServerMessage>,
     except: Option<u64>,
 ) {
     if messages.is_empty() {
         return;
     }
-    let payloads: Vec<Vec<u8>> = messages.iter().map(|m| m.encode()).collect();
-    for session in guard.sessions.values() {
-        if session.stage != Stage::Game || Some(session.id) == except {
+    let map = guard.current_map.clone();
+    for message in messages {
+        if let Some((object_id, x, y)) = entity_add_target(&message) {
+            let payload = message.encode();
+            let targets: Vec<u64> = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
+                    && s.object_id != object_id)
+                .filter_map(|s| {
+                    let account = s.account.as_ref()?;
+                    let character = guard.accounts.get(account)?
+                        .characters.iter().find(|c| Some(c.index) == s.char_index)?;
+                    (character.map == map
+                        && within_data_range(character.x, character.y, x, y))
+                        .then_some(s.id)
+                })
+                .collect();
+            for id in targets {
+                if let Some(session) = guard.sessions.get_mut(&id) {
+                    session.visible.insert(object_id);
+                    let _ = session.tx.send(payload.clone());
+                }
+            }
             continue;
         }
-        if guard.character_map(session.id).as_deref() != Some(guard.current_map.as_str()) {
+        if let ServerMessage::ObjectRemove { object_id } = message {
+            let payload = ServerMessage::ObjectRemove { object_id }.encode();
+            let ids: Vec<u64> = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
+                .map(|s| s.id)
+                .collect();
+            for id in ids {
+                let on_map = guard.character_map(id).as_deref() == Some(map.as_str());
+                let Some(session) = guard.sessions.get_mut(&id) else { continue };
+                let had = session.visible.remove(&object_id);
+                if had || on_map {
+                    let _ = session.tx.send(payload.clone());
+                }
+            }
             continue;
         }
-        for payload in &payloads {
-            let _ = session.tx.send(payload.clone());
+        let payload = message.encode();
+        let ids: Vec<u64> = guard.sessions.values()
+            .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
+                && guard.character_map(s.id).as_deref() == Some(map.as_str()))
+            .map(|s| s.id)
+            .collect();
+        for id in ids {
+            if let Some(session) = guard.sessions.get(&id) {
+                let _ = session.tx.send(payload.clone());
+            }
+        }
+    }
+}
+
+/// 已持有 state 锁时向同图玩家发包（视野感知，见 [`broadcast_events`]）。
+pub fn broadcast_locked(
+    guard: &mut RuntimeState,
+    messages: Vec<ServerMessage>,
+    except: Option<u64>,
+) {
+    broadcast_events(guard, messages, except);
+}
+
+/// 玩家所在角色坐标（地图, x, y）；未进游戏或角色不存在时返回 None。
+fn session_player_pos(guard: &RuntimeState, session_id: u64) -> Option<(String, i32, i32)> {
+    let session = guard.sessions.get(&session_id)?;
+    if session.stage != Stage::Game {
+        return None;
+    }
+    let account = session.account.as_ref()?;
+    let character = guard.accounts.get(account)?
+        .characters.iter().find(|c| Some(c.index) == session.char_index)?;
+    Some((character.map.clone(), character.x, character.y))
+}
+
+/// 把玩家客户端的可见实体集合与当前坐标 `±DATA_RANGE` 对齐（对应 C# `PlayerObject.GetObjects`
+/// 以及进出视野时的 `Add` / `Remove`）：新进入范围的怪物/NPC/掉落/其他玩家下发实体包，
+/// 离开范围的下发 `ObjectRemove`。调用前 `guard.world` 须为玩家当前地图（先 `activate_world`）。
+pub fn sync_player_visibility(guard: &mut RuntimeState, session_id: u64) {
+    let Some((map, px, py)) = session_player_pos(guard, session_id) else { return };
+    if guard.current_map != map || !guard.world.built {
+        return;
+    }
+    let Some(own_id) = guard.sessions.get(&session_id).map(|s| s.object_id) else { return };
+    let already: HashSet<u32> = guard.sessions.get(&session_id)
+        .map(|s| s.visible.clone()).unwrap_or_default();
+    let mut desired: HashSet<u32> = HashSet::new();
+    let mut adds: Vec<ServerMessage> = Vec::new();
+
+    for m in guard.world.monsters.values() {
+        if !within_data_range(m.x, m.y, px, py) {
+            continue;
+        }
+        desired.insert(m.object_id);
+        if !already.contains(&m.object_id) {
+            adds.push(monster_packet(m));
+        }
+    }
+    for n in guard.world.npcs.values() {
+        if !within_data_range(n.x, n.y, px, py) {
+            continue;
+        }
+        desired.insert(n.object_id);
+        if !already.contains(&n.object_id) {
+            adds.push(npc_packet(n));
+        }
+    }
+    for item in guard.world.ground_items.values() {
+        if !within_data_range(item.x, item.y, px, py) {
+            continue;
+        }
+        desired.insert(item.object_id);
+        if !already.contains(&item.object_id) {
+            adds.push(ground_item_packet(item));
+        }
+    }
+    let other_ids: Vec<u64> = guard.sessions.values()
+        .filter(|s| s.id != session_id && s.stage == Stage::Game && s.world_ready)
+        .map(|s| s.id)
+        .collect();
+    for sid in other_ids {
+        let Some(oid) = guard.sessions.get(&sid).map(|s| s.object_id) else { continue };
+        let Some((omap, ox, oy)) = session_player_pos(guard, sid) else { continue };
+        if omap != map || !within_data_range(ox, oy, px, py) {
+            continue;
+        }
+        desired.insert(oid);
+        if !already.contains(&oid) {
+            if let Some(packet) = crate::net::session_player_packet(guard, sid) {
+                adds.push(ServerMessage::ObjectPlayer(packet));
+            }
+        }
+    }
+
+    let removes: Vec<u32> = already.iter()
+        .filter(|id| **id != own_id && !desired.contains(id))
+        .copied()
+        .collect();
+    desired.remove(&own_id);
+    let Some(session) = guard.sessions.get_mut(&session_id) else { return };
+    for message in adds {
+        let _ = session.tx.send(message.encode());
+    }
+    for object_id in removes {
+        let _ = session.tx.send(ServerMessage::ObjectRemove { object_id }.encode());
+    }
+    session.visible = desired;
+}
+
+/// 玩家移动/进图/传送后，增量刷新同图其他玩家对他的可见性：
+/// 进入 `±DATA_RANGE` 的下发 `ObjectPlayer` 并记录，离开的下发 `ObjectRemove`。
+pub fn sync_mover_visibility(guard: &mut RuntimeState, mover_id: u64) {
+    let Some((map, mx, my)) = session_player_pos(guard, mover_id) else { return };
+    if guard.current_map != map {
+        return;
+    }
+    let Some(mover_oid) = guard.sessions.get(&mover_id).map(|s| s.object_id) else { return };
+    let other_ids: Vec<u64> = guard.sessions.values()
+        .filter(|s| s.id != mover_id && s.stage == Stage::Game && s.world_ready)
+        .map(|s| s.id)
+        .collect();
+    for sid in other_ids {
+        let Some((omap, ox, oy)) = session_player_pos(guard, sid) else { continue };
+        if omap != map {
+            continue;
+        }
+        let in_range = within_data_range(mx, my, ox, oy);
+        let known = guard.sessions.get(&sid)
+            .map(|s| s.visible.contains(&mover_oid))
+            .unwrap_or(false);
+        if in_range && !known {
+            if let Some(packet) = crate::net::session_player_packet(guard, mover_id) {
+                if let Some(session) = guard.sessions.get_mut(&sid) {
+                    session.visible.insert(mover_oid);
+                    let _ = session.tx.send(ServerMessage::ObjectPlayer(packet).encode());
+                }
+            }
+        } else if !in_range && known {
+            if let Some(session) = guard.sessions.get_mut(&sid) {
+                session.visible.remove(&mover_oid);
+                let _ = session.tx.send(ServerMessage::ObjectRemove { object_id: mover_oid }.encode());
+            }
         }
     }
 }
@@ -251,11 +737,121 @@ fn direction_towards(dx: i32, dy: i32) -> u8 {
     } else if dy >= 0 { 4 } else { 0 }
 }
 
+/// C# `Functions.DirectionFromPoint`：8 方向（含对角线），巡逻路线按格走需要斜向。
+fn dir8_from_point(sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
+    if sx < tx {
+        if sy < ty { 3 } else if sy > ty { 1 } else { 2 }
+    } else if sx > tx {
+        if sy < ty { 5 } else if sy > ty { 7 } else { 6 }
+    } else if sy < ty {
+        4
+    } else {
+        0
+    }
+}
+
 fn step(direction: u8) -> (i32, i32) {
     const DX: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
     const DY: [i32; 8] = [-1, -1, 0, 1, 1, 1, 0, -1];
     let d = (direction % 8) as usize;
     (DX[d], DY[d])
+}
+
+/// 巡逻路线单步（对应 C# `MonsterObject.ProcessRoute` + `MoveTo`）：
+/// - 每 500ms 尝试一次寻路；
+/// - 到达路线点且该点有停留延时时，原地等待 `1000ms + Delay`（`RoamDelay + Delay`）后推进到下一个点；
+/// - 否则朝当前路线点走一格；正向被挡时按 `roll` 奇偶在相邻方向里顺时针/逆时针轮流找可走格。
+/// 返回移动后的 `(x, y, direction)`（由调用方广播 `ObjectWalk`），未移动返回 None。
+fn process_route(
+    guard: &mut RuntimeState,
+    grid: &MapGrid,
+    id: u32,
+    players: &[(u64, u32, i32, i32, i32)],
+    now: Instant,
+    move_ready: bool,
+    roll: u32,
+) -> Option<(i32, i32, u8)> {
+    let (mx, my, route_point, route_len) = {
+        let m = guard.world.monsters.get(&id)?;
+        (m.x, m.y, m.route_point, m.route.len())
+    };
+    if route_len == 0 {
+        return None;
+    }
+    let mut next_point = if route_point >= route_len { 0 } else { route_point };
+    let point = guard.world.monsters.get(&id)?.route[next_point];
+    // C# 进入 ProcessRoute 先按普通间隔推后 RoamTime。
+    if let Some(m) = guard.world.monsters.get_mut(&id) {
+        m.roam_at = Some(now + ROUTE_STEP_INTERVAL);
+    }
+
+    if mx == point.x && my == point.y {
+        let waiting = guard.world.monsters.get(&id)?.route_waiting;
+        if point.delay_ms > 0 && !waiting {
+            if let Some(m) = guard.world.monsters.get_mut(&id) {
+                m.route_waiting = true;
+                m.roam_at = Some(now + ROUTE_WAIT_BUFFER
+                    + Duration::from_millis(point.delay_ms as u64));
+            }
+            return None;
+        }
+        if let Some(m) = guard.world.monsters.get_mut(&id) {
+            m.route_waiting = false;
+        }
+        next_point += 1;
+        if next_point >= route_len {
+            next_point = 0;
+        }
+        if let Some(m) = guard.world.monsters.get_mut(&id) {
+            m.route_point = next_point;
+        }
+    }
+
+    let target = guard.world.monsters.get(&id)?.route.get(next_point).copied()?;
+    // C# `ProcessRoute`：目标点不在可走格就直接跳过本次移动。
+    if !grid.is_walkable(target.x, target.y) {
+        return None;
+    }
+    if mx == target.x && my == target.y {
+        return None;
+    }
+    if !move_ready {
+        return None;
+    }
+
+    let free = |guard: &RuntimeState, nx: i32, ny: i32| -> bool {
+        grid.is_walkable(nx, ny)
+            && !guard.monster_cell_taken(nx, ny)
+            && !players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny)
+    };
+    let in_range = (target.x - mx).abs() <= 1 && (target.y - my).abs() <= 1;
+    if in_range && !free(guard, target.x, target.y) {
+        return None;
+    }
+
+    // C# `MoveTo`：先朝目标方向走一步，失败后在相邻方向里交替顺/逆时针尝试。
+    let base_dir = dir8_from_point(mx, my, target.x, target.y);
+    for i in 0..8u32 {
+        let direction = if i == 0 {
+            base_dir
+        } else if (roll & 1) == 0 {
+            (base_dir + i as u8) % 8
+        } else {
+            (base_dir + 8 - i as u8) % 8
+        };
+        let (dx, dy) = step(direction);
+        let (nx, ny) = (mx + dx, my + dy);
+        if free(guard, nx, ny) {
+            if let Some(m) = guard.world.monsters.get_mut(&id) {
+                m.direction = direction;
+                m.x = nx;
+                m.y = ny;
+                m.last_move = Some(now);
+            }
+            return Some((nx, ny, direction));
+        }
+    }
+    None
 }
 
 /// 玩家近战攻击：面向格子上的怪物受击，命中后结算经验与复活计时。
@@ -321,12 +917,11 @@ pub fn player_attack(
 
         let target = guard.world.monsters.iter()
             // C# Guard/ArcherGuard 的 Attacked/Struck 不支持伤害；中立守卫不可被玩家攻击。
-            .find(|(_, m)| m.respawn_at.is_none() && m.x == tx && m.y == ty
-                && !is_invulnerable_guard_ai(m.ai))
+            .find(|(_, m)| m.x == tx && m.y == ty && !is_invulnerable_guard_ai(m.ai))
             .map(|(id, _)| *id);
         if let Some(target_id) = target {
             let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
-                 monster_y, monster_level, _dead) = {
+                 monster_y, monster_level, monster_rarity, dead) = {
                 let (monster_level, defence) = {
                     let monster = guard.world.monsters.get(&target_id).unwrap();
                     (monster.level, monster.min_ac.max(0).min(30))
@@ -355,11 +950,10 @@ pub fn player_attack(
                     monster.x,
                     monster.y,
                     monster_level,
+                    monster.rarity,
                     dead,
                 );
-                if dead {
-                    monster.respawn_at = Some(Instant::now() + Duration::from_secs(monster.spawn.interval.max(3) as u64));
-                } else {
+                if !dead {
                     // 存活怪物下发当前血量，客户端血条与服务端一致（原版 ObjectHealth 语义）。
                     broadcast.push(ServerMessage::ObjectHealth {
                         object_id: target_id,
@@ -381,15 +975,19 @@ pub fn player_attack(
                 kind: 0,
                 object_id: target_id,
             });
-            if exp_gain > 0 {
+            if dead {
+                // 死亡立即下榜并归还刷怪点名额，补刷由该点计时器按新 object_id 生成。
+                remove_monster(&mut guard, target_id);
                 broadcast.push(ServerMessage::ObjectDied {
                     object_id: target_id, x: monster_x, y: monster_y, direction: monster_dir, kind: 0,
                 });
                 broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
                 // 按怪物的掉落文件掷骰，生成地面物品并广播。
                 crate::items::roll_drops(&mut guard, &monster_name, monster_x, monster_y,
-                    effects.luck, monster_level, &mut broadcast);
-                to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+                    effects.luck, monster_level, monster_rarity, &mut broadcast);
+                if exp_gain > 0 {
+                    to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+                }
                 hit_name = Some(format!("{player_name} 击杀了 {monster_name}，获得 {exp_gain} 经验"));
             } else {
                 to_session.push((session_id, ServerMessage::Chat {
@@ -411,7 +1009,7 @@ pub fn player_attack(
                 }
             }
         }
-        broadcast_locked(&guard, broadcast, None);
+        broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
         if let Ok(guard) = state.lock() {
@@ -470,11 +1068,11 @@ pub fn player_range_attack(
              d.luck, d.crit, d.attack_speed_ms, character.exp)
         };
 
-        let (mx, my, monster_dir, defence, monster_level) = {
+        let (mx, my, monster_dir, defence, monster_level, monster_rarity) = {
             let Some(monster) = guard.world.monsters.get(&target_id) else { return };
-            if monster.respawn_at.is_some() || is_invulnerable_guard_ai(monster.ai) { return; }
+            if is_invulnerable_guard_ai(monster.ai) { return; }
             (monster.x, monster.y, monster.direction,
-             monster.min_ac.max(0).min(30), monster.level)
+             monster.min_ac.max(0).min(30), monster.level, monster.rarity)
         };
         let distance = (mx - px).abs().max((my - py).abs());
         if distance > MAX_ATTACK_RANGE { return; }
@@ -501,10 +1099,6 @@ pub fn player_range_attack(
             let Some(monster) = guard.world.monsters.get_mut(&target_id) else { return };
             monster.hp = (monster.hp - damage).max(0);
             let dead = monster.hp <= 0;
-            if dead {
-                monster.respawn_at = Some(Instant::now()
-                    + Duration::from_secs(monster.spawn.interval.max(3) as u64));
-            }
             (monster.hp, dead, monster.name.clone(), if dead { monster.exp } else { 0 })
         };
         let dir = direction_towards(mx - px, my - py);
@@ -528,13 +1122,16 @@ pub fn player_range_attack(
             damage, kind: 0, object_id: target_id,
         });
         if dead {
+            remove_monster(&mut guard, target_id);
             broadcast.push(ServerMessage::ObjectDied {
                 object_id: target_id, x: mx, y: my, direction: monster_dir, kind: 0,
             });
             broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
             crate::items::roll_drops(&mut guard, &monster_name, mx, my, luck, monster_level,
-                &mut broadcast);
-            to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+                monster_rarity, &mut broadcast);
+            if exp_gain > 0 {
+                to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+            }
             let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
             kill_line = Some(format!("[战斗] {player_name} 远程击杀了 {monster_name}，获得 {exp_gain} 经验"));
         } else {
@@ -549,7 +1146,7 @@ pub fn player_range_attack(
         {
             character.exp = exp.saturating_add(exp_gain as i64);
         }
-        broadcast_locked(&guard, broadcast, None);
+        broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
         if let Ok(guard) = state.lock() {
@@ -559,13 +1156,31 @@ pub fn player_range_attack(
     if let Some(line) = kill_line { push_log(logs, line); }
 }
 
-/// 怪物 AI：逐张地图切换活动世界，追击/攻击附近玩家，死亡后按 RESPAWN 间隔复活。
+/// 怪物 AI 与刷怪循环：只处理有在线玩家的地图（对应 C# 无玩家地图短路），
+/// 每张地图切到活动世界后跑刷怪点补刷与怪物 AI。
 pub fn tick(state: &SharedState) -> Vec<String> {
+    let mut logs = Vec::new();
+    // 全局刷怪波次计时（C# `Envir.RespawnTick.Process`，全服一份、与地图无关）与
+    // 临时增益过期（归档不写账号库）。
+    if let Ok(mut guard) = state.lock() {
+        let now = Instant::now();
+        let player_count = guard.sessions.values()
+            .filter(|s| s.stage == Stage::Game)
+            .count() as i32;
+        guard.respawn_tick.process(now, player_count);
+        for account in guard.accounts.values_mut() {
+            for character in &mut account.characters {
+                character.buffs.retain(|buff| buff.until > now);
+            }
+        }
+    }
     let maps = {
         let guard = state.lock().unwrap();
         guard.active_maps()
     };
-    let mut logs = Vec::new();
+    if maps.is_empty() {
+        return logs;
+    }
     for map in maps {
         if let Ok(mut guard) = state.lock() {
             guard.activate_world(&map);
@@ -584,14 +1199,11 @@ fn tick_active(state: &SharedState) -> Vec<String> {
     {
         let mut guard = state.lock().unwrap();
         let Some(grid) = guard.grid.clone() else { return logs };
-        // 临时增益到期后自动失效，不写入账号库。
-        for account in guard.accounts.values_mut() {
-            for character in &mut account.characters {
-                character.buffs.retain(|buff| buff.until > now);
-            }
-        }
+        // 只取当前活动地图上的玩家：怪物不能把别的地图同坐标的玩家当成目标。
+        let current_map = guard.current_map.clone();
         let players: Vec<(u64, u32, i32, i32, i32)> = guard.sessions.values()
-            .filter(|s| s.stage == Stage::Game)
+            .filter(|s| s.stage == Stage::Game && s.world_ready)
+            .filter(|s| guard.character_map(s.id).as_deref() == Some(current_map.as_str()))
             .filter_map(|s| {
                 let account = s.account.as_ref()?;
                 let character = guard.accounts.get(account)?
@@ -600,40 +1212,15 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             })
             .collect();
 
-        // 先处理复活：find_spawn_cell 需要 &mut guard，不能和 monster 的可变借用并存。
-        let mut taken: HashSet<(i32, i32)> = guard.world.monsters.values()
-            .filter(|m| m.respawn_at.is_none())
-            .map(|m| (m.x, m.y))
-            .collect();
-        let due: Vec<u32> = guard.world.monsters.iter()
-            .filter(|(_, m)| m.respawn_at.map(|at| now >= at).unwrap_or(false))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            let (sx, sy, spread, max_hp) = {
-                let monster = guard.world.monsters.get(&id).unwrap();
-                (monster.spawn.x, monster.spawn.y, monster.spawn.spread, monster.max_hp)
-            };
-            let position = find_spawn_cell(&mut guard, &grid, &taken, sx, sy, spread);
-            if let Some(monster) = guard.world.monsters.get_mut(&id) {
-                monster.respawn_at = None;
-                if let Some((x, y)) = position {
-                    monster.x = x;
-                    monster.y = y;
-                    taken.insert((x, y));
-                }
-                monster.hp = max_hp;
-                broadcast.push(monster_packet(monster));
-            }
-        }
+        // 刷怪点到点补刷（先于怪物 AI；新刷出的怪带 2 秒出生保护）。
+        process_respawns(&mut guard, &grid, now, &players, &mut broadcast, &mut logs);
 
         // 中毒跳伤：每 tick 结算一次，层数耗尽后移除 Buff。
         let poisoned: Vec<u32> = guard.world.monsters.iter()
-            .filter(|(_, m)| m.poison_ticks > 0 && m.respawn_at.is_none()
-                && !is_invulnerable_guard_ai(m.ai))
+            .filter(|(_, m)| m.poison_ticks > 0 && !is_invulnerable_guard_ai(m.ai))
             .map(|(id, _)| *id).collect();
         for id in poisoned {
-            let (damage, name, exp, level, x, y, direction) = {
+            let (damage, name, level, x, y, direction, rarity, dead) = {
                 let Some(monster) = guard.world.monsters.get_mut(&id) else { continue };
                 monster.poison_ticks -= 1;
                 if monster.poison_ticks == 0 {
@@ -642,30 +1229,26 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 if monster.hp <= 0 { continue; }
                 monster.hp -= monster.poison_damage;
                 let dead = monster.hp <= 0;
-                if dead {
-                    monster.respawn_at = Some(Instant::now()
-                        + Duration::from_secs(monster.spawn.interval.max(3) as u64));
-                }
-                (monster.poison_damage.max(1), monster.name.clone(),
-                 if dead { monster.exp } else { 0 }, monster.level,
-                 monster.x, monster.y, monster.direction)
+                (monster.poison_damage.max(1), monster.name.clone(), monster.level,
+                 monster.x, monster.y, monster.direction, monster.rarity, dead)
             };
             broadcast.push(ServerMessage::DamageIndicator {
                 damage, kind: 2, object_id: id,
             });
-            if exp > 0 {
+            if dead {
+                remove_monster(&mut guard, id);
                 broadcast.push(ServerMessage::ObjectDied {
                     object_id: id, x, y, direction, kind: 2,
                 });
                 broadcast.push(ServerMessage::ObjectRemove { object_id: id });
-                crate::items::roll_drops(&mut guard, &name, x, y, 0, level, &mut broadcast);
+                crate::items::roll_drops(&mut guard, &name, x, y, 0, level, rarity, &mut broadcast);
                 logs.push(format!("[战斗] {name} 中毒身亡"));
             }
         }
 
         // 召唤兽 AI：优先攻击身边怪物，没有目标时跟随主人。
         let pet_ids: Vec<u32> = guard.world.monsters.iter()
-            .filter(|(_, m)| m.is_pet && m.respawn_at.is_none())
+            .filter(|(_, m)| m.is_pet)
             .map(|(id, _)| *id).collect();
         for id in pet_ids {
             let snapshot = {
@@ -675,7 +1258,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             };
             let (px, py, _direction, owner, min_dc, max_dc, last_attack) = snapshot;
             let target = guard.world.monsters.values()
-                .filter(|m| !m.is_pet && m.respawn_at.is_none())
+                .filter(|m| !m.is_pet)
                 .min_by_key(|m| (m.x - px).abs() + (m.y - py).abs())
                 .map(|m| (m.object_id, m.x, m.y, m.level));
             if let Some((tid, tx, ty, tlevel)) = target {
@@ -691,15 +1274,11 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         monster.direction = dir;
                         monster.last_attack = Some(now);
                     }
-                    let (name, exp, dead) = {
+                    let (name, rarity, dead) = {
                         let Some(monster) = guard.world.monsters.get_mut(&tid) else { continue };
                         monster.hp -= attack;
                         let dead = monster.hp <= 0;
-                        if dead {
-                            monster.respawn_at = Some(Instant::now()
-                                + Duration::from_secs(monster.spawn.interval.max(3) as u64));
-                        }
-                        (monster.name.clone(), if dead { monster.exp } else { 0 }, dead)
+                        (monster.name.clone(), monster.rarity, dead)
                     };
                     broadcast.push(ServerMessage::ObjectAttack {
                         object_id: id, x: px, y: py, direction: dir, spell: 0, level: 1, kind: 0,
@@ -711,14 +1290,14 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         damage: attack, kind: 0, object_id: tid,
                     });
                     if dead {
+                        remove_monster(&mut guard, tid);
                         broadcast.push(ServerMessage::ObjectDied {
                             object_id: tid, x: tx, y: ty, direction: dir, kind: 0,
                         });
                         broadcast.push(ServerMessage::ObjectRemove { object_id: tid });
-                        crate::items::roll_drops(&mut guard, &name, tx, ty, 0, tlevel, &mut broadcast);
+                        crate::items::roll_drops(&mut guard, &name, tx, ty, 0, tlevel, rarity, &mut broadcast);
                         logs.push(format!("[召唤] 召唤兽击杀了 {name}"));
                     }
-                    let _ = exp;
                 } else {
                     let (dx, dy) = step(dir);
                     let (nx, ny) = (px + dx, py + dy);
@@ -770,26 +1349,49 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             // 一次性取出快照，后续随机/查表都不与 monster 的可变借用冲突。
             let snapshot = {
                 let Some(m) = guard.world.monsters.get(&id) else { continue };
-                if m.respawn_at.is_some() || m.is_pet { continue; }
+                if m.is_pet || now < m.wake_at { continue; }
                 (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
                  m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
-                 m.last_move, m.attack_speed_ms, m.move_speed_ms)
+                 m.last_move, m.attack_speed_ms, m.move_speed_ms,
+                 !m.route.is_empty(), m.roam_at)
             };
             let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, ai, last_attack,
-                 sx, sy, spread, last_move, attack_speed_ms, move_speed_ms) = snapshot;
+                 sx, sy, spread, last_move, attack_speed_ms, move_speed_ms,
+                 has_route, roam_at) = snapshot;
 
             let target = players.iter()
                 .filter(|(_, _, px, py, pk)| (mx - *px).abs().max((my - *py).abs()) <= view
                     && monster_can_target_player(ai, *pk))
                 .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
                 .copied();
+            // 最近玩家距离：远处怪物不做无意义的空闲巡逻（节省全图几千只怪的 AI/广播）。
+            let nearest_player = players.iter()
+                .map(|(_, _, px, py, _)| (mx - *px).abs().max((my - *py).abs()))
+                .min();
 
             let move_ready = last_move
                 .map(|last| now.duration_since(last) >= Duration::from_millis(move_speed_ms as u64))
                 .unwrap_or(true);
             let Some((session_id, player_object_id, px, py, _pk)) = target else {
-                // 无人时按数据库移动速度小幅巡逻，保持地图有生气。
-                if move_speed_ms > 0 && move_ready && roll % 8 == 0 {
+                // 有巡逻路线的怪沿路线行走（C# `ProcessRoam` 优先调用 `ProcessRoute`），
+                // 带 ROUTE 的守卫/弓箭护卫按原版 `CanMove` 允许移动；不走随机闲逛。
+                if has_route {
+                    let route_ready = roam_at.map(|at| now >= at).unwrap_or(true);
+                    if move_speed_ms > 0 && route_ready {
+                        if let Some((nx, ny, direction)) =
+                            process_route(&mut guard, &grid, id, &players, now, move_ready, roll)
+                        {
+                            broadcast.push(ServerMessage::ObjectWalk {
+                                object_id: id, x: nx, y: ny, direction,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                // 附近有玩家时按数据库移动速度小幅巡逻，保持地图有生气；
+                // 视野外的怪保持静止，玩家走近后自然恢复巡逻。
+                let awake = nearest_player.map(|d| d <= view.max(16) + 4).unwrap_or(false);
+                if awake && move_speed_ms > 0 && move_ready && roll % 8 == 0 {
                     let direction = ((roll >> 3) % 8) as u8;
                     let (dx, dy) = step(direction);
                     let (nx, ny) = (mx + dx, my + dy);
@@ -896,7 +1498,16 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 }
             }
         }
-        broadcast_locked(&guard, broadcast, None);
+        broadcast_locked(&mut guard, broadcast, None);
+        // 视野同步：怪物移动/刷出/死亡或者掉落变化后，让同图玩家的可见集合与 ±DATA_RANGE 对齐。
+        let map_sessions: Vec<u64> = guard.sessions.values()
+            .filter(|s| s.stage == Stage::Game && s.world_ready
+                && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
+            .map(|s| s.id)
+            .collect();
+        for sid in map_sessions {
+            sync_player_visibility(&mut guard, sid);
+        }
     }
 
     for (id, message) in direct {
@@ -927,6 +1538,7 @@ pub fn ai_loop(state: SharedState, logs: SharedLog, stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::RespawnTimer;
     use rustcrystal_common::data::{load_all, load_map_grid};
     use std::path::{Path, PathBuf};
 
@@ -982,6 +1594,11 @@ mod tests {
             .filter(|m| (m.x - origin.0).abs().max((m.y - origin.1).abs()) <= 60)
             .count();
         assert!(near >= 3, "dist 出生点附近应有可见怪物，实际 {near} 只");
+        let route_spawns = map.spawns.iter().filter(|s| !s.route.is_empty()).count();
+        assert!(route_spawns > 0, "比奇省应有带 ROUTE 的刷怪点");
+        let routed = state.world.monsters.values().filter(|m| !m.route.is_empty()).count();
+        assert_eq!(routed, route_spawns,
+            "dist/server 应自带 Envir/Routes 并让所有 ROUTE 刷怪点加载到巡逻路线");
     }
 
     #[test]
@@ -998,8 +1615,16 @@ mod tests {
             let info = guard.entities.monsters.get(&monster.info_id).unwrap();
             assert_eq!(monster.ai, info.ai, "守卫 AI 必须来自 GameData.db");
             assert_eq!(monster.image, info.image, "守卫外观必须来自 GameData.db");
-            assert_eq!(monster.max_hp, info.max_hp.clamp(1, 100_000));
-            assert_eq!(monster.move_speed_ms, 0, "原版守卫固定在刷怪点，不应巡逻");
+            let (hp, ..) = guard.monster_rarity.scaled_monster(info, monster.rarity);
+            assert_eq!(monster.max_hp, hp, "血量应等于数据库血量乘稀有度倍率");
+            if monster.route.is_empty() {
+                assert_eq!(monster.move_speed_ms, 0,
+                    "无 ROUTE 的守卫按原版 CanMove 固定在刷怪点，不应移动");
+            } else {
+                assert!(monster.move_speed_ms > 0,
+                    "带 ROUTE 的守卫/弓箭护卫按原版 CanMove 可沿路线巡逻（{}）", monster.name);
+                assert!(monster.route.len() >= 2, "路线应加载到至少 2 个点");
+            }
             let ServerMessage::ObjectMonster(packet) = monster_packet(monster) else { panic!("应下发怪物包") };
             assert_eq!(packet.name_colour, 0x87CEEB, "守卫名字为 C# Color.SkyBlue");
         }
@@ -1020,5 +1645,489 @@ mod tests {
         else { panic!("应生成大地图记录") };
         let npc = info.npcs.iter().find(|n| n.index == 1).unwrap();
         assert_eq!((npc.x, npc.y), (287, 615), "大地图标点应使用 NPCs 表坐标");
+    }
+
+    /// 完整刷怪：按 RESPAWN 的 Count 全量生成（不再有 180 上限），落点在 spread 方形范围内
+    /// 的可走空格、互不叠格，补刷间隔按分钟排定。
+    #[test]
+    fn full_respawn_spawns_exact_counts_within_spread_without_stacking() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        let started = Instant::now();
+        ensure_world(&mut guard, &map, &grid);
+
+        // 与 C# `Map.Load` 一致：怪物定义缺失的 RESPAWN 点不建组也不刷怪。
+        let expected_groups: Vec<&SpawnInfo> = map.spawns.iter()
+            .filter(|s| guard.entities.monsters.contains_key(&s.monster_id))
+            .collect();
+        assert_eq!(guard.world.respawns.len(), expected_groups.len());
+        let expected_total: i32 = expected_groups.iter().map(|s| s.count).sum();
+        assert_eq!(guard.world.monsters.len() as i32, expected_total,
+            "应按 RESPAWN 数量全量刷怪（0 图 {expected_total} 只）");
+        assert!(expected_total > 1000, "比奇省应全量刷出上千只，不再被旧上限截断");
+
+        for point in &guard.world.respawns {
+            assert_eq!(point.alive, point.spawn.count.max(0));
+            let next = point.next_at.expect("每个刷怪点都应有下次补刷时间");
+            assert!(next > started, "补刷时间应在未来");
+            let wait = next.duration_since(started);
+            assert!(wait >= Duration::from_secs(60), "补刷间隔至少 1 分钟（C# max(1, Delay)）");
+            assert!(wait <= Duration::from_secs(180 * 60 + 5), "间隔不应超过数据里的最大 Delay");
+        }
+
+        let cells: HashSet<_> = guard.world.monsters.values().map(|m| (m.x, m.y)).collect();
+        assert_eq!(cells.len(), guard.world.monsters.len(), "怪物不应叠在同一格");
+        let spawn_of_slot: Vec<&SpawnInfo> = guard.world.respawns.iter().map(|p| &p.spawn).collect();
+        let mut rare_count = 0;
+        for m in guard.world.monsters.values() {
+            let s = spawn_of_slot[m.spawn_slot.expect("刷出的怪必须归属某个刷怪点")];
+            assert!((m.x - s.x).abs() <= s.spread && (m.y - s.y).abs() <= s.spread,
+                "落点超出 RESPAWN({},{}) spread={}：({},{})", s.x, s.y, s.spread, m.x, m.y);
+            assert!(grid.is_walkable(m.x, m.y), "怪物必须落在可走格");
+            assert!(m.wake_at > started, "新刷出的怪应有 2 秒出生保护");
+            assert_eq!(m.hp, m.max_hp);
+            // 稀有度：属性按 MonsterRarity 倍率缩放，实体包携带稀有度与对应名字颜色。
+            let info = guard.entities.monsters.get(&m.info_id).unwrap();
+            let (hp, min_ac, max_ac, min_dc, max_dc, exp) =
+                guard.monster_rarity.scaled_monster(info, m.rarity);
+            assert_eq!((m.max_hp, m.min_ac, m.max_ac, m.min_dc, m.max_dc, m.exp),
+                (hp, min_ac, max_ac, min_dc, max_dc, exp),
+                "怪物 {} 稀有度 {} 属性应按倍率缩放", m.name, m.rarity);
+            if m.rarity != 0 {
+                rare_count += 1;
+                if !is_guard_ai(m.ai) {
+                    let ServerMessage::ObjectMonster(packet) = monster_packet(m) else { panic!() };
+                    assert_eq!(packet.rarity, m.rarity);
+                    assert_eq!(packet.name_colour, guard.monster_rarity.name_colour(m.rarity));
+                }
+            }
+        }
+        assert!(rare_count > 0, "上千只怪按默认概率应掷出若干稀有怪");
+    }
+
+    /// 补刷：死亡立即移除并归还名额，未到点不刷；到点以新 object_id 补满并广播 ObjectMonster。
+    #[test]
+    fn respawn_wave_refills_dead_monsters_with_new_object_id() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0110").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0110").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        assert_eq!(guard.world.respawns.len(), 2);
+        assert_eq!(guard.world.monsters.len(), 2);
+
+        let slot = 0usize;
+        assert_eq!(guard.world.respawns[slot].alive, 1);
+        let victim = guard.world.monsters.values()
+            .find(|m| m.spawn_slot == Some(slot)).unwrap().object_id;
+        remove_monster(&mut guard, victim);
+        assert!(guard.world.monsters.get(&victim).is_none(), "死亡怪应立即下榜");
+        assert_eq!(guard.world.respawns[slot].alive, 0, "名额应归还");
+        assert_eq!(guard.world.monsters.len(), 1);
+
+        let now = Instant::now();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        process_respawns(&mut guard, &grid, now, &[], &mut broadcast, &mut logs);
+        assert_eq!(guard.world.monsters.len(), 1, "未到补刷时间不应生成");
+        assert!(broadcast.is_empty());
+
+        let spawn = guard.world.respawns[slot].spawn.clone();
+        guard.world.respawns[slot].next_at = Some(now - Duration::from_millis(1));
+        let mut broadcast = Vec::new();
+        process_respawns(&mut guard, &grid, now, &[], &mut broadcast, &mut logs);
+        assert_eq!(guard.world.monsters.len(), 2, "到点应补满");
+        assert_eq!(guard.world.respawns[slot].alive, 1);
+        let spawned: Vec<&Monster> = guard.world.monsters.values()
+            .filter(|m| m.spawn_slot == Some(slot)).collect();
+        assert_eq!(spawned.len(), 1);
+        assert_ne!(spawned[0].object_id, victim, "补刷应使用新的 object_id");
+        assert_eq!(spawned[0].hp, spawned[0].max_hp);
+        assert!((spawned[0].x - spawn.x).abs() <= spawn.spread);
+        assert!((spawned[0].y - spawn.y).abs() <= spawn.spread);
+        assert!(matches!(broadcast.as_slice(), [ServerMessage::ObjectMonster(_)]),
+            "补刷的怪应广播 ObjectMonster 让同图玩家看到");
+        let wait = guard.world.respawns[slot].next_at.unwrap().duration_since(now);
+        assert_eq!(wait, Duration::from_secs(60), "Delay=0 按原版 max(1) 分钟补刷");
+        assert_eq!(guard.world.respawns[slot].error_count, 0);
+    }
+
+    #[test]
+    fn respawn_delay_is_minutes_with_random_jitter() {
+        let mut rng = 0x1234_5678u64;
+        let fixed = SpawnInfo { interval: 5, ..Default::default() };
+        assert_eq!(roll_respawn_delay(&fixed, &mut rng), Duration::from_secs(300));
+        let zero = SpawnInfo { interval: 0, ..Default::default() };
+        assert_eq!(roll_respawn_delay(&zero, &mut rng), Duration::from_secs(60),
+            "Delay=0 按 max(1) 分钟");
+        let jitter = SpawnInfo { interval: 10, random_delay: 3, ..Default::default() };
+        for _ in 0..200 {
+            let secs = roll_respawn_delay(&jitter, &mut rng).as_secs();
+            assert!((7 * 60..13 * 60).contains(&secs), "应在 [7,13) 分钟内，实际 {secs}s");
+        }
+        let edge = SpawnInfo { interval: 2, random_delay: 5, ..Default::default() };
+        assert_eq!(roll_respawn_delay(&edge, &mut rng), Duration::from_secs(60),
+            "RandomDelay 波动后不足 1 分钟按 1 分钟");
+    }
+
+    #[test]
+    fn spawn_multiplier_scales_respawn_counts() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0110").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0110").unwrap();
+        guard.spawn_multiplier = 2;
+        ensure_world(&mut guard, &map, &grid);
+        assert_eq!(guard.world.respawns.len(), 2);
+        let base_total: i32 = guard.world.respawns.iter().map(|p| p.spawn.count).sum();
+        assert_eq!(guard.world.monsters.len() as i32, base_total * 2,
+            "SpawnMultiplier=2 时每个刷怪点按 Count×2 生成");
+        for point in &guard.world.respawns {
+            assert_eq!(point.alive, point.spawn.count * 2);
+        }
+    }
+
+    #[test]
+    fn save_time_restores_respawn_progress_across_restarts() {
+        let (mut guard, maps) = test_state();
+        let mut map = maps.iter().find(|m| m.file == "0110").unwrap().clone();
+        map.spawns.truncate(1);
+        map.spawns[0].count = 2;
+        map.spawns[0].respawn_ticks = 3;
+        map.spawns[0].save_respawn_time = true;
+        let grid = load_map_grid(&guard.maps_dir, "0110").unwrap();
+        let key = ("0110".to_string(), map.spawns[0].index);
+
+        let dir = std::env::temp_dir().join(format!("rustcrystal_savetime_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("RespawnSaves.txt");
+        let _ = std::fs::remove_file(&path);
+
+        guard.respawn_saves_path = path.clone();
+        guard.respawn_saves.clear();
+        guard.respawn_tick.current_tick_counter = 10;
+        ensure_world(&mut guard, &map, &grid);
+        assert_eq!(guard.world.monsters.len(), 2, "首刷按 Count 生成");
+        assert_eq!(guard.world.respawns[0].next_tick, 13, "TICKS(3) 排到当前波次 +3");
+
+        // 杀掉一只（未满员），并把波次目标推进到 17 后存盘。
+        let victim = guard.world.monsters.keys().copied().next().unwrap();
+        remove_monster(&mut guard, victim);
+        guard.world.respawns[0].next_tick = 17;
+        guard.save_respawn_saves();
+        let saved = crate::state::load_respawn_saves(&path);
+        assert_eq!(saved.get(&key), Some(&crate::state::RespawnSaveEntry {
+            next_tick: 17, spawned: false,
+        }));
+
+        // 重启：恢复 next_tick；存档未满员时不立即刷，等波次计数器到点再补满。
+        let (mut guard2, _) = test_state();
+        guard2.respawn_saves_path = path.clone();
+        guard2.respawn_saves = crate::state::load_respawn_saves(&path);
+        guard2.respawn_tick.current_tick_counter = 16;
+        ensure_world(&mut guard2, &map, &grid);
+        assert_eq!(guard2.world.respawns[0].next_tick, 17, "恢复保存的波次目标");
+        assert_eq!(guard2.world.monsters.len(), 0, "未满员存档重启后不立即刷怪");
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        process_respawns(&mut guard2, &grid, Instant::now(), &[], &mut broadcast, &mut logs);
+        assert_eq!(guard2.world.monsters.len(), 0, "波次未到不补刷");
+        guard2.respawn_tick.current_tick_counter = 17;
+        process_respawns(&mut guard2, &grid, Instant::now(), &[], &mut broadcast, &mut logs);
+        assert_eq!(guard2.world.monsters.len(), 2, "波次到点补满");
+        assert_eq!(guard2.world.respawns[0].next_tick, 20);
+
+        // 满员存档：重启后立即恢复满员并沿用保存的 next_tick。
+        guard2.save_respawn_saves();
+        let saved = crate::state::load_respawn_saves(&path);
+        assert!(saved.get(&key).unwrap().spawned, "满员存盘应记为 Spawned");
+        let (mut guard3, _) = test_state();
+        guard3.respawn_saves_path = path.clone();
+        guard3.respawn_saves = crate::state::load_respawn_saves(&path);
+        guard3.respawn_tick.current_tick_counter = 19;
+        ensure_world(&mut guard3, &map, &grid);
+        assert_eq!(guard3.world.monsters.len(), 2, "满员存档重启后立即补满");
+        assert_eq!(guard3.world.respawns[0].next_tick, 20, "保留保存的 next_tick");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn non_savetime_spawn_points_ignore_saved_progress() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0110").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0110").unwrap();
+        let dir = std::env::temp_dir().join(format!("rustcrystal_savetime_ignore_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("RespawnSaves.txt");
+        let key = ("0110".to_string(), map.spawns[0].index);
+        guard.respawn_saves_path = path.clone();
+        guard.respawn_saves.insert(key.clone(), crate::state::RespawnSaveEntry {
+            next_tick: 999, spawned: false,
+        });
+        ensure_world(&mut guard, &map, &grid);
+        assert_eq!(guard.world.monsters.len(), 2, "未配置 SAVETIME 的点不应受存档影响");
+        assert_ne!(guard.world.respawns[0].next_tick, 999);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn active_maps_only_contains_maps_with_players() {
+        let (guard, _) = test_state();
+        assert!(guard.active_maps().is_empty(), "没有玩家在线时不应处理任何地图");
+    }
+
+    /// 路线加载：比奇省 24 个带 ROUTE 的刷怪点（卫士/弓箭护卫/巡逻怪）都从
+    /// `Envir/Routes/<路线>.txt` 读到了路线点；带路线的守卫可移动，无路线的仍固定。
+    #[test]
+    fn patrol_routes_are_loaded_onto_spawned_monsters() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+
+        let expected: Vec<&SpawnInfo> = map.spawns.iter().filter(|s| !s.route.is_empty()).collect();
+        assert_eq!(expected.len(), 12, "比奇省应解析出 12 个带 ROUTE 的刷怪点");
+        for spawn in &expected {
+            let loaded = load_route(&guard.routes_dir, &spawn.route);
+            assert!(loaded.len() >= 2, "路线 {} 应至少 2 个点", spawn.route);
+        }
+        let routed: Vec<&Monster> = guard.world.monsters.values()
+            .filter(|m| !m.route.is_empty()).collect();
+        assert_eq!(routed.len(), expected.len(), "每个 ROUTE 刷怪点刷出的怪都应带路线");
+        for m in routed {
+            assert_eq!(m.route_point, 0);
+            assert!(!m.route_waiting);
+            assert!(m.move_speed_ms > 0, "带路线的怪必须能移动");
+            assert_eq!(m.route, load_route(&guard.routes_dir, &m.spawn.route));
+        }
+        let north_east = guard.world.monsters.values()
+            .find(|m| m.spawn.route == "BichonWall/Guard-NorthEast")
+            .expect("应刷出东北角巡逻卫士");
+        assert_eq!(north_east.route[0], RoutePoint { x: 353, y: 238, delay_ms: 0 });
+        assert_eq!(north_east.route.len(), 4);
+    }
+
+    /// 路线行走（C# `ProcessRoute`）：到达路线点且有 Delay 时原地等待 `1000 + Delay` 毫秒，
+    /// 等待结束后推进到下一个点并走一格；走到无 Delay 的点后立即切回下一点。
+    #[test]
+    fn route_walker_moves_between_points_and_honors_point_delay() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+
+        // 在出生点附近找一对相邻可走且未被占用的格子作为测试路线。
+        let occupied: HashSet<(i32, i32)> = guard.world.monsters.values()
+            .map(|m| (m.x, m.y)).collect();
+        let mut pair = None;
+        'scan: for y in 590..640 {
+            for x in 270..310 {
+                if grid.is_walkable(x, y) && grid.is_walkable(x + 1, y)
+                    && !occupied.contains(&(x, y)) && !occupied.contains(&(x + 1, y))
+                {
+                    pair = Some(((x, y), (x + 1, y)));
+                    break 'scan;
+                }
+            }
+        }
+        let (a, b) = pair.expect("出生点附近应存在相邻可走空格");
+        let id = guard.world.monsters.values()
+            .find(|m| !m.route.is_empty()).unwrap().object_id;
+        {
+            let m = guard.world.monsters.get_mut(&id).unwrap();
+            m.x = a.0;
+            m.y = a.1;
+            m.direction = 0;
+            m.route = vec![
+                RoutePoint { x: a.0, y: a.1, delay_ms: 3000 },
+                RoutePoint { x: b.0, y: b.1, delay_ms: 0 },
+            ];
+            m.route_point = 0;
+            m.route_waiting = false;
+            m.roam_at = None;
+            m.last_move = None;
+        }
+        let t0 = Instant::now();
+        // 站在带 3 秒停留的路线点上：进入等待，不移动，下次尝试时刻为 1000+3000ms 之后。
+        let moved = process_route(&mut guard, &grid, id, &[], t0, true, 0);
+        assert!(moved.is_none(), "停留等待期间不应移动");
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_eq!((m.x, m.y), a);
+        assert!(m.route_waiting, "应标记为正在路线点停留");
+        let wait = m.roam_at.unwrap().duration_since(t0);
+        assert_eq!(wait, Duration::from_millis(1000 + 3000),
+            "等待时长应为 RoamDelay(1000ms) + 路线点 Delay");
+
+        // 等待结束后：推进到下一个点并走一格。
+        let t1 = t0 + Duration::from_millis(4000);
+        let moved = process_route(&mut guard, &grid, id, &[], t1, true, 0);
+        assert_eq!(moved, Some((b.0, b.1, 2)), "应向右走到下一个路线点");
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_eq!((m.x, m.y), b);
+        assert_eq!(m.route_point, 1);
+        assert!(!m.route_waiting);
+        assert_eq!(m.last_move, Some(t1));
+
+        // 到达 b（Delay=0）：立刻折返 a。
+        let t2 = t1 + Duration::from_millis(500);
+        let moved = process_route(&mut guard, &grid, id, &[], t2, true, 0);
+        assert_eq!(moved, Some((a.0, a.1, 6)), "应向左走回第一个路线点");
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_eq!((m.x, m.y), a);
+        assert_eq!(m.route_point, 0, "到达末尾后路线点下标应回绕");
+        // 折返到 a 后再次进入 3 秒停留等待。
+        let t3 = t2 + Duration::from_millis(500);
+        assert!(process_route(&mut guard, &grid, id, &[], t3, true, 0).is_none());
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_eq!((m.x, m.y), a);
+        assert!(m.route_waiting);
+        assert_eq!(m.roam_at, Some(t3 + ROUTE_WAIT_BUFFER + Duration::from_millis(3000)));
+        // 等待结束后目标为 b，但移动速度节流未到（move_ready=false）时不移动，仅推后寻路时间。
+        let t4 = t3 + Duration::from_millis(4000);
+        assert!(process_route(&mut guard, &grid, id, &[], t4, false, 0).is_none());
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_eq!((m.x, m.y), a);
+        assert!(!m.route_waiting, "等待结束后应推进到下一个路线点");
+        assert_eq!(m.route_point, 1);
+        assert_eq!(m.roam_at, Some(t4 + ROUTE_STEP_INTERVAL));
+    }
+
+    #[test]
+    fn dir8_from_point_matches_csharp_direction_from_point() {
+        assert_eq!(dir8_from_point(0, 0, 0, -1), 0);
+        assert_eq!(dir8_from_point(0, 0, 1, -1), 1);
+        assert_eq!(dir8_from_point(0, 0, 1, 0), 2);
+        assert_eq!(dir8_from_point(0, 0, 1, 1), 3);
+        assert_eq!(dir8_from_point(0, 0, 0, 1), 4);
+        assert_eq!(dir8_from_point(0, 0, -1, 1), 5);
+        assert_eq!(dir8_from_point(0, 0, -1, 0), 6);
+        assert_eq!(dir8_from_point(0, 0, -1, -1), 7);
+        assert_eq!(dir8_from_point(0, 0, 2, -1), 1, "横向占优仍取对角方向");
+    }
+
+    /// 世界 tick 里带路线的怪会实际走一步（醒来后、无目标时优先走路线而不是随机闲逛）。
+    #[test]
+    fn world_tick_moves_patrol_route_monsters() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        let (id, start) = {
+            let m = guard.world.monsters.values()
+                .find(|m| !m.route.is_empty()).unwrap();
+            (m.object_id, (m.x, m.y))
+        };
+        guard.current_map = "0".into();
+        guard.grid = Some(Arc::new(grid));
+        {
+            let m = guard.world.monsters.get_mut(&id).unwrap();
+            m.wake_at = Instant::now() - Duration::from_secs(1);
+            m.last_move = None;
+            m.roam_at = None;
+        }
+        let state = Arc::new(std::sync::Mutex::new(guard));
+        let _ = tick_active(&state);
+        let guard = state.lock().unwrap();
+        let m = guard.world.monsters.get(&id).unwrap();
+        assert_ne!((m.x, m.y), start, "带路线的怪应在世界 tick 中沿路线移动一步");
+        assert!(m.route_point > 0 || m.roam_at.is_some());
+    }
+
+    /// 波次计时器（C# `RespawnTimer` + `SpawnTick.txt`）：配置文件解析与玩家数倍率。
+    #[test]
+    fn respawn_timer_parses_spawn_tick_config_and_ticks_by_player_count() {
+        let timer = RespawnTimer::from_text(
+            "// 注释\nBASERATE=10\nOPTION 0 1.0\nOPTION 3 0.5\n坏行\nOPTION -1 2\nOPTION 2 0\n");
+        assert_eq!(timer.base_spawn_rate, 10);
+        assert_eq!(timer.options.len(), 2, "非法 OPTION 行应被跳过");
+        assert_eq!(timer.options[1].user_count, 3);
+        assert_eq!(timer.options[1].delay_loss, 0.5);
+
+        let mut timer = timer;
+        let t0 = Instant::now();
+        timer.process(t0, 0);
+        assert_eq!(timer.current_tick_counter, 1, "首次处理即建立一个波次基准");
+        assert_eq!(timer.current_delay, Duration::from_secs(10 * 60));
+        timer.process(t0 + Duration::from_secs(9 * 60), 0);
+        assert_eq!(timer.current_tick_counter, 1, "未到间隔不推进波次");
+        timer.process(t0 + Duration::from_secs(10 * 60), 0);
+        assert_eq!(timer.current_tick_counter, 2);
+
+        // 在线 3 人触发 OPTION 3 0.5：间隔减半为 5 分钟。
+        timer.process(t0 + Duration::from_secs(10 * 60), 3);
+        assert_eq!(timer.current_delay, Duration::from_secs(5 * 60));
+        timer.process(t0 + Duration::from_secs(10 * 60 + 4 * 60), 3);
+        assert_eq!(timer.current_tick_counter, 2);
+        timer.process(t0 + Duration::from_secs(10 * 60 + 5 * 60), 3);
+        assert_eq!(timer.current_tick_counter, 3);
+
+        // 默认值与容错：无文件/BASERATE=0（按 1 处理）/只有 BASERATE 时保留默认选项。
+        let defaults = RespawnTimer::default();
+        assert_eq!(defaults.base_spawn_rate, 20);
+        assert_eq!(defaults.current_delay, Duration::from_secs(20 * 60));
+        assert_eq!(RespawnTimer::from_text("BASERATE=0").base_spawn_rate, 1);
+        let only_base = RespawnTimer::from_text("BASERATE=15");
+        assert_eq!(only_base.base_spawn_rate, 15);
+        assert_eq!(only_base.options.len(), 1, "只有 BASERATE 时保留默认 OPTION");
+        assert_eq!(RespawnTimer::from_text("").base_spawn_rate, 20);
+    }
+
+    /// TICKS(n) 刷怪点按全局波次计数器补刷：未到波次不刷、到波次补满并推进 n 个波次；
+    /// 普通点（TICKS=0）仍按自己的分钟计时器，不受波次影响。
+    #[test]
+    fn ticks_spawn_points_refill_on_global_wave_counter() {
+        let (mut guard, maps) = test_state();
+        let mut map = maps.iter().find(|m| m.file == "0110").unwrap().clone();
+        assert_eq!(map.spawns.len(), 2);
+        map.spawns[0].respawn_ticks = 2;
+        let grid = load_map_grid(&guard.maps_dir, "0110").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        assert_eq!(guard.world.respawns.len(), 2);
+        assert_eq!(guard.world.monsters.len(), 2);
+        let slot = 0usize;
+        let base_counter = guard.respawn_tick.current_tick_counter;
+        assert_eq!(guard.world.respawns[slot].next_tick, base_counter + 2,
+            "TICKS(2) 点首次补满后应排到 2 个波次之后");
+        assert_eq!(guard.world.respawns[1].next_tick, 0, "普通点不使用波次计数器");
+
+        let victim = guard.world.monsters.values()
+            .find(|m| m.spawn_slot == Some(slot)).unwrap().object_id;
+        remove_monster(&mut guard, victim);
+        assert_eq!(guard.world.respawns[slot].alive, 0);
+
+        let now = Instant::now();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        guard.respawn_tick.current_tick_counter = base_counter + 1;
+        process_respawns(&mut guard, &grid, now, &[], &mut broadcast, &mut logs);
+        assert_eq!(guard.world.respawns[slot].alive, 0, "未到波次不应补刷");
+        assert!(broadcast.is_empty());
+
+        guard.respawn_tick.current_tick_counter = base_counter + 2;
+        process_respawns(&mut guard, &grid, now, &[], &mut broadcast, &mut logs);
+        assert_eq!(guard.world.respawns[slot].alive, 1, "到波次应补满");
+        assert_eq!(guard.world.monsters.len(), 2);
+        assert!(matches!(broadcast.as_slice(), [ServerMessage::ObjectMonster(_)]));
+        assert_eq!(guard.world.respawns[slot].next_tick, base_counter + 4,
+            "补满后下次目标为 当前波次 + TICKS(2)");
+        // 同一波次内再次处理不会重复补刷。
+        let mut broadcast = Vec::new();
+        process_respawns(&mut guard, &grid, now, &[], &mut broadcast, &mut logs);
+        assert!(broadcast.is_empty());
+    }
+
+    /// 无人在线（无活动地图）时世界 tick 仍要推进全局波次计数（对应 C# Envir 主循环）。
+    #[test]
+    fn world_tick_advances_respawn_timer_without_active_maps() {
+        let (mut guard, _) = test_state();
+        guard.respawn_tick.last_tick = Some(Instant::now() - Duration::from_secs(25 * 60));
+        let before = guard.respawn_tick.current_tick_counter;
+        let state = Arc::new(std::sync::Mutex::new(guard));
+        let _ = tick(&state);
+        let guard = state.lock().unwrap();
+        assert!(guard.active_maps().is_empty());
+        assert_eq!(guard.respawn_tick.current_tick_counter, before + 1,
+            "超过基准间隔后应推进一次波次");
     }
 }

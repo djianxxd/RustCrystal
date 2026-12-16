@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 78 项测试全部通过（client 51、common 21、server 6）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 126 项测试全部通过（client 67、common 30、server 29）。
 
 ## 目录结构
 
@@ -46,7 +46,7 @@ cargo test  --workspace -- --nocapture
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 ```
 
-脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe`、`data/accounts.txt`，以及从原版服务端复制的 `Configs/`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/NPCs/*.txt` 和客户端已有的 `.map`，可直接独立加载 NPC 脚本。若原版服务端目录不在默认位置，可用 `-ServerRoot` 指定。
+脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`、`Magic.Lib`、`Magic2.Lib`、`Magic3.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe`、`data/accounts.txt`，以及从原版服务端复制的 `Configs/`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/NPCs/*.txt` 和客户端已有的 `.map`，可直接独立加载 NPC 脚本。若原版服务端目录不在默认位置，可用 `-ServerRoot` 指定。
 
 也可手动指定原版客户端资源根目录：
 
@@ -106,6 +106,12 @@ cargo run -p rustcrystal-client -- \
 | 12 | 补齐剩余协议与客户端：世界地图链接图标与传送到 NPC（校验可传送标记与金币）、邮件系统（收件/写信/回复/锁定/删除/附件领取与邮费）、婚姻与师徒请求/回复/解除完整链路；消除客户端相关“暂未开放”占位 |
 | 13 | 大地图自动寻路与坐标传送：客户端 8 方向 A* 寻路 + AutoPath 逐格行走与路径点预览，右键坐标传送 `C.TeleportTo`（传送戒指 + 可走格 + 1 秒冷却服务端校验） |
 | 14 | 装备/怪物/砍怪完善：新角色初始发放布衣（按性别 317/318）直接穿戴，进图纸娃娃即有衣服；怪物实体包携带真实 HP，`S.ObjectHealth` 百分比同步血条；点怪锁定后按原版 `AttackTime` 节拍连续近战攻击（远距自动寻路靠近），服务端 540ms 攻击冷却 |
+| 15 | 服务端数据下发与可见化：怪物/物品定义与当前地图刷怪点批量同步到客户端；物品提示显示真实攻防魔道与穿戴需求，小地图/大地图橙点标刷怪点，`D` 键浏览三张下发数据表 |
+| 16 | 技能施法表现：`MagicCast` / `ObjectMagic` 驱动施法动作（C# `MirAction.Spell` 6 帧）与 `PlayerObject` 施法特效表（`Magic`/`Magic2`/`Magic3` 图库、方向偏移、地图格特效、延迟与去重），并播放原版施法音效（含性别偏移与借用音效） |
+| 17 | 怪物刷怪与补刷：按 `RESPAWN` 全量生成（去 180 上限），每点独立计时（Delay±RandomDelay 分钟）、范围内均匀随机可走空格、死亡即下榜并按新 `object_id` 补刷广播；修复带 `ROUTE[...]` 的刷怪点被地图解析吞掉、跨地图同坐标玩家被误当目标、无玩家地图空转 AI |
+| 18 | 巡逻路线与 TICKS 波次：读取 `Envir/Routes/<路线>.txt` 让带 `ROUTE[...]` 的守卫/巡逻怪按 8 方向逐格巡逻并在路线点停留延时；全局 `RespawnTimer` 按 `Envir/SpawnTick.txt`（BASERATE + 玩家数倍率）推进波次，`TICKS(n)` 刷怪点按波次计数器补刷；协议/客户端数据窗口显示波次与路线 |
+| 19 | 刷怪收尾：`SAVETIME` 跨重启保存 `TICKS` 刷怪进度（`Configs/RespawnSaves.txt`）；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步实体并移除视野外对象；读取 `MonsterRarity.ini` 掷稀有度（HP/防御/攻击/经验/掉落/金币倍率与名字颜色）；`Setup.ini` 的 `SpawnMultiplier` 作用于刷怪数量 |
+| 20 | 玩家交易：协议 `C.DepositTradeItem/RetrieveTradeItem/ChangeTrade/TradeRequest/TradeReply/TradeGold/TradeConfirm/TradeCancel` 与 `S.DepositTradeItem/RetrieveTradeItem/LoseGold/TradeRequest/TradeAccept/TradeGold/TradeItem/TradeConfirm/TradeCancel`；服务端按 C# `PlayerObject` 交易校验（相邻 1 格互相面对、2 秒发起冷却、允许交易开关、背包/交易栏 10 格、金币与背包容量校验、双方锁定后交换、取消/断线归还、背包满走系统邮件）；客户端 `TradeDialog`/`GuestTradeDialog` 原版窗口与交互 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -115,7 +121,8 @@ cargo run -p rustcrystal-client -- \
 - 普通攻击：空格；点击怪物锁定目标后连续攻击（远距自动寻路靠近，目标死亡/离开范围自动解除），服务端 540ms 攻击冷却
 - 交互：点击 NPC 对话，点击地面物品/金币拾取
 - 面板快捷键：`B` 背包、`C` 人物、`N` 技能页、`F12`/`O` 设置、`R` 技能栏、`H` 帮助、`F` 好友、`P` 组队、`L` 婚姻、`G` 行会、`T` 师徒、`V` 大地图、`M` 邮件（原版大地图为 `B`，本客户端 `B` 已用于背包）；`Esc` 逐层关闭最上层窗口
-- 聊天命令：`@createguild` 申请创建行会；小地图底栏邮件/大地图按钮与主菜单也可打开邮件/大地图/帮助/社交面板
+- 聊天命令：`@createguild` 申请创建行会；`@allowtrade` 切换是否允许他人向自己发起交易；小地图底栏邮件/大地图按钮与主菜单也可打开邮件/大地图/帮助/社交面板
+- 交易：与目标玩家相邻 1 格且互相面对，点击聊天控制条的交易按钮发起；对方在确认框同意后弹出双方交易窗口：左键选中背包物品再点自己交易栏格子放入（右键背包物品也可直接放入首个空格），右键交易栏物品取回，点击金币标签输入要放入的金币数；点确认按钮锁定（再点解锁），双方锁定后自动校验并交换物品与金币；关闭按钮或 `Esc` 取消并归还物品金币（背包满时邮件退回）；对方断线、离开范围或不再面对时自动取消
 - 大地图：左键在当前地图自动寻路（A*，逐格走并在地图显示路径点）；右键坐标传送需佩戴传送戒指（服务端校验可走格与 1 秒冷却），任意手动移动会中断自动寻路
 - 背包：`B` 键开关；背包内可使用、装备、丢弃；装备栏可卸下
 - 技能：数字键 `1`–`8` 施放；技能栏 `F1`–`F8`（第二栏默认 `Ctrl+F1`–`F8`，可在设置中切换为按住 `~` + `F1`–`F8`）
@@ -127,16 +134,22 @@ cargo run -p rustcrystal-client -- \
 
 - `Configs/Setup.ini`：监听地址、端口等配置
 - `Envir/GameData.db`：物品、怪物、技能、NPC 表（只读）。服务端读取后经 `C.RequestGameData` / `S.GameData` 批量下发给客户端，客户端加载为本地怪物/物品数据表；`Envir/MapInfo.txt` 的 `RESPAWN(...)` 刷怪点按当前地图一并下发。客户端内按 `D` 打开「服务端下发数据」窗口可浏览怪物/物品/刷怪点三张表，物品提示显示服务端下发的真实攻防属性，怪物名字旁显示下发等级，小地图与大地图用橙点标出当前地图刷怪点
-- `Envir/MapInfo.txt`：地图索引与 `RESPAWN(...)` 刷怪点
+- `Envir/MapInfo.txt`：地图索引与 `RESPAWN(...)` 刷怪点（含 `ROUTE[...]` / `TICKS(n)` / `SAVETIME` 后缀）
+- `Envir/Routes/<路线>.txt`：巡逻路线点（`x,y[,停留毫秒]`），由 `ROUTE[...]` 引用
+- `Envir/SpawnTick.txt`：刷怪波次配置（`BASERATE=分钟`、`OPTION 玩家数 倍率`，缺失时按默认 20 分钟）
+- `Configs/MonsterRarity.ini`：怪物稀有度（开关、概率、倍率与掉落加成）
+- `Configs/RespawnSaves.txt`：`SAVETIME` 刷怪进度存档（服务端自动读写）
 - `Envir/Drops/<怪物名>.txt`：怪物掉落概率表
 - `Envir/NPCs/**/*.txt`：NPC 脚本文档
 - `Maps/*.map`：地图格子数据，支持 v0/v1/v6/v7
-- 客户端资源：`Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库 `Data/Items.Lib`、`Data/StateItem.Lib`、`Data/MagIcon.Lib`、`Data/MagIcon2.Lib`、`Data/MMap.Lib`、`Data/UI_32bit.Lib`、`Data/Monster/*.Lib`、`Data/NPC/*.Lib`、`Data/DNItems.Lib`（以及 `Flag/Gate/Siege/Pet/Dragon.Lib`）、纸娃娃图库 `Data/CArmour/`、`Data/CHair/`、`Data/CWeapon/`、`Data/CWeaponEffect/`、`Data/CHumEffect/`（以及 `AArmour/ARArmour/AHair/ARHair/AWeapon/ARWeapon`）、`Data/Map/WemadeMir2/`、`Sound/`、`Fonts/simhei.ttf`，全部取自 C# 客户端数据目录（`Build/ClientData`）并复制到 `dist/client`
+- 客户端资源：`Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库 `Data/Items.Lib`、`Data/StateItem.Lib`、`Data/MagIcon.Lib`、`Data/MagIcon2.Lib`、`Data/MMap.Lib`、`Data/UI_32bit.Lib`、`Data/Magic.Lib`、`Data/Magic2.Lib`、`Data/Magic3.Lib`、`Data/Monster/*.Lib`、`Data/NPC/*.Lib`、`Data/DNItems.Lib`（以及 `Flag/Gate/Siege/Pet/Dragon.Lib`）、纸娃娃图库 `Data/CArmour/`、`Data/CHair/`、`Data/CWeapon/`、`Data/CWeaponEffect/`、`Data/CHumEffect/`（以及 `AArmour/ARArmour/AHair/ARHair/AWeapon/ARWeapon`）、`Data/Map/WemadeMir2/`、`Sound/`、`Fonts/simhei.ttf`，全部取自 C# 客户端数据目录（`Build/ClientData`）并复制到 `dist/client`
 
 ## 已知边界
 
-- 登录、选人界面、游戏内地图、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的纸娃娃均使用原版 `.Lib` 帧与动画；音效已按原版 `SoundList.lst` + `.wav` 接入（脚步/挥砍/受击/拾取/死亡及服务端 `PlaySound`），骑乘/垂钓/弓箭专属动作段尚未接入，刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
+- 登录、选人界面、游戏内地图、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的纸娃娃均使用原版 `.Lib` 帧与动画；音效已按原版 `SoundList.lst` + `.wav` 接入（脚步/挥砍/受击/拾取/死亡/施法及服务端 `PlaySound`）；施法动作与施法瞬间特效已按 C# `PlayerObject` 施法分支接入 `Magic`/`Magic2`/`Magic3`（含地图格特效、延迟与方向偏移），但施法后的常驻状态光效（魔法盾、元素屏障、护盾等重复播放特效）与投掷物飞行轨迹尚未接入；骑乘/垂钓/弓箭专属动作段尚未接入，刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
 - 技能脚本按 Spell 值分类的纵切实现；召唤兽无独立技能。
 - 装备专属效果依赖名称关键词与属性列，未覆盖完整 Crystal 装备特效表。
 - NPC 脚本未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。
+- 刷怪点按 C# `MapRespawn` 全量生成并逐点计时补刷；`ROUTE[...]` 巡逻路线行走（含路线点停留延时、8 方向逐格靠近）、`TICKS(n)` 全局波次补刷（`Envir/SpawnTick.txt` 玩家数倍率）与 `SAVETIME` 跨重启进度（`Configs/RespawnSaves.txt`）均已接入；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步怪物/NPC/掉落/其他玩家并移除视野外对象；怪物稀有度（`Configs/MonsterRarity.ini`）与 `SpawnMultiplier` 已生效。非实体事件包（移动/受击等）仍广播给同图全部玩家，客户端忽略未知 object_id；当前 MapInfo 数据未配置 `TICKS`/`SAVETIME` 刷怪点（功能由测试覆盖）。
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
+- 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；未实现交易栏内互换/合并格子的 `MoveItem/MergeItem` 协议（需先取回再重新放入）。

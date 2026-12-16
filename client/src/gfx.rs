@@ -707,6 +707,35 @@ mod tests {
     }
 
     #[test]
+    fn magic_libraries_cover_spell_cast_frames() {
+        // 施法特效表里的关键起始帧 + 帧数都必须落在真实 Magic/Magic2/Magic3 图库帧范围内。
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../Crystal/Build/ClientData/Data");
+        if !data.join("Magic.Lib").exists() {
+            return;
+        }
+        let cases: [(&str, usize, usize); 9] = [
+            ("Magic", 0, 10),     // FireBall
+            ("Magic", 200, 10),   // Healing
+            ("Magic", 3480, 10),  // CounterAttack 方向 0
+            ("Magic2", 20, 3),    // ThunderBolt
+            ("Magic2", 2140, 6),  // Haste
+            ("Magic2", 2620, 20), // CrescentSlash
+            ("Magic3", 680, 25),  // MoonMist
+            ("Magic3", 2710, 8),  // OneWithNature
+            ("Magic3", 2300, 8),  // PoisonShot
+        ];
+        let mut libs: HashMap<&str, MLibrary> = HashMap::new();
+        for (name, base, count) in cases {
+            let lib = libs.entry(name).or_insert_with(|| MLibrary::open(&data, name).expect(name));
+            for i in base..base + count {
+                let (w, h) = lib.frame_size(i).unwrap_or_else(|| panic!("{name} 缺少帧 {i}"));
+                assert!(w > 0 && h > 0, "{name} 帧 {i} 为空 ({w}x{h})");
+            }
+        }
+    }
+
+    #[test]
     fn paperdoll_library_names_and_offsets_follow_player_object() {
         // 衣服：战士/法师/道士恒定 CArmour；刺客/弓手 altAnim 时 AArmour/ARArmour。
         assert_eq!(player_body_lib(CLASS_WARRIOR, 10, false).as_deref(), Some("CArmour/10"));

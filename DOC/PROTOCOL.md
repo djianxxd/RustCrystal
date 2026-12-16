@@ -27,6 +27,9 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 47 | `Attack` | 普通攻击（方向 + 法术位） |
 | 50 | `CallNpc` | 触发 NPC 脚本页，`key` 为 `@KEY` |
 | 58 | `Magic` | 释放技能（spell / direction / target_id） |
+| 30 / 31 | `DepositTradeItem` / `RetrieveTradeItem` | 交易：把背包 `from` 槽物品放入交易栏 `to` 格 / 把交易栏 `from` 格取回背包（`to` 为目标插入位置） |
+| 46 | `ChangeTrade` | 设置是否允许他人向自己发起交易（`allow`） |
+| 96 / 97 / 98 / 99 / 100 | `TradeRequest` / `TradeReply` / `TradeGold` / `TradeConfirm` / `TradeCancel` | 发起交易 / 回复邀请（`accept`）/ 放入金币（`amount`）/ 锁定或解锁（`locked`）/ 取消交易 |
 
 ## 服务端 → 客户端包（节选）
 
@@ -51,6 +54,9 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 125 / 126 | `GainGold` / `ObjectGold` | Rust 扩展：金币变动与地面金币堆 |
 | 127 | `StatusEffect` | Rust 扩展：Buff / Debuff 图标与持续时间 |
 | 139 / 143 | `ObjectHealth` / `ObjectRangeAttack` | 怪物血量百分比 / 远程攻击动画 |
+| 50 / 51 | `DepositTradeItem` / `RetrieveTradeItem` | 交易物品放入/取回结果（`from`、`to`、`success`） |
+| 68 | `LoseGold` | 交易放入金币后从玩家身上扣除（`gold`） |
+| 192 / 193 / 194 / 195 / 196 / 197 | `TradeRequest` / `TradeAccept` / `TradeGold` / `TradeItem` / `TradeConfirm` / `TradeCancel` | 交易邀请（邀请者名）/ 开始交易（对方名）/ 对方金币累计 / 对方交易栏 10 格视图 / 交易成功并关闭 / 取消（`unlock=true` 仅解锁，`false` 关闭并归还物品金币） |
 | 268 | `PlaySound` | C# 原版：服务端触发音效（`sound: i32`，NPC 脚本 `PLAYSOUND`） |
 | 157 / 269 | `RequestGameData` / `GameData` | Rust 扩展：客户端请求服务端下发它从 GameData.db 读取的怪物/物品定义与指定地图刷怪点；`GameData` 按 `kind`（0 怪物 / 1 物品 / 2 刷怪点）分批下发，客户端合并进本地表 |
 
@@ -62,4 +68,4 @@ NPC 脚本文本中的 `<文字/@KEY>` 由客户端解析为按钮，点击后�
 
 ## 测试覆盖
 
-`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。
+`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`trade_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，`trade_flow_end_to_end` 用两个真实 TCP 连接验证交易全链路（邀请/接受/放入取出/金币/双锁交换/取消归还/灭对拒绝/`@allowtrade`/背包满邮件退回），客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。

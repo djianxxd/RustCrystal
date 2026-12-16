@@ -19,6 +19,20 @@ const CHAR_Y: i32 = 0;
 /// `CharacterDialog` 页面容器（`CharacterPage`/`StatusPage`/`StatePage`/`SkillPage`）位置。
 const CHAR_PAGE_X: i32 = CHAR_X + 8; // 768
 const CHAR_PAGE_Y: i32 = CHAR_Y + 90; // 90
+/// 交易窗口 `Prguse/389`（自己）与 `Prguse/390`（对方），均 204x152，底边 y = H - 350。
+const TRADE_W: i32 = 204;
+const TRADE_H: i32 = 152;
+/// 自己交易窗口位置（C# `TradeDialog.Location = ((W/2)-204-10, H-350)`）。
+pub(crate) fn trade_origin() -> (i32, i32) { ((W / 2) - TRADE_W - 10, H - 350) }
+/// 对方交易窗口位置（C# `GuestTradeDialog.Location = ((W/2)+10, H-350)`）。
+pub(crate) fn guest_trade_origin() -> (i32, i32) { (W / 2 + 10, H - 350) }
+/// 交易格 `slot`（0..10）在窗口内的左上角：C# 按列优先 `slot = 2*x + y`，
+/// 坐标 `x*36 + 10 + x, y*32 + 39 + y`（格 36x32）。
+pub(crate) fn trade_cell_pos(slot: usize) -> (i32, i32) {
+    let x = (slot / 2) as i32;
+    let y = (slot % 2) as i32;
+    (10 + x * 37, 39 + y * 33)
+}
 /// 聊天框底边固定（初始 y=671 + 高 68 = 739）。
 const CHAT_BOTTOM_Y: i32 = H - 29; // 739
 
@@ -267,7 +281,7 @@ impl App {
         self.draw_image(canvas, lib, index, x, y, false);
     }
 
-    fn push_hint(&mut self, text: &str) {
+    pub(crate) fn push_hint(&mut self, text: &str) {
         // 原版客户端提示文字走 ChatType.Hint（白底深绿字）。
         self.game.push_chat(text.to_string(), 3);
         self.on_chat_message();
@@ -1056,6 +1070,44 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
+    // 交易（原版 `TradeDialog` Prguse/389 与 `GuestTradeDialog` Prguse/390）
+    // -----------------------------------------------------------------------
+
+    fn draw_trade_dialogs(&mut self, canvas: &mut Canvas<Window>) {
+        // 自己：底图 + 名字 + 金币 + 确认/关闭按钮 + 10 格。
+        let (dx, dy) = trade_origin();
+        self.draw_image(canvas, "Prguse", 389, dx, dy, false);
+        let name = self.game.name.clone();
+        self.draw_centered(canvas, &name, dx + 20, dy + 10, 150, 14, 10, Color::WHITE);
+        let gold = format_thousands(self.game.trade_gold as i64);
+        self.draw_centered(canvas, &gold, dx + 35, dy + 123, 90, 15, 9, Color::WHITE);
+        let locked = self.game.trade_locked;
+        let (normal, hover) = if locked { (521, 521) } else { (520, 521) };
+        self.draw_ui_button(canvas, "Title", normal, hover, 522, dx + 135, dy + 120, 48, 25);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + TRADE_W - 23, dy + 3, 21, 21);
+        for slot in 0..TRADE_SLOTS {
+            let (cx, cy) = trade_cell_pos(slot);
+            let item = self.game.trade_item(slot);
+            let selected = item.as_ref()
+                .map(|it| self.game.selected_item == Some(it.unique_id))
+                .unwrap_or(false);
+            self.draw_item_cell(canvas, dx + cx, dy + cy, item, selected);
+        }
+
+        // 对方：底图 + 名字 + 金币 + 只读 10 格（无确认/关闭按钮）。
+        let (gx, gy) = guest_trade_origin();
+        self.draw_image(canvas, "Prguse", 390, gx, gy, false);
+        let guest = self.game.trade_partner.clone();
+        self.draw_centered(canvas, &guest, gx, gy + 10, TRADE_W, 14, 10, Color::WHITE);
+        let guest_gold = format_thousands(self.game.guest_gold as i64);
+        self.draw_centered(canvas, &guest_gold, gx + 35, gy + 123, 90, 15, 9, Color::WHITE);
+        for slot in 0..TRADE_SLOTS {
+            let (cx, cy) = trade_cell_pos(slot);
+            self.draw_item_cell(canvas, gx + cx, gy + cy, self.game.guest_item(slot), false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 人物（CharacterDialog，264x378，位于 (760,0)）
     // -----------------------------------------------------------------------
 
@@ -1391,6 +1443,9 @@ impl App {
         if self.show_character {
             self.draw_character_dialog(canvas);
         }
+        if self.game.trade_active {
+            self.draw_trade_dialogs(canvas);
+        }
         self.draw_buffs_dialog(canvas);
         self.draw_hero_behaviour(canvas);
         if self.skill_bar {
@@ -1430,6 +1485,12 @@ impl App {
         if self.show_menu {
             let (mx, my) = menu_origin();
             if in_rect(ix, iy, mx, my, MENU_W, MENU_H) { return true; }
+        }
+        if self.game.trade_active {
+            let (dx, dy) = trade_origin();
+            if in_rect(ix, iy, dx, dy, TRADE_W, TRADE_H) { return true; }
+            let (gx, gy) = guest_trade_origin();
+            if in_rect(ix, iy, gx, gy, TRADE_W, TRADE_H) { return true; }
         }
         if iy >= MAIN_Y { return true; }
         let size = self.chat_size;
@@ -1649,6 +1710,80 @@ impl App {
             }
         }
 
+        // 1.5 交易窗口（原版 TradeDialog/GuestTradeDialog：先选背包物品再点交易格放入，
+        // 右键交易格取回；确认按钮切换锁定，金币标签输入金额，关闭按钮取消交易）。
+        if self.game.trade_active {
+            let (dx, dy) = trade_origin();
+            if in_rect(ix, iy, dx, dy, TRADE_W, TRADE_H) {
+                if in_rect(ix, iy, dx + TRADE_W - 23, dy + 3, 21, 21) {
+                    self.send(ClientMessage::TradeCancel);
+                    self.game.end_trade();
+                    self.push_hint("已取消交易");
+                    return;
+                }
+                if in_rect(ix, iy, dx + 135, dy + 120, 48, 25) {
+                    let locked = !self.game.trade_locked;
+                    self.game.trade_locked = locked;
+                    self.send(ClientMessage::TradeConfirm { locked });
+                    return;
+                }
+                if in_rect(ix, iy, dx + 35, dy + 123, 90, 15) {
+                    if self.game.gold > 0 {
+                        let title = format!("输入交易金币（持有 {}）", self.game.gold);
+                        self.open_input_box(&title, "", InputAction::TradeGold);
+                    } else {
+                        self.push_hint("没有可交易的金币");
+                    }
+                    return;
+                }
+                for slot in 0..TRADE_SLOTS {
+                    let (cx, cy) = trade_cell_pos(slot);
+                    if !in_rect(ix, iy, dx + cx, dy + cy, 36, 32) { continue; }
+                    let item = self.game.trade_item(slot);
+                    if right || (double && item.is_some()) {
+                        if let Some(it) = item {
+                            let to = self.game.inventory.len() as i32;
+                            self.send(ClientMessage::RetrieveTradeItem { from: slot as i32, to });
+                            if self.game.selected_item == Some(it.unique_id) {
+                                self.game.selected_item = None;
+                            }
+                        }
+                        return;
+                    }
+                    if !left { return; }
+                    // 背包中已选中物品：放入本格（被占用则找首个空格）。
+                    if let Some(uid) = self.game.selected_item {
+                        if let Some(from) = self.game.inventory.iter().position(|v| v.unique_id == uid) {
+                            let target = if item.is_none() {
+                                Some(slot)
+                            } else {
+                                self.game.first_free_trade_slot()
+                            };
+                            if let Some(to) = target {
+                                self.send(ClientMessage::DepositTradeItem { from: from as i32, to: to as i32 });
+                            } else {
+                                self.push_hint("交易栏已满");
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(it) = item {
+                        self.game.selected_item = if self.game.selected_item == Some(it.unique_id) {
+                            None
+                        } else {
+                            Some(it.unique_id)
+                        };
+                    }
+                    return;
+                }
+                return;
+            }
+            let (gx, gy) = guest_trade_origin();
+            if in_rect(ix, iy, gx, gy, TRADE_W, TRADE_H) {
+                return;
+            }
+        }
+
         // 2. 人物面板
         if self.show_character {
             let (dx, dy) = (CHAR_X, CHAR_Y);
@@ -1732,7 +1867,19 @@ impl App {
                     if in_rect(ix, iy, bx + cx, by + cy, 36, 32) {
                         let item = self.game.inventory.get(inventory_page_slot(page, i)).cloned();
                         if let Some(item) = item {
-                            if right || double {
+                            if right && self.game.trade_active && !double {
+                                if let Some(to) = self.game.first_free_trade_slot() {
+                                    if let Some(from) = self.game.inventory.iter()
+                                        .position(|v| v.unique_id == item.unique_id)
+                                    {
+                                        self.send(ClientMessage::DepositTradeItem {
+                                            from: from as i32, to: to as i32,
+                                        });
+                                    }
+                                } else {
+                                    self.push_hint("交易栏已满");
+                                }
+                            } else if right || double {
                                 self.use_or_equip_item(&item);
                             } else if left {
                                 self.game.selected_item = if self.game.selected_item == Some(item.unique_id) {
@@ -1895,7 +2042,11 @@ impl App {
                 }
             }
             if in_rect(ix, iy, CHAT_X + 166, bar_y + 1, 22, 13) {
-                self.push_hint("交易暂未开放");
+                if self.game.trade_active {
+                    self.push_hint("你正在交易中");
+                } else {
+                    self.send(ClientMessage::TradeRequest);
+                }
                 return;
             }
             if in_rect(ix, iy, CHAT_X + 574, bar_y + 1, 22, 13) {
@@ -2359,9 +2510,27 @@ impl App {
             _ => {
                 let mut rows = self.game.spawn_points.clone();
                 rows.sort_by_key(|s| (s.x, s.y));
-                rows.into_iter().map(|s| format!(
-                    "图{:<4} ({:>4},{:>4}) 怪{:<5} ×{:<3} 间隔{}ms",
-                    s.map_file, s.x, s.y, s.monster_id, s.count, s.interval)).collect()
+                rows.into_iter().map(|s| {
+                    // C# `RespawnInfo.RespawnTicks != 0`：按全局波次补刷，忽略分钟间隔；
+                    // 否则 Delay / RandomDelay 单位为分钟（0 随机=固定间隔）。
+                    let interval = if s.respawn_ticks > 0 {
+                        format!("波次{}", s.respawn_ticks)
+                    } else if s.random_delay > 0 {
+                        let lo = s.interval.saturating_sub(s.random_delay).max(1);
+                        let hi = s.interval.saturating_add(s.random_delay).max(1);
+                        format!("{lo}-{hi}分")
+                    } else {
+                        format!("{}分", s.interval.max(1))
+                    };
+                    let route = if s.route.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" 路线{}", s.route)
+                    };
+                    format!(
+                        "图{:<4} ({:>4},{:>4}) 怪{:<5} ×{:<3} 间隔{}{}",
+                        s.map_file, s.x, s.y, s.monster_id, s.count, interval, route)
+                }).collect()
             }
         }
     }
@@ -4183,6 +4352,60 @@ mod tests {
         app.game_click_btn((dx + 638 + 5) as f32, (dy + 432 + 5) as f32, 0, false);
         assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
                          Some(ConfirmAction::TeleportToNpc(0))));
+    }
+
+    #[test]
+    fn trade_dialogs_layout_and_click_interactions() {
+        let mut app = panel_app();
+        // 面板位置与 5x2 格布局（列优先 slot = 2*x + y）。
+        assert_eq!(trade_origin(), (298, 418));
+        assert_eq!(guest_trade_origin(), (522, 418));
+        assert_eq!(trade_cell_pos(0), (10, 39));
+        assert_eq!(trade_cell_pos(1), (10, 72));
+        assert_eq!(trade_cell_pos(2), (47, 39));
+        assert_eq!(trade_cell_pos(9), (158, 72));
+
+        app.game.begin_trade("对手".into());
+        app.game.name = "测试侠".into();
+        app.game.gold = 5000;
+        app.game.inventory = vec![
+            UserItemView {
+                unique_id: 11, item_index: 221, name: "木剑".into(), count: 1,
+                ..Default::default()
+            },
+        ];
+        let (dx, dy) = trade_origin();
+        let (gx, gy) = guest_trade_origin();
+        assert!(app.mouse_over_ui(dx + 10, dy + 10));
+        assert!(app.mouse_over_ui(gx + 10, gy + 10));
+        // 金币标签 → 打开交易金币输入框。
+        app.game_click_btn((dx + 35 + 5) as f32, (dy + 123 + 5) as f32, 0, false);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action),
+                         Some(InputAction::TradeGold)));
+        app.input_box = None;
+        app.focus = InputFocus::None;
+        // 选中背包物品，再点自己交易栏第 4 格（slot=3）放入；回包后本地移动物品。
+        app.game.selected_item = Some(11);
+        let (cx, cy) = trade_cell_pos(3);
+        app.game_click_btn((dx + cx + 5) as f32, (dy + cy + 5) as f32, 0, false);
+        app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 0, to: 3, success: true }));
+        assert_eq!(app.game.trade_item(3).map(|i| i.unique_id), Some(11));
+        assert!(app.game.inventory.is_empty());
+        // 确认按钮切换锁定状态。
+        app.game_click_btn((dx + 135 + 5) as f32, (dy + 120 + 5) as f32, 0, false);
+        assert!(app.game.trade_locked);
+        app.game_click_btn((dx + 135 + 5) as f32, (dy + 120 + 5) as f32, 0, false);
+        assert!(!app.game.trade_locked);
+        // 右键交易格取回物品（发 RetrieveTradeItem）。
+        app.game_click_btn((dx + cx + 5) as f32, (dy + cy + 5) as f32, 2, false);
+        // 关闭按钮取消并关闭本地交易窗口。
+        app.game_click_btn((dx + TRADE_W - 23 + 5) as f32, (dy + 3 + 5) as f32, 0, false);
+        assert!(!app.game.trade_active);
+        // 对方窗口仅展示，点击不触发交易变更。
+        app.game.begin_trade("对手".into());
+        app.game_click_btn((gx + 10 + 5) as f32, (gy + 39 + 5) as f32, 0, false);
+        assert!(app.game.trade_active);
+        app.game.end_trade();
     }
 
 }

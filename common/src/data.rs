@@ -83,6 +83,7 @@ pub struct MapInfoEntry {
 }
 
 /// MapInfo.txt 中的 RESPAWN(X,Y,怪物编号,数量,范围,间隔,随机间隔,朝向,刷怪编号)。
+/// 可选后缀：`ROUTE[巡逻路线]` / `SAVETIME` / `TICKS(n)`（对应 C# `RespawnInfo`）。
 #[derive(Clone, Debug, Default)]
 pub struct SpawnInfo {
     pub x: i32,
@@ -90,34 +91,116 @@ pub struct SpawnInfo {
     pub monster_id: i32,
     pub count: i32,
     pub spread: i32,
+    /// 刷完一轮后的补刷间隔（分钟；C# `RespawnInfo.Delay`）。
     pub interval: u32,
+    /// 间隔随机波动（分钟；C# `RespawnInfo.RandomDelay`，0 表示固定间隔）。
+    pub random_delay: u32,
     pub direction: u8,
     pub index: i32,
+    /// 巡逻路线名（C# `RespawnInfo.RoutePath`；对应 `Envir/Routes/<路线>.txt`）。
+    pub route: String,
+    /// 全局刷新波次间隔（C# `RespawnInfo.RespawnTicks`，0 表示按本点自己的间隔）。
+    pub respawn_ticks: u16,
+    /// 是否跨重启保存刷新计时（C# `RespawnInfo.SaveRespawnTime`）。
+    pub save_respawn_time: bool,
 }
 
 fn parse_spawn(raw: &str, serial: usize) -> Option<SpawnInfo> {
-    // 末尾可能带 ROUTE[...] / TICKS(n)，只取第一个非数字之前的参数。
-    let mut values = Vec::new();
+    // 前 9 个逗号字段是数字；第 9 个字段后可能带 `ROUTE[...]` / `SAVETIME` / `TICKS(n)` 后缀。
+    let mut values: Vec<i32> = Vec::new();
+    let mut suffix = String::new();
     for field in raw.split(',') {
-        let token = field.trim().split_whitespace().next().unwrap_or("");
-        match token.parse::<i32>() {
-            Ok(value) => values.push(value),
-            Err(_) => break,
+        let field = field.trim();
+        let mut parts = field.splitn(2, char::is_whitespace);
+        let head = parts.next().unwrap_or("");
+        match head.parse::<i32>() {
+            Ok(value) => {
+                values.push(value);
+                if let Some(tail) = parts.next() {
+                    suffix.push(' ');
+                    suffix.push_str(tail.trim());
+                }
+            }
+            Err(_) => {
+                suffix.push(' ');
+                suffix.push_str(field);
+            }
         }
     }
     if values.len() < 6 {
         return None;
     }
+    let route = suffix.find("ROUTE[")
+        .and_then(|start| {
+            let rest = &suffix[start + "ROUTE[".len()..];
+            rest.find(']').map(|end| rest[..end].trim().to_string())
+        })
+        .unwrap_or_default();
+    let respawn_ticks = suffix.find("TICKS(")
+        .and_then(|start| {
+            let rest = &suffix[start + "TICKS(".len()..];
+            rest.find(')').and_then(|end| rest[..end].trim().parse::<u16>().ok())
+        })
+        .unwrap_or(0);
+    let save_respawn_time = suffix.split_whitespace().any(|w| w == "SAVETIME");
     Some(SpawnInfo {
         x: values[0],
         y: values[1],
         monster_id: values[2],
-        count: values[3].clamp(1, 80),
-        spread: values[4].max(0).min(200),
+        count: values[3].clamp(0, 1000),
+        spread: values[4].clamp(0, 1000),
         interval: values[5].max(1) as u32,
-        direction: values.get(7).copied().unwrap_or(0).max(0).min(7) as u8,
+        random_delay: values.get(6).copied().unwrap_or(0).max(0) as u32,
+        direction: values.get(7).copied().unwrap_or(0).clamp(0, 7) as u8,
         index: values.get(8).copied().unwrap_or(serial as i32 + 1),
+        route,
+        respawn_ticks,
+        save_respawn_time,
     })
+}
+
+/// 巡逻路线上的一个点（C# `RouteInfo`）：地图坐标与到达后的停留毫秒数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoutePoint {
+    pub x: i32,
+    pub y: i32,
+    /// 到达该点后原地停留的时间（毫秒；C# `RouteInfo.Delay`，0 表示不停留）。
+    pub delay_ms: u32,
+}
+
+/// 解析路线文件单行 `x,y[,delay毫秒]`（C# `RouteInfo.FromText`；格式错误返回 None）。
+pub fn parse_route_line(line: &str) -> Option<RoutePoint> {
+    let line = line.trim().trim_start_matches('\u{feff}').trim();
+    if line.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split(',').filter(|s| !s.trim().is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let x = parts[0].trim().parse::<i32>().ok()?;
+    let y = parts[1].trim().parse::<i32>().ok()?;
+    let delay_ms = parts.get(2)
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0) as u32;
+    Some(RoutePoint { x, y, delay_ms })
+}
+
+/// 读取巡逻路线文件 `<routes_dir>/<route>.txt`（C# `MapRespawn.LoadRoutes`）。
+/// 路线名为空、文件不存在或读失败时返回空列表（不影响地图与其余刷怪点）。
+pub fn load_route(routes_dir: &Path, route: &str) -> Vec<RoutePoint> {
+    let route = route.trim();
+    if route.is_empty() {
+        return Vec::new();
+    }
+    let path = routes_dir.join(format!("{route}.txt"));
+    let Ok(raw) = fs::read(&path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let text = text.trim_start_matches('\u{feff}');
+    text.lines().filter_map(parse_route_line).collect()
 }
 
 fn light_value(name: &str) -> u8 {
@@ -176,10 +259,10 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
         if line.is_empty() || line.starts_with("//") || line.starts_with(';') {
             continue;
         }
-        if let Some(close) = line.find(']') {
-            if !line.starts_with('[') {
-                continue;
-            }
+        // 地图头一定是 `[文件名 标题] ...`；普通行（如带 `ROUTE[...]` 后缀的 RESPAWN）
+        // 即使含 `]` 也不能当头部吞掉。
+        if line.starts_with('[') {
+            let Some(close) = line.find(']') else { continue };
             let inside = line[1..close].trim();
             let mut words = inside.split_whitespace();
             let file = match words.next() {
@@ -1433,6 +1516,64 @@ mod tests {
         let bichuan = maps.iter().find(|m| m.file == "0").unwrap();
         assert!(!bichuan.spawns.is_empty(), "MapInfo.txt 应解析出 RESPAWN 刷怪点");
         assert!(bichuan.spawns.iter().all(|s| s.interval >= 1));
+        let all_spawns: Vec<&SpawnInfo> = maps.iter().flat_map(|m| m.spawns.iter()).collect();
+        assert!(all_spawns.iter().any(|s| s.count > 80), "Count 不应被旧上限 80 截断");
+        assert!(all_spawns.iter().any(|s| s.spread > 200), "Spread 不应被旧上限 200 截断");
+        assert!(bichuan.spawns.iter().any(|s| s.x == 331 && s.y == 215 && s.count == 0),
+            "Count=0 的刷怪点不应被抬成 1");
+        let guard_route = bichuan.spawns.iter()
+            .find(|s| s.route == "BichonWall/Guard-NorthEast")
+            .expect("ROUTE[...] 后缀应解析到 SpawnInfo.route");
+        assert_eq!((guard_route.x, guard_route.y), (353, 238));
+        assert_eq!(guard_route.index, 345);
+        assert_eq!(guard_route.direction, 0);
+        // 其余刷怪点的 random_delay 应解析自第 7 个字段（现有数据均为 0）。
+        assert!(bichuan.spawns.iter().all(|s| s.random_delay == 0));
+        assert!(!bichuan.spawns.iter().any(|s| s.save_respawn_time));
+    }
+
+    #[test]
+    fn parse_spawn_reads_random_delay_and_optional_suffix() {
+        let spawn = parse_spawn("350,200,29,5,25,15,3,4,12 TICKS(7) SAVETIME", 0).unwrap();
+        assert_eq!((spawn.x, spawn.y, spawn.monster_id), (350, 200, 29));
+        assert_eq!((spawn.count, spawn.spread), (5, 25));
+        assert_eq!((spawn.interval, spawn.random_delay), (15, 3));
+        assert_eq!((spawn.direction, spawn.index), (4, 12));
+        assert_eq!(spawn.respawn_ticks, 7);
+        assert!(spawn.save_respawn_time);
+        let route = parse_spawn("353,238,502,1,0,0,0,0,345 ROUTE[BichonWall/Guard-NorthEast]", 0).unwrap();
+        assert_eq!(route.route, "BichonWall/Guard-NorthEast");
+        assert_eq!((route.interval, route.random_delay, route.index), (1, 0, 345));
+    }
+
+    #[test]
+    fn loads_patrol_routes_from_crystal_routes_directory() {
+        // 路线文件格式：`x,y` 或 `x,y,停留毫秒`（C# RouteInfo.FromText）。
+        assert_eq!(parse_route_line("353,238"), Some(RoutePoint { x: 353, y: 238, delay_ms: 0 }));
+        assert_eq!(parse_route_line("266,190,300000"),
+            Some(RoutePoint { x: 266, y: 190, delay_ms: 300_000 }));
+        assert_eq!(parse_route_line("  10 , 20 , "), Some(RoutePoint { x: 10, y: 20, delay_ms: 0 }));
+        assert_eq!(parse_route_line("// 注释"), None);
+        assert_eq!(parse_route_line("abc,1"), None);
+        assert_eq!(parse_route_line(""), None);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let routes_dir = root.join("Envir").join("Routes");
+        let guard = load_route(&routes_dir, "BichonWall/Guard-NorthEast");
+        assert_eq!(guard, vec![
+            RoutePoint { x: 353, y: 238, delay_ms: 0 },
+            RoutePoint { x: 390, y: 201, delay_ms: 0 },
+            RoutePoint { x: 393, y: 204, delay_ms: 0 },
+            RoutePoint { x: 356, y: 241, delay_ms: 0 },
+        ]);
+        let archer = load_route(&routes_dir, "BichonWall/Archer-NorthEast");
+        assert_eq!(archer.len(), 5, "弓箭护卫路线应有 5 个点");
+        assert_eq!(archer[0], RoutePoint { x: 266, y: 190, delay_ms: 0 });
+        assert_eq!(archer[4], RoutePoint { x: 266, y: 190, delay_ms: 300_000 },
+            "路线点停留时间单位为毫秒，应原样保留");
+        assert!(load_route(&routes_dir, "NoSuch/Route").is_empty(), "缺失路线文件返回空列表");
+        assert!(load_route(&routes_dir, "").is_empty());
     }
 
     #[test]

@@ -122,6 +122,8 @@ impl Runtime {
             for session in guard.sessions.values() {
                 let _ = session.tx.send(ServerMessage::Disconnect { reason: 0 }.encode());
             }
+            // 停服前先落盘当前/已访问地图的 SAVETIME 刷怪进度（清空 worlds 就读不到了）。
+            guard.save_respawn_saves();
             guard.sessions.clear();
             guard.grid = None;
             guard.world = crate::state::GameWorld::default();
@@ -143,20 +145,38 @@ pub(crate) fn send(state: &SharedState, session_id: u64, message: ServerMessage)
 }
 
 fn broadcast_game(state: &SharedState, messages: Vec<ServerMessage>, except: Option<u64>) {
-    let payloads: Vec<Vec<u8>> = messages.iter().map(|m| m.encode()).collect();
-    if let Ok(guard) = state.lock() {
-        for session in guard.sessions.values() {
-            if session.stage != Stage::Game || Some(session.id) == except {
-                continue;
-            }
-            if guard.character_map(session.id).as_deref() != Some(guard.current_map.as_str()) {
-                continue;
-            }
-            for payload in &payloads {
-                let _ = session.tx.send(payload.clone());
-            }
-        }
+    if let Ok(mut guard) = state.lock() {
+        // 视野感知分派：实体进入包按 ±DataRange 裁剪并记入可见集合，移除包清理可见集合。
+        crate::world::broadcast_events(&mut guard, messages, except);
     }
+}
+
+/// 构造某会话对应角色的 `ObjectPlayer` 包（外观取当前装备），供视野同步复用。
+pub(crate) fn session_player_packet(
+    guard: &RuntimeState,
+    session_id: u64,
+) -> Option<rustcrystal_common::protocol::ObjectPlayerPacket> {
+    let session = guard.sessions.get(&session_id)?;
+    let account = session.account.as_ref()?;
+    let character = guard.accounts.get(account)?
+        .characters.iter().find(|c| Some(c.index) == session.char_index)?;
+    let (weapon, weapon_effect, armour, wing_effect) =
+        crate::items::character_looks(guard, character);
+    Some(rustcrystal_common::protocol::ObjectPlayerPacket {
+        object_id: session.object_id,
+        name: character.name.clone(),
+        class_id: character.class_id,
+        gender: character.gender,
+        level: character.level,
+        x: character.x,
+        y: character.y,
+        direction: character.direction,
+        hair: 0,
+        weapon,
+        weapon_effect,
+        armour,
+        wing_effect,
+    })
 }
 
 fn nonce() -> String {
@@ -206,6 +226,15 @@ fn serve_client(
             world_map_setup_sent: false,
             next_teleport_at: None,
             next_attack_at: None,
+            visible: std::collections::HashSet::new(),
+            world_ready: false,
+            allow_trade: true,
+            trade_invite: None,
+            trade_partner: None,
+            trade_items: vec![None; crate::state::TRADE_SLOTS],
+            trade_gold: 0,
+            trade_locked: false,
+            next_trade_at: None,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -277,6 +306,7 @@ fn serve_client(
                 pet_removals.push(ServerMessage::ObjectRemove { object_id: id });
             }
         }
+        crate::trade::on_disconnect(&mut guard, session_id);
         crate::social::on_disconnect(&mut guard, session_id);
         guard.sessions.remove(&session_id);
         guard.save();
@@ -500,6 +530,30 @@ fn handle(
         ClientMessage::Magic { spell, target_id, .. } => {
             crate::items::cast_magic(state, logs, session_id, spell, target_id);
         }
+        ClientMessage::DepositTradeItem { from, to } => {
+            crate::trade::deposit(state, logs, session_id, from, to);
+        }
+        ClientMessage::RetrieveTradeItem { from, to } => {
+            crate::trade::retrieve(state, logs, session_id, from, to);
+        }
+        ClientMessage::ChangeTrade { allow } => {
+            crate::trade::change_trade(state, session_id, allow);
+        }
+        ClientMessage::TradeRequest => {
+            crate::trade::request(state, logs, session_id);
+        }
+        ClientMessage::TradeReply { accept } => {
+            crate::trade::reply(state, logs, session_id, accept);
+        }
+        ClientMessage::TradeGold { amount } => {
+            crate::trade::gold(state, logs, session_id, amount);
+        }
+        ClientMessage::TradeConfirm { locked } => {
+            crate::trade::confirm(state, logs, session_id, locked);
+        }
+        ClientMessage::TradeCancel => {
+            crate::trade::cancel(state, logs, session_id);
+        }
         ClientMessage::Chat { message } => {
             if crate::social::chat_command(state, logs, session_id, &message) {
                 return;
@@ -606,6 +660,8 @@ fn enter_game(
             session.world_map_setup_sent = false;
             session.next_teleport_at = None;
             session.next_attack_at = None;
+            session.visible.clear();
+            session.world_ready = false;
         }
         (character, guard.sessions.get(&session_id).unwrap().object_id,
          guard.maps_dir.clone(), derived.max_experience, start_hp, start_mp)
@@ -717,47 +773,11 @@ fn enter_game(
         armour,
         wing_effect,
     });
-    broadcast_game(state, vec![my_packet.clone()], Some(session_id));
-    let others = {
-        let guard = state.lock().unwrap();
-        let ids: Vec<u64> = guard.sessions.values()
-            .filter(|s| s.id != session_id && s.stage == Stage::Game
-                && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
-            .map(|s| s.id).collect();
-        let result: Vec<ServerMessage> = ids.iter().filter_map(|id| {
-            let session = guard.sessions.get(id)?;
-            let account = session.account.as_ref()?;
-            let char = guard.accounts.get(account)?
-                .characters.iter().find(|c| Some(c.index) == session.char_index)?;
-            let (weapon, weapon_effect, armour, wing_effect) =
-                crate::items::character_looks(&guard, char);
-            Some(ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
-                object_id: session.object_id,
-                name: char.name.clone(),
-                class_id: char.class_id,
-                gender: char.gender,
-                level: char.level,
-                x: char.x,
-                y: char.y,
-                direction: char.direction,
-                hair: 0,
-                weapon,
-                weapon_effect,
-                armour,
-                wing_effect,
-            }))
-        }).collect();
-        result
-    };
-    if !others.is_empty() {
-        let payloads: Vec<Vec<u8>> = others.iter().map(|m| m.encode()).collect();
-        if let Ok(guard) = state.lock() {
-            if let Some(session) = guard.sessions.get(&session_id) {
-                for payload in payloads {
-                    let _ = session.tx.send(payload);
-                }
-            }
-        }
+    {
+        let mut guard = state.lock().unwrap();
+        guard.activate_world(&map_name);
+        // 通知同图玩家：新玩家进入视野（只发给 ±DataRange 内并在其可见集合登记）。
+        crate::world::broadcast_events(&mut guard, vec![my_packet.clone()], Some(session_id));
     }
     // 下发角色背包/装备/技能。
     crate::items::send_loadout(state, session_id);
@@ -765,35 +785,13 @@ fn enter_game(
         let mut guard = state.lock().unwrap();
         crate::mapinfo::maybe_send_world_setup(&mut guard, session_id, maps);
         crate::social::send_initial(&mut guard, session_id);
-    }
-
-    let world_packets: Vec<ServerMessage> = {
-        let guard = state.lock().unwrap();
-        guard.world.npcs.values()
-            .map(crate::world::npc_packet)
-            .chain(guard.world.monsters.values().map(crate::world::monster_packet))
-            .chain(guard.world.ground_items.values().map(|item| {
-                ServerMessage::ObjectItem(rustcrystal_common::protocol::ObjectItemPacket {
-                    object_id: item.object_id,
-                    name: item.name.clone(),
-                    name_colour: -1,
-                    x: item.x,
-                    y: item.y,
-                    image: item.image,
-                    grade: item.grade,
-                    from_monster: item.from_monster,
-                })
-            }))
-            .collect()
-    };
-    if !world_packets.is_empty() {
-        let payloads: Vec<Vec<u8>> = world_packets.iter().map(|m| m.encode()).collect();
-        if let Ok(guard) = state.lock() {
-            if let Some(session) = guard.sessions.get(&session_id) {
-                for payload in payloads {
-                    let _ = session.tx.send(payload);
-                }
-            }
+        // 视野同步（对应 C# `PlayerObject.GetObjects`）：只下发 ±DataRange 内的
+        // 怪物 / NPC / 地面掉落 / 其他玩家，不再整图下发上千只怪。
+        guard.activate_world(&map_name);
+        crate::world::sync_player_visibility(&mut guard, session_id);
+        // 握手包与首次视野同步已入队，此后世界 tick 才能向该会话下发实体更新。
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.world_ready = true;
         }
     }
     let world_counts = {
@@ -827,31 +825,38 @@ pub fn teleport_player(
     };
 
     let (old_map, object_id, account, index, player, player_name) = {
-        let guard = state.lock().unwrap();
-        let Some(session) = guard.sessions.get(&session_id) else { return false };
-        let Some(account_name) = session.account.clone() else { return false };
-        let Some(character) = guard.accounts.get(&account_name)
-            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == session.char_index))
-        else { return false };
-        let (weapon, weapon_effect, armour, wing_effect) =
-            crate::items::character_looks(&guard, character);
-        (character.map.clone(), session.object_id, account_name, session.char_index,
-         rustcrystal_common::protocol::ObjectPlayerPacket {
-             object_id: session.object_id,
-             name: character.name.clone(),
-             class_id: character.class_id,
-             gender: character.gender,
-             level: character.level,
-             x,
-             y,
-             direction: character.direction,
-             hair: 0,
-             weapon,
-             weapon_effect,
-             armour,
-             wing_effect,
-         },
-         character.name.clone())
+        let mut guard = state.lock().unwrap();
+        let values = {
+            let Some(session) = guard.sessions.get(&session_id) else { return false };
+            let Some(account_name) = session.account.clone() else { return false };
+            let Some(character) = guard.accounts.get(&account_name)
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == session.char_index))
+            else { return false };
+            let (weapon, weapon_effect, armour, wing_effect) =
+                crate::items::character_looks(&guard, character);
+            (character.map.clone(), session.object_id, account_name, session.char_index,
+             rustcrystal_common::protocol::ObjectPlayerPacket {
+                 object_id: session.object_id,
+                 name: character.name.clone(),
+                 class_id: character.class_id,
+                 gender: character.gender,
+                 level: character.level,
+                 x,
+                 y,
+                 direction: character.direction,
+                 hair: 0,
+                 weapon,
+                 weapon_effect,
+                 armour,
+                 wing_effect,
+             },
+             character.name.clone())
+        };
+        // 换图期间暂停世界 tick 的视野同步，等 MapChanged 与新图实体包全部入队后再恢复。
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.world_ready = false;
+        }
+        values
     };
 
     let (player_class, player_gender, player_level) = (player.class_id, player.gender, player.level);
@@ -865,7 +870,8 @@ pub fn teleport_player(
                     && guard.character_map(s.id).as_deref() == Some(old_map.as_str())
             }).map(|s| s.id).collect();
             for id in ids {
-                if let Some(session) = guard.sessions.get(&id) {
+                if let Some(session) = guard.sessions.get_mut(&id) {
+                    session.visible.remove(&object_id);
                     let _ = session.tx.send(remove.clone());
                 }
             }
@@ -889,6 +895,8 @@ pub fn teleport_player(
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_object_id = None;
             session.npc_page.clear();
+            // 客户端收到 MapChanged 会清空场景：同步清空本地可见集，下面按新坐标重新下发。
+            session.visible.clear();
         }
         crate::world::ensure_world(&mut guard, &map, &grid);
 
@@ -912,61 +920,18 @@ pub fn teleport_player(
         send_now(&mut guard, session_id, ServerMessage::UserLocation { x: tx, y: ty, direction });
         send_now(&mut guard, session_id, ServerMessage::ObjectPlayer(player));
 
-        let world_packets: Vec<ServerMessage> = guard.world.npcs.values()
-            .map(crate::world::npc_packet)
-            .chain(guard.world.monsters.values().map(crate::world::monster_packet))
-            .chain(guard.world.ground_items.values().map(|item| {
-                if item.is_gold {
-                    ServerMessage::ObjectGold {
-                        object_id: item.object_id, amount: item.gold_amount,
-                        x: item.x, y: item.y,
-                    }
-                } else {
-                    ServerMessage::ObjectItem(rustcrystal_common::protocol::ObjectItemPacket {
-                        object_id: item.object_id, name: item.name.clone(), name_colour: -1,
-                        x: item.x, y: item.y, image: item.image, grade: item.grade,
-                        from_monster: item.from_monster,
-                    })
-                }
-            }))
-            .collect();
-        for message in world_packets {
-            send_now(&mut guard, session_id, message);
+        // 视野同步：只下发新位置 ±DataRange 内的怪物 / NPC / 掉落 / 其他玩家。
+        crate::world::sync_player_visibility(&mut guard, session_id);
+        // 通知目标地图范围内其他玩家：自己换图后出现在他们视野（在原地图那边已发 ObjectRemove）。
+        let mine = session_player_packet(&guard, session_id).map(ServerMessage::ObjectPlayer);
+        if let Some(mine) = mine {
+            crate::world::broadcast_events(&mut guard, vec![mine], Some(session_id));
         }
-
-        let others: Vec<(u64, u32, String, u8, u16, u8, i32, i32, i16, i16, i16, u8)> = guard.sessions.values()
-            .filter(|s| s.id != session_id && s.stage == Stage::Game
-                && guard.character_map(s.id).as_deref() == Some(map.file.as_str()))
-            .filter_map(|s| {
-                let c = guard.accounts.get(s.account.as_ref()?)?
-                    .characters.iter().find(|c| Some(c.index) == s.char_index)?;
-                let (weapon, weapon_effect, armour, wing_effect) =
-                    crate::items::character_looks(&guard, c);
-                Some((s.id, s.object_id, c.name.clone(), c.gender, c.level, c.class_id,
-                      c.x, c.y, weapon, weapon_effect, armour, wing_effect))
-            }).collect();
-        let my_looks = guard.accounts.get(&account)
-            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-            .map(|c| crate::items::character_looks(&guard, c))
-            .unwrap_or((-1, 0, 0, 0));
-        for (sid, oid, name, gender, level, class_id, ox, oy,
-             weapon, weapon_effect, armour, wing_effect) in others {
-            send_now(&mut guard, session_id, ServerMessage::ObjectPlayer(
-                rustcrystal_common::protocol::ObjectPlayerPacket {
-                    object_id: oid, name, class_id, gender, level, x: ox, y: oy, direction: 0,
-                    hair: 0, weapon, weapon_effect, armour, wing_effect,
-                }
-            ));
-            let mine = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
-                object_id, name: player_name.clone(), class_id: player_class,
-                gender: player_gender, level: player_level, x: tx, y: ty, direction,
-                hair: 0, weapon: my_looks.0, weapon_effect: my_looks.1,
-                armour: my_looks.2, wing_effect: my_looks.3,
-            });
-            if let Some(session) = guard.sessions.get(&sid) {
-                let _ = session.tx.send(mine.encode());
-            }
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.world_ready = true;
         }
+        let _ = (player_name, player_class, player_gender, player_level);
+        let _ = (object_id, index, account);
         guard.save();
     }
     push_log(logs, format!("[地图] 玩家切换到 {}（{target}）({x}, {y})", map.title));
@@ -1043,17 +1008,17 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
         moved = true;
     }
     if moved {
-        let mut guard = state.lock().unwrap();
-        if let (Some(account), Some(index)) = (account, index) {
-            if let Some(c) = guard.accounts.get_mut(&account)
-                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
-                c.x = px;
-                c.y = py;
-                c.direction = direction;
+        {
+            let mut guard = state.lock().unwrap();
+            if let (Some(account), Some(index)) = (account, index) {
+                if let Some(c) = guard.accounts.get_mut(&account)
+                    .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
+                    c.x = px;
+                    c.y = py;
+                    c.direction = direction;
+                }
             }
         }
-    }
-    if moved {
         send(state, session_id, ServerMessage::UserLocation { x: px, y: py, direction });
         let message = if run {
             ServerMessage::ObjectRun { object_id, x: px, y: py, direction }
@@ -1061,6 +1026,14 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
             ServerMessage::ObjectWalk { object_id, x: px, y: py, direction }
         };
         broadcast_game(state, vec![message], Some(session_id));
+        // 走到新位置后按 ±DataRange 增量补发/移除视野内实体，并让同图其他玩家看见/移出自己。
+        if let Ok(mut guard) = state.lock() {
+            if let Some(map) = guard.character_map(session_id) {
+                guard.activate_world(&map);
+            }
+            crate::world::sync_player_visibility(&mut guard, session_id);
+            crate::world::sync_mover_visibility(&mut guard, session_id);
+        }
     }
 }
 
@@ -1071,6 +1044,7 @@ mod tests {
     use rustcrystal_common::protocol::decode_server;
     use std::collections::VecDeque;
     use std::path::PathBuf;
+    use crate::state::BAG_SLOTS;
 
     struct Peer {
         stream: TcpStream,
@@ -1127,6 +1101,40 @@ mod tests {
             }
         }
 
+        /// 丢弃服务端进图时整图下发的怪物包（完整刷怪后比奇省约 1900 只）：
+        /// 只滤掉 `ObjectMonster`，其余初始化/社交包按原顺序保留在缓冲队列里。
+        fn discard_world_monsters(&mut self) {
+            self.stream.set_nonblocking(true).unwrap();
+            let mut idle_rounds = 0;
+            loop {
+                let mut chunk = [0u8; 16384];
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        idle_rounds = 0;
+                        self.buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        idle_rounds += 1;
+                        if idle_rounds >= 12 { break; }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    Err(e) => panic!("读取服务端响应失败：{e}"),
+                }
+            }
+            self.stream.set_nonblocking(false).unwrap();
+            let frames = protocol::take_frames(&mut self.buffer).unwrap();
+            self.frames.extend(frames);
+            let queued: Vec<_> = self.frames.drain(..).collect();
+            for (id, body) in queued {
+                let keep = match decode_server(id, &body) {
+                    Ok(Some(ServerMessage::ObjectMonster(_))) => false,
+                    _ => true,
+                };
+                if keep { self.frames.push_back((id, body)); }
+            }
+        }
+
         /// 读取直到匹配指定包（含被 `recv` 过滤的社交/地图初始化包）。
         fn recv_where<F>(&mut self, mut pred: F) -> ServerMessage
         where F: FnMut(&ServerMessage) -> bool,
@@ -1150,6 +1158,31 @@ mod tests {
             }
             panic!("未在 1200 个包内收到期望响应");
         }
+    }
+
+    fn login_and_enter(port: u16, account: &str, name: &str, class_id: u8) -> (Peer, i32) {
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: account.to_string(), password: "123456".to_string(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: name.to_string(), gender: 0, class_id,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        assert!(matches!(peer.recv(), ServerMessage::MapInformation(_)));
+        (peer, index)
     }
 
     #[test]
@@ -1224,10 +1257,15 @@ mod tests {
         }
         assert!(x > 0 && y > 0, "出生点应当有效：({x}, {y})");
 
-        // 进图后应收到完整的怪物与 NPC 世界包（AI 也可能插入移动包）。
+        // 进图后只下发 ±DataRange（16 格）内的怪物与 NPC（C# `PlayerObject.GetObjects` 视野裁剪）。
         let expected_world = {
             let guard = state.lock().unwrap();
-            (guard.world.monsters.len(), guard.world.npcs.len())
+            let (px, py) = (x, y);
+            let in_range = |mx: i32, my: i32| (mx - px).abs() <= 16 && (my - py).abs() <= 16;
+            (
+                guard.world.monsters.values().filter(|m| in_range(m.x, m.y)).count(),
+                guard.world.npcs.values().filter(|n| in_range(n.x, n.y)).count(),
+            )
         };
         let (mut monster_count, mut npc_count) = (0, 0);
         let (mut equip_count, mut monster_hp_ok) = (0, false);
@@ -1240,6 +1278,13 @@ mod tests {
                 ServerMessage::ObjectNpc(_) => npc_count += 1,
                 ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. }
+                | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::ObjectHealth { .. }
+                | ServerMessage::Chat { .. }
                 | ServerMessage::NewItemInfo(_)
                 | ServerMessage::GainedItem(_)
                 | ServerMessage::NewMagic(_)
@@ -1346,6 +1391,9 @@ mod tests {
                 | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::ObjectDied { .. }
                 | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_)
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
@@ -1362,7 +1410,7 @@ mod tests {
 
         peer.send(ClientMessage::Chat { message: "你好，Rust".to_string() });
         let mut chatted = false;
-        for _ in 0..40 {
+        for _ in 0..300 {
             match peer.recv() {
                 ServerMessage::Chat { message, .. } => {
                     if message.contains("你好，Rust") {
@@ -1375,6 +1423,9 @@ mod tests {
                 | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::ObjectDied { .. }
                 | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_)
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
@@ -1521,6 +1572,8 @@ mod tests {
         assert!(gained >= 2, "新角色应有初始消耗品，实际 {gained}");
         assert!(magics >= 1, "新角色应学会初始技能，实际 {magics}");
         assert!(equips >= 1, "新角色应下发已穿戴的初始武器，实际 {equips}");
+        // 丢弃整图刷出的怪物包，避免后续断言被上千条 ObjectMonster 淹没。
+        peer.discard_world_monsters();
 
         // 清空怪物，避免 AI 包干扰后续断言。
         {
@@ -1675,7 +1728,14 @@ mod tests {
         // 把进图后排队的怪物/NPC 世界包读完，避免干扰后续技能断言。
         let (expected_monsters, expected_npcs) = {
             let guard = state.lock().unwrap();
-            (guard.world.monsters.len(), guard.world.npcs.len())
+            let (px, py) = guard.accounts.get("effectuser")
+                .and_then(|a| a.characters.iter().find(|c| c.index == index))
+                .map(|c| (c.x, c.y)).unwrap();
+            let in_range = |mx: i32, my: i32| (mx - px).abs() <= 16 && (my - py).abs() <= 16;
+            (
+                guard.world.monsters.values().filter(|m| in_range(m.x, m.y)).count(),
+                guard.world.npcs.values().filter(|n| in_range(n.x, n.y)).count(),
+            )
         };
         let (mut seen_monsters, mut seen_npcs) = (0usize, 0usize);
         for _ in 0..(expected_monsters + expected_npcs + 120) {
@@ -1683,6 +1743,10 @@ mod tests {
                 ServerMessage::ObjectMonster(_) => seen_monsters += 1,
                 ServerMessage::ObjectNpc(_) => seen_npcs += 1,
                 ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectHealth { .. }
+                | ServerMessage::Chat { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
@@ -1703,7 +1767,6 @@ mod tests {
             target.x = 300;
             target.y = 620;
             target.hp = target.max_hp;
-            target.respawn_at = None;
             target.buffs.clear();
             let tid = target.object_id;
             guard.world.monsters.insert(tid, target);
@@ -1906,6 +1969,8 @@ mod tests {
         };
         peer.send(ClientMessage::StartGame { index });
         assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        // 丢弃整图刷出的怪物包，避免 NPC 响应被上千条 ObjectMonster 淹没。
+        peer.discard_world_monsters();
 
         // 比奇省传送员（NPC #387）使用真实脚本文档：@main -> @safezone -> @safemengzhong。
         let npc_id = {
@@ -1966,6 +2031,168 @@ mod tests {
         let _ = std::fs::remove_file(&accounts);
     }
 
+    /// 视野裁剪（C# `Globals.DataRange`）：进图只下发 ±16 格内的怪物/NPC；
+    /// 角色移动到远处后，视野同步下线旧实体并补发新位置周围实体，可见集合与距离一致。
+    #[test]
+    fn data_range_visibility_sync_on_enter_and_move() {
+        use std::collections::HashSet;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-vision-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "visionuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "视觉测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        peer.recv_until(|m| matches!(m, ServerMessage::UserLocation { .. }));
+
+        let in_range = |x: i32, y: i32, cx: i32, cy: i32| {
+            (x - cx).abs() <= 16 && (y - cy).abs() <= 16
+        };
+        let (sid, px, py, expected_monsters, expected_npcs) = {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("visionuser")
+                .and_then(|a| a.characters.iter().find(|c| c.index == index)).unwrap();
+            let monsters: HashSet<u32> = guard.world.monsters.values()
+                .filter(|m| in_range(m.x, m.y, c.x, c.y)).map(|m| m.object_id).collect();
+            let npcs: HashSet<u32> = guard.world.npcs.values()
+                .filter(|n| in_range(n.x, n.y, c.x, c.y)).map(|n| n.object_id).collect();
+            let sid = guard.sessions.values()
+                .find(|s| s.stage == Stage::Game && s.account.as_deref() == Some("visionuser"))
+                .map(|s| s.id).unwrap();
+            (sid, c.x, c.y, monsters, npcs)
+        };
+        assert!(!expected_monsters.is_empty() && !expected_npcs.is_empty(),
+            "出生点 ±16 格内应有怪物与 NPC 才能验证视野裁剪");
+
+        let (mut got_monsters, mut got_npcs) = (HashSet::new(), HashSet::new());
+        for _ in 0..(expected_monsters.len() + expected_npcs.len() + 120) {
+            match peer.recv() {
+                ServerMessage::ObjectMonster(m) => { got_monsters.insert(m.object_id); }
+                ServerMessage::ObjectNpc(n) => { got_npcs.insert(n.object_id); }
+                ServerMessage::GainedItem(_) | ServerMessage::NewMagic(_)
+                | ServerMessage::NewItemInfo(_) | ServerMessage::EquipResult { .. }
+                | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
+                | ServerMessage::SwitchGroup { .. } | ServerMessage::WorldMapSetupInfo { .. }
+                | ServerMessage::GuildStatus(_) | ServerMessage::GuildNoticeChange { .. }
+                | ServerMessage::GuildMemberChange { .. } | ServerMessage::LoverUpdate { .. }
+                | ServerMessage::MentorUpdate { .. } | ServerMessage::GuildNameRequest
+                | ServerMessage::MailCost { .. } | ServerMessage::ReceiveMail { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
+                other => panic!("进图视野包异常：{other:?}"),
+            }
+            if got_monsters.len() >= expected_monsters.len()
+                && got_npcs.len() >= expected_npcs.len() { break; }
+        }
+        assert_eq!(got_monsters, expected_monsters, "进图只应下发 ±16 格内的怪物，不能整图下发");
+        assert_eq!(got_npcs, expected_npcs, "进图只应下发 ±16 格内的 NPC");
+
+        // 把角色移到一只视野外怪物的位置，触发视野同步。
+        let (old_visible, removed, added, expected_new_visible) = {
+            let mut guard = state.lock().unwrap();
+            let far = guard.world.monsters.values()
+                .find(|m| !in_range(m.x, m.y, px, py))
+                .map(|m| (m.x, m.y)).expect("地图上应有视野外的怪物");
+            let world_snapshot_ids = |guard: &RuntimeState, cx: i32, cy: i32| -> HashSet<u32> {
+                let mut ids = HashSet::new();
+                ids.extend(guard.world.monsters.values()
+                    .filter(|m| in_range(m.x, m.y, cx, cy)).map(|m| m.object_id));
+                ids.extend(guard.world.npcs.values()
+                    .filter(|n| in_range(n.x, n.y, cx, cy)).map(|n| n.object_id));
+                ids.extend(guard.world.ground_items.values()
+                    .filter(|i| in_range(i.x, i.y, cx, cy)).map(|i| i.object_id));
+                ids
+            };
+            let old_visible = guard.sessions.get(&sid).unwrap().visible.clone();
+            let new_visible = world_snapshot_ids(&guard, far.0, far.1);
+            let removed: HashSet<u32> = old_visible.difference(&new_visible).copied().collect();
+            let added: HashSet<u32> = new_visible.difference(&old_visible).copied().collect();
+            {
+                let c = guard.accounts.get_mut("visionuser").unwrap()
+                    .characters.iter_mut().find(|c| c.index == index).unwrap();
+                c.x = far.0;
+                c.y = far.1;
+            }
+            crate::world::sync_player_visibility(&mut guard, sid);
+            assert_eq!(guard.sessions.get(&sid).unwrap().visible, new_visible,
+                "同步后可见集合应等于新位置 ±16 格内的实体");
+            (old_visible, removed, added, new_visible)
+        };
+        assert!(!removed.is_empty(), "离开旧位置应有实体被移除");
+        assert!(!added.is_empty(), "到达新位置应有实体补发");
+        let (mut seen_removed, mut seen_added) = (HashSet::new(), HashSet::new());
+        for _ in 0..(removed.len() + added.len() + 80) {
+            match peer.recv() {
+                ServerMessage::ObjectRemove { object_id } => {
+                    assert!(removed.contains(&object_id), "不应移除视野内实体 {object_id}");
+                    assert!(!old_visible.contains(&object_id) || removed.contains(&object_id));
+                    seen_removed.insert(object_id);
+                }
+                ServerMessage::ObjectMonster(m) => {
+                    assert!(added.contains(&m.object_id), "不应补发视野外怪物 {}", m.object_id);
+                    seen_added.insert(m.object_id);
+                }
+                ServerMessage::ObjectNpc(n) => {
+                    assert!(added.contains(&n.object_id), "不应补发视野外 NPC {}", n.object_id);
+                    seen_added.insert(n.object_id);
+                }
+                ServerMessage::ObjectItem(i) => {
+                    assert!(added.contains(&i.object_id));
+                    seen_added.insert(i.object_id);
+                }
+                ServerMessage::ObjectGold { object_id, .. } => {
+                    assert!(added.contains(&object_id));
+                    seen_added.insert(object_id);
+                }
+                ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::DamageIndicator { .. }
+                | ServerMessage::ObjectHealth { .. } | ServerMessage::KeepAlive { .. }
+                | ServerMessage::Chat { .. } => {}
+                other => panic!("视野同步包异常：{other:?}"),
+            }
+            if seen_removed.len() >= removed.len() && seen_added.len() >= added.len() { break; }
+        }
+        assert_eq!(seen_removed, removed, "所有离开视野的实体都应收到 ObjectRemove");
+        assert_eq!(seen_added, added, "所有新进入视野的实体都应收到实体包");
+        let _ = expected_new_visible;
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
     #[test]
     fn social_and_bigmap_packets_end_to_end() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -2013,6 +2240,8 @@ mod tests {
             let mut guard = state.lock().unwrap();
             guard.world.monsters.clear();
         }
+        // 丢弃已入队的整图怪物包，保留进图的设置/社交初始化包。
+        peer.discard_world_monsters();
 
         // 进图下发的世界地图配置 / 空行会状态
         let setup = peer.recv_where(|m| matches!(m, ServerMessage::WorldMapSetupInfo { .. }));
@@ -2128,6 +2357,287 @@ mod tests {
         peer.send(ClientMessage::TeleportTo { x: target.0, y: target.1 });
         let loc = peer.recv_where(|m| matches!(m, ServerMessage::UserLocation { .. }));
         assert!(matches!(loc, ServerMessage::UserLocation { x, y, .. } if (x, y) == target));
+    }
+
+    #[test]
+    fn trade_flow_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-trade-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut a, a_index) = login_and_enter(port, "tradea", "交易甲", 0);
+        let (mut b, b_index) = login_and_enter(port, "tradeb", "交易乙", 0);
+        // 清空怪物，并把两人放到相邻可走格上互相面对（甲东向、乙西向）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            let (ax, ay) = {
+                let grid = guard.grid.as_ref().expect("地图网格应已加载");
+                let mut found = None;
+                'outer: for y in 0..grid.height as i32 {
+                    for x in 0..grid.width as i32 - 1 {
+                        if grid.is_walkable(x, y) && grid.is_walkable(x + 1, y) {
+                            found = Some((x, y));
+                            break 'outer;
+                        }
+                    }
+                }
+                found.expect("应存在相邻可走格")
+            };
+            for (acc, idx, x, dir) in [("tradea", a_index, ax, 2u8), ("tradeb", b_index, ax + 1, 6u8)] {
+                let character = guard.accounts.get_mut(acc)
+                    .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == idx))
+                    .expect("角色应存在");
+                character.map = "0".to_string();
+                character.x = x;
+                character.y = ay;
+                character.direction = dir;
+            }
+        }
+        a.discard_world_monsters();
+        b.discard_world_monsters();
+
+        let (a_inv, b_inv, a_gold, b_gold) = {
+            let guard = state.lock().unwrap();
+            let get = |acc: &str, idx: i32| guard.accounts.get(acc)
+                .and_then(|ac| ac.characters.iter().find(|c| c.index == idx))
+                .cloned().expect("角色应存在");
+            let ca = get("tradea", a_index);
+            let cb = get("tradeb", b_index);
+            (ca.inventory, cb.inventory, ca.gold, cb.gold)
+        };
+        assert!(a_inv.len() >= 2 && b_inv.len() >= 2, "初始背包应有至少两件物品");
+        let a_item0 = a_inv[0].unique_id;
+        let b_item1 = b_inv[1].unique_id;
+        let a_offer = a_inv[1].unique_id;
+
+        // 1. 甲发起交易、乙接受。
+        a.send(ClientMessage::TradeRequest);
+        let invite = b.recv_where(|m| matches!(m, ServerMessage::TradeRequest { .. }));
+        assert!(matches!(invite, ServerMessage::TradeRequest { ref name } if name == "交易甲"));
+        b.send(ClientMessage::TradeReply { accept: true });
+        let accepted_a = a.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        assert!(matches!(accepted_a, ServerMessage::TradeAccept { ref name } if name == "交易乙"));
+        let accepted_b = b.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        assert!(matches!(accepted_b, ServerMessage::TradeAccept { ref name } if name == "交易甲"));
+
+        // 2. 甲放入第 1 件物品再取回：双方收到对应回包/同步。
+        a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
+        let dep = a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
+        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 0, to: 0, success: true }));
+        let synced = b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+        match synced {
+            ServerMessage::TradeItem { trade_items } => {
+                assert_eq!(trade_items.len(), 10);
+                assert_eq!(trade_items[0].as_ref().map(|i| i.unique_id), Some(a_item0));
+            }
+            other => panic!("期望 TradeItem，收到 {other:?}"),
+        }
+        a.send(ClientMessage::RetrieveTradeItem { from: 0, to: 1 });
+        let ret = a.recv_where(|m| matches!(m, ServerMessage::RetrieveTradeItem { .. }));
+        assert!(matches!(ret, ServerMessage::RetrieveTradeItem { from: 0, to: 1, success: true }));
+        let synced = b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+        assert!(matches!(synced, ServerMessage::TradeItem { ref trade_items } if trade_items[0].is_none()));
+
+        // 3. 双方放入正式交易物品与金币。
+        a.send(ClientMessage::DepositTradeItem { from: 0, to: 2 });
+        let dep = a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
+        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 0, to: 2, success: true }));
+        b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+        b.send(ClientMessage::DepositTradeItem { from: 1, to: 1 });
+        let dep = b.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
+        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 1, to: 1, success: true }));
+        a.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+
+        a.send(ClientMessage::TradeGold { amount: 1000 });
+        let lose = a.recv_where(|m| matches!(m, ServerMessage::LoseGold { .. }));
+        assert!(matches!(lose, ServerMessage::LoseGold { gold: 1000 }));
+        let offer = b.recv_where(|m| matches!(m, ServerMessage::TradeGold { .. }));
+        assert!(matches!(offer, ServerMessage::TradeGold { amount: 1000 }));
+        b.send(ClientMessage::TradeGold { amount: 500 });
+        let lose = b.recv_where(|m| matches!(m, ServerMessage::LoseGold { .. }));
+        assert!(matches!(lose, ServerMessage::LoseGold { gold: 500 }));
+        let offer = a.recv_where(|m| matches!(m, ServerMessage::TradeGold { .. }));
+        assert!(matches!(offer, ServerMessage::TradeGold { amount: 500 }));
+
+        // 4. 甲锁定后，乙收到催确认提示；乙锁定后双方交换物品与金币。
+        a.send(ClientMessage::TradeConfirm { locked: true });
+        let wait = b.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(wait, ServerMessage::Chat { ref message, .. }
+            if message.contains("等待你确认")));
+        b.send(ClientMessage::TradeConfirm { locked: true });
+        let gained = a.recv_where(|m| matches!(m, ServerMessage::GainedItem(ref it) if it.unique_id == b_item1));
+        assert!(matches!(gained, ServerMessage::GainedItem(_)));
+        let gold = a.recv_where(|m| matches!(m, ServerMessage::GainGold { .. }));
+        assert!(matches!(gold, ServerMessage::GainGold { amount: 500, total }
+            if total == a_gold - 1000 + 500));
+        assert!(matches!(a.recv_where(|m| matches!(m, ServerMessage::TradeConfirm)), ServerMessage::TradeConfirm));
+        let gained = b.recv_where(|m| matches!(m, ServerMessage::GainedItem(ref it) if it.unique_id == a_offer));
+        assert!(matches!(gained, ServerMessage::GainedItem(_)));
+        let gold = b.recv_where(|m| matches!(m, ServerMessage::GainGold { .. }));
+        assert!(matches!(gold, ServerMessage::GainGold { amount: 1000, total }
+            if total == b_gold - 500 + 1000));
+        assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::TradeConfirm)), ServerMessage::TradeConfirm));
+        {
+            let guard = state.lock().unwrap();
+            let get = |acc: &str, idx: i32| guard.accounts.get(acc)
+                .and_then(|ac| ac.characters.iter().find(|c| c.index == idx))
+                .cloned().expect("角色应存在");
+            let ca = get("tradea", a_index);
+            let cb = get("tradeb", b_index);
+            assert!(ca.inventory.iter().any(|i| i.unique_id == b_item1), "甲应收到乙的物品");
+            assert!(!ca.inventory.iter().any(|i| i.unique_id == a_offer), "甲的物品应已交出");
+            assert!(cb.inventory.iter().any(|i| i.unique_id == a_offer), "乙应收到甲的物品");
+            assert_eq!(ca.gold, a_gold - 1000 + 500);
+            assert_eq!(cb.gold, b_gold - 500 + 1000);
+        }
+
+        // 清冷却后再次交易并取消：放入的物品应退回、双方收到 TradeCancel。
+        let reset_cooldown = || {
+            let mut guard = state.lock().unwrap();
+            for s in guard.sessions.values_mut() { s.next_trade_at = None; }
+        };
+        reset_cooldown();
+        a.send(ClientMessage::TradeRequest);
+        b.recv_where(|m| matches!(m, ServerMessage::TradeRequest { .. }));
+        b.send(ClientMessage::TradeReply { accept: true });
+        a.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        b.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        let returned_uid = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("tradea").unwrap().characters.iter()
+                .find(|c| c.index == a_index).unwrap().inventory[0].unique_id
+        };
+        a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
+        a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
+        b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+        a.send(ClientMessage::TradeCancel);
+        let ret = a.recv_where(|m| matches!(m, ServerMessage::RetrieveTradeItem { .. }));
+        assert!(matches!(ret, ServerMessage::RetrieveTradeItem { from: 0, success: true, .. }));
+        let cancel_a = a.recv_where(|m| matches!(m, ServerMessage::TradeCancel { .. }));
+        assert!(matches!(cancel_a, ServerMessage::TradeCancel { unlock: false }));
+        let cancel_b = b.recv_where(|m| matches!(m, ServerMessage::TradeCancel { .. }));
+        assert!(matches!(cancel_b, ServerMessage::TradeCancel { unlock: false }));
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("tradea").unwrap().characters.iter()
+                .find(|c| c.index == a_index).unwrap();
+            assert!(ca.inventory.iter().any(|i| i.unique_id == returned_uid), "取消后应退回物品");
+            assert!(guard.sessions.values().all(|s| s.trade_partner.is_none()));
+        }
+
+        // 5. 未面对对方时发起交易被拒。
+        reset_cooldown();
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(c) = guard.accounts.get_mut("tradea")
+                .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
+            {
+                c.direction = 0;
+            }
+        }
+        a.send(ClientMessage::TradeRequest);
+        let hint = a.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(hint, ServerMessage::Chat { ref message, .. }
+            if message.contains("请面向要交易的玩家")));
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(c) = guard.accounts.get_mut("tradea")
+                .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
+            {
+                c.direction = 2;
+            }
+        }
+
+        // 6. @allowtrade 切换后拒绝邀请方的交易；恢复后乙拒绝邀请也通知甲。
+        b.send(ClientMessage::Chat { message: "@allowtrade".into() });
+        let deny = b.recv_where(|m| matches!(m, ServerMessage::Chat { ref message, .. }
+            if message.contains("不再允许交易")));
+        assert!(matches!(deny, ServerMessage::Chat { .. }));
+        reset_cooldown();
+        a.send(ClientMessage::TradeRequest);
+        let blocked = a.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(blocked, ServerMessage::Chat { ref message, .. }
+            if message.contains("对方不允许交易")));
+        b.send(ClientMessage::Chat { message: "@allowtrade".into() });
+        b.recv_where(|m| matches!(m, ServerMessage::Chat { ref message, .. }
+            if message.contains("允许他人向你发起交易")));
+        reset_cooldown();
+        a.send(ClientMessage::TradeRequest);
+        b.recv_where(|m| matches!(m, ServerMessage::TradeRequest { .. }));
+        b.send(ClientMessage::TradeReply { accept: false });
+        let refused = a.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        assert!(matches!(refused, ServerMessage::Chat { ref message, .. }
+            if message.contains("拒绝了交易")));
+
+        // 7. 背包满时取消交易：物品通过系统邮件退回，不再塞回背包。
+        reset_cooldown();
+        a.send(ClientMessage::TradeRequest);
+        b.recv_where(|m| matches!(m, ServerMessage::TradeRequest { .. }));
+        b.send(ClientMessage::TradeReply { accept: true });
+        a.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        b.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
+        let mailed_item = {
+            let mut guard = state.lock().unwrap();
+            let mut items = Vec::new();
+            for _ in 0..BAG_SLOTS {
+                items.push(guard.make_item(658, 1).expect("应能生成金创药"));
+            }
+            let first = items[0].unique_id;
+            let character = guard.accounts.get_mut("tradea")
+                .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
+                .expect("角色应存在");
+            character.inventory = items;
+            first
+        };
+        a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
+        let dep = a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
+        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 0, to: 0, success: true }));
+        b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
+        {
+            let mut guard = state.lock().unwrap();
+            let extra = guard.make_item(658, 1).expect("应能生成金创药");
+            let character = guard.accounts.get_mut("tradea")
+                .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
+                .expect("角色应存在");
+            character.inventory.push(extra);
+            assert_eq!(character.inventory.len(), BAG_SLOTS as usize);
+        }
+        a.send(ClientMessage::TradeCancel);
+        let ret = a.recv_where(|m| matches!(m, ServerMessage::RetrieveTradeItem { .. }));
+        assert!(matches!(ret, ServerMessage::RetrieveTradeItem { from: 0, success: false, .. }),
+            "背包已满时不应把物品塞回背包");
+        assert!(matches!(a.recv_where(|m| matches!(m, ServerMessage::TradeCancel { .. })),
+                         ServerMessage::TradeCancel { unlock: false }));
+        assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::TradeCancel { .. })),
+                         ServerMessage::TradeCancel { unlock: false }));
+        {
+            let guard = state.lock().unwrap();
+            let account = guard.accounts.get("tradea").expect("账号应存在");
+            assert!(
+                account.mails.iter().any(|mail| mail.sender_name == "系统"
+                    && mail.items.iter().any(|it| it.unique_id == mailed_item)),
+                "背包已满时交易物品应通过系统邮件退回"
+            );
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
     }
 
 }

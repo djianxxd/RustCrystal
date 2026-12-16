@@ -579,6 +579,20 @@ pub fn chat_command(
     message: &str,
 ) -> bool {
     let command = message.trim();
+    if command.eq_ignore_ascii_case("@allowtrade") {
+        let mut guard = state.lock().unwrap();
+        let Some(allow) = guard.sessions.get(&session_id).map(|s| !s.allow_trade) else {
+            return true;
+        };
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.allow_trade = allow;
+        }
+        let text = if allow { "你现在允许他人向你发起交易" } else { "你现在不再允许交易" };
+        system(&guard, session_id, text);
+        let name = session_name(&guard, session_id).unwrap_or_default();
+        push_log(logs, format!("[交易] {name} 切换允许交易：{allow}"));
+        return true;
+    }
     if !command.eq_ignore_ascii_case("@createguild") {
         return false;
     }

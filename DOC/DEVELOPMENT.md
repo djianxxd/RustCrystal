@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 78 项测试全部通过（client 51、common 21、server 6）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 105 项测试全部通过（client 66、common 28、server 11）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -113,3 +113,71 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - ③ 数据窗口：按 `D` 打开纵切扩展「服务端下发数据」窗口，三个页签（怪物定义/物品定义/刷怪点）列出名称、等级、血量、攻防、坐标等，支持翻页，Escape 逐层关闭，帮助页补充快捷键说明。
 - ④ 怪物名/外观：`ObjectMonster` 实体包到达时按名字查 `monster_data`，用下发定义覆盖 image 并记录 level，名字旁显示 `LvN`（守卫保持天蓝色纯名字）；定义晚到时 `GameData` 分支按名字回填已缓存怪物，保证第一波也自愈。
 - 测试：`monster_entity_picks_up_server_definition_image_and_level`（定义先到/后到两条路径）、`item_tooltip_shows_server_definition_stats`、`gamedata_window_tabs_and_paging_use_downloaded_tables`。全量 99 项通过（client 60 / common 28 / server 11），release 更新 dist。
+
+## 技能施法表现与魔法特效（阶段 24）
+- 背景：客户端此前把 `S.MagicCast` / `S.ObjectMagic` 直接忽略，释放技能时既没有施法动作也没有任何魔法光效；C# 客户端在 `PlayerObject` 的 `MirAction.Spell` 分支按技能注册 `Magic`/`Magic2`/`Magic3` 图库的 `Effect`。
+- 客户端 `client/src/main.rs`：
+  - `spell_cast_effects(spell, direction)` 逐条移植 C# `PlayerObject.cs` 施法分支：`SpellCastFx { lib, base, count, duration_ms, delay_ms, anchor }`；`anchor` 区分跟随施法者的 `Effect(..., owner)` 与固定在地图格的 `Effect(..., CurrentLocation)`；方向相关技能按 `direction` 偏移起始帧（`Haste/BladeAvalanche/SlashingBurst/CounterAttack/CrescentSlash/HeavenlySword/PoisonSword`）；`Frame.Count * FrameInterval` 统一取玩家施法帧 6×100ms=600ms，原文写死的时长（300/500/800/1000/1100/1200/1500/1600/1800/2000/2400ms）按原值；`SlashingBurst` 带 300ms 延迟，`CounterAttack`/`Fury`/`ImmortalSkin` 为两条特效。
+  - `spell_cast_sounds(spell, gender)` 还原 `20000 + Spell*10` 音效编号，含性别偏移（`LionRoar/BattleCry/CrescentSlash/FlashDash` +0/+1）、`CounterAttack` +5、`FireBounce/MeteorShower` 借用 `GreatFireBall`（20340），以及原版无声效的 `ThunderBolt/FlameDisruptor/PoisonShot/Reincarnation`；音效编号经 `audio.rs` 既有 `>20000 → M{group}-{n}` 回退解析到 `Sound/M31-0.wav` 等文件。
+  - `GameState.spell_effects: Vec<SpellFx>` + `pending_cast_dedupe`：`MagicCast`（自己）与 `ObjectMagic`（所有人，含自己）都会触发施法；`MagicCast` 先记下 `(object_id, spell)` 待配对标记，紧随其后的同一次 `ObjectMagic` 消耗该标记并跳过（只跳过一包，不设时间窗，连续施法不受影响），避免双份特效/音效。施法同时把目标切成 `ACT_SPELL`（自己写 `self_anim`、他人/怪物写 `action/action_at`）并更新朝向与坐标。
+  - `SpellFx::current_frame` 按 C# `Effect` 的 `Duration / Count` 切帧，延迟期间返回 `None`；`tick_animation_at` 清理到期特效；`snapshot_world_entities` 把生效特效按施法者当前格（跟随）或生成时地图格输出为 `WorldMarker::SpellEffect`，`draw_world_entity` 用 Add 混合绘制（C# `Effect.Blend` 默认 true）。
+- 发布：`scripts/build-dist.ps1` 的 UI 图库列表加入 `Magic.Lib`、`Magic2.Lib`、`Magic3.Lib`，`dist/client/Data` 已同步这三份图库。
+- 测试：`spell_cast_effect_table_follows_crystal_player_object`（方向偏移/地图格/延迟/双特效/未知技能）、`spell_cast_sound_table_follows_crystal`（性别偏移、+5、借用、无声技能）、`spell_fx_frame_timing_and_expiry`、`self_magic_cast_plays_spell_action_and_dedupes_object_magic`、`other_player_object_magic_plays_cast_action_and_follows_caster`、`magic_libraries_cover_spell_cast_frames`（用真实 `Magic/Magic2/Magic3.Lib` 校验所有关键起始帧+帧数落在范围内且非空帧）。全量 105 项通过（client 66 / common 28 / server 11），release 更新 dist。
+- 未覆盖：施法后的常驻状态光效（MagicShield 3890、ElementalBarrier 1890、EnergyShield 等重复播放特效）、投掷物 `Missile` 飞行轨迹与 `S.ObjectSpell` 地面持续法术（火墙/毒云/陷阱）尚未接入。
+
+
+## 怪物刷怪与补刷重写（阶段 25）
+- 背景：旧实现按单只怪物「死亡后 `respawn_at` 秒级计时 + 复用同一 object_id」复活，且受 180 只/图上限与近点重分配限制，`RESPAWN` 的随机间隔/ROUTE/TICKS 未解析，跨图 AI 会把别图同坐标玩家当目标。
+- 数据解析（`common/src/data.rs`）：`SpawnInfo` 补 `random_delay`（第 7 字段）、`route`（`ROUTE[...]`）、`respawn_ticks`（`TICKS(n)`）、`save_respawn_time`（`SAVETIME`）；`count` 钳制由 1..80 改为 0..1000（Count=0 保留为不刷），`spread` 上限由 200 放宽到 1000。顺带修复 `parse_map_info` 把所有含 `]` 的普通行当非地图头 `continue` 吞掉的 bug——带 `ROUTE[...]` 的 24 个刷怪点（守卫/巡逻怪）此前整行丢失。协议 `SpawnPointView` 增加 `random_delay`，客户端数据窗口间隔按「分」显示（含 `lo-hi` 波动）。
+- 服务端刷怪（`server/src/world.rs` + `state.rs`）：
+  - `GameWorld` 新增 `built` 与 `respawns: Vec<RespawnPoint>`（`spawn/alive/next_at/error_count`，对应 C# `MapRespawn`）；`Monster` 用 `spawn_slot: Option<usize>` 取代 `respawn_at`，新增 `wake_at`（出生 2 秒行动保护，C# `MonsterObject.Spawned` 的 `ActionTime = now + 2000`）。
+  - `ensure_world`：怪物定义缺失的 RESPAWN 点跳过（同 C# `Map.Load`）；其余点按 `Count` 首次全量生成（去掉 `monster_cap=180` 与近点优先重分配），只统计有效点；落点在 `[x±spread]×[y±spread]` 内用随机采样+蓄水池抽样均匀选可走格并优先避让已占格（占满时退回任意可走格，同 C# 不查占格），朝向随机 0..7（C# `MonsterObject` 构造），首轮后按 `Delay ± RandomDelay` 分钟排下一轮。
+  - `process_respawns`：每点到点只补足 `Count - alive`；补刷新怪用新 `object_id`、满血、带 `ObjectMonster` 广播，然后按 `roll_respawn_delay`（`max(1, Delay-RandomDelay+rand(0..2*RandomDelay))` 分钟）排下一轮；补不出怪则 1 分钟后重试并累计 `error_count`，连续 6 次写 `[刷怪]` 警告日志。
+  - 死亡路径统一走 `remove_monster`（移出 `world.monsters` + 归还 `alive` 名额）：近战/远程/中毒/召唤兽击杀/技能 `damage_monster` 全部改为立即下榜再广播 `ObjectDied`/`ObjectRemove`/掉落，修复经验为 0 的怪杀不死 bug；技能 `damage_monster` 非致死不再返回经验。
+  - AI 修复与性能：`active_maps()` 只返回有在线玩家的地图（C# 无玩家地图短路），buff 到期在 `tick()` 全局做一次；`tick_active` 的玩家列表按当前活动地图过滤（修跨图同坐标误索敌）；距离最近玩家超过 `max(view,16)+4` 的怪物不做空闲巡逻；新刷怪 2 秒内不移动不攻击。
+- 客户端（`client/src/main.rs`、`ui.rs`）：`snapshot_world_entities` 对镜头 ±24 格外的怪物跳过动作/图库取帧（全图 1900+ 怪时避免每帧全量解帧）；刷怪点数据窗口间隔文案改为分钟。
+- 测试：新增 `full_respawn_spawns_exact_counts_within_spread_without_stacking`（0 图全量 1922 只、逐只校验归属点 spread/可走格/不叠格/出生保护/补刷时间在分钟量级）、`respawn_wave_refills_dead_monsters_with_new_object_id`（0110 图：死亡即移除归还名额、未到点不刷、到点新 id 补满并广播）、`respawn_delay_is_minutes_with_random_jitter`、`active_maps_only_contains_maps_with_players`、`parse_spawn_reads_random_delay_and_optional_suffix` 及数据解析断言；`net.rs` 三个端到端测试加入 `Peer::discard_world_monsters()` 过滤整图 1900+ 怪物包。全量 110 项通过（client 66 / common 29 / server 15），release 重建 server/client 并更新 `dist`。
+- 未覆盖：`ROUTE[...]` 巡逻路线行走、`TICKS(n)` 全局波次与 `SAVETIME` 跨重启保存（当前数据未使用）、进图按 `Globals.DataRange` 视野裁剪/移除对象（仍整图下发）、刷怪点 `MonsterRarity` 稀有度与 `SpawnMultiplier` 配置。
+
+
+## 巡逻路线行走与 TICKS 波次（阶段 26）
+- 背景：阶段 25 已把 `ROUTE[...]`、`TICKS(n)` 解析进 `SpawnInfo` 并完成全量刷怪/逐点计时补刷，但路线行走与全局波次尚未接入（`ROUTE` 怪按普通怪随机闲逛、`TICKS` 点仍按分钟间隔）。
+- 路线数据（`common/src/data.rs`）：新增 `RoutePoint { x, y, delay_ms }`、`parse_route_line`（`x,y[,停留毫秒]`，按 C# `RouteInfo.FromText` 容错）与 `load_route(routes_dir, route)`（读 `<root>/Envir/Routes/<路线>.txt`，缺失/读失败返回空列表，不影响地图与其它刷怪点）。
+- 路线行走（`server/src/world.rs`、`state.rs`）：
+  - `RespawnPoint.route` 在 `ensure_world` 时加载；`Monster` 新增 `route / route_point / route_waiting / roam_at`（对应 C# `Route / RoutePoint / Waiting / RoamTime`），`build_monster` 复制路线并把 `route_point/route_waiting/roam_at` 复位。
+  - 带路线守卫/弓箭护卫按 C# `CanMove = Route.Count > 0 && ...` 放行：`move_speed_ms` 仅在 `is_guard_ai && route.is_empty()` 时为 0，否则取数据库速度；无路线守卫仍固定不动。带路线怪不再走随机闲逛。
+  - `process_route` 对应 C# `ProcessRoute + MoveTo`：无目标时每 500ms 尝试一次（受数据库移动速度节流）；到达当前路线点且 `delay_ms > 0` 时等待 `1000ms + delay_ms`（`RoamDelay + Delay`）再推进，否则推进到下一点（末尾回绕 0）；朝目标点按 8 方向走一格（新增 `dir8_from_point` 对应 C# `DirectionFromPoint`），正向不可走/被占时按随机奇偶交替顺/逆时针尝试相邻方向；移动广播 `ObjectWalk` 并更新 `last_move`。`tick_active` 快照增 `has_route / roam_at`，无目标分支优先走路线。
+- 波次刷怪（`server/src/state.rs`、`world.rs`）：
+  - 新增 `RespawnTimer` / `RespawnTickOption`（对应 C# `RespawnTimer`）：默认 `base_spawn_rate = 20` 分钟、`OPTION 0 1.0`；`load(root)` 读 `Envir/SpawnTick.txt`（`BASERATE=n`，0 按 1；`OPTION 玩家数 倍率`；坏行跳过；只有 BASERATE 保留默认选项；缺失静默用默认值）。`process(now, player_count)` 按在线 Game 阶段玩家数取满足条件的最小倍率算间隔，到点 `current_tick_counter += 1`。
+  - `RespawnPoint` 增 `next_tick`（C# `NextSpawnTick`）。`process_respawns` 判定：`respawn_ticks != 0` 用 `current_tick_counter >= next_tick`，否则仍用 `next_at`；成功时 TICKS 点推进 `next_tick = current + n`（`advance_tick` 做 >long.MaxValue 折返），普通点照旧分钟计时；失败 1 分钟后重试，ErrorCount 按 C# 规则到 6 时写一次日志（TICKS 点失败不推进 next_tick，下次立即重试）。
+  - `ensure_world` 首轮补满后为 TICKS 点排 `next_tick = current + n`；`tick()` 在检查活动地图前先推进全局 `RespawnTimer`（无玩家时也走时钟，与 C# Envir 主循环一致）。`main.rs` 加载数据时重读 `SpawnTick.txt` 与 `routes_dir`。
+- 协议与客户端：`SpawnPointView` 增加 `respawn_ticks: u16` 与 `route: String`（服务端 `gamedata.rs` 透传）；客户端刷怪点数据窗口显示「波次N」与「路线<名称>」。
+- 发布脚本：`scripts/build-dist.ps1` 复制 `Envir/Routes` 与 `Envir/SpawnTick.txt` 到 `dist/server/Envir`；本地 `dist/server/Envir/Routes` 已同步。
+- 测试：common 新增 `loads_patrol_routes_from_crystal_routes_directory`；server 新增 `patrol_routes_are_loaded_onto_spawned_monsters`、`route_walker_moves_between_points_and_honors_point_delay`（停留 1000+3000ms、前进/折返、move_ready 节流）、`dir8_from_point_matches_csharp_direction_from_point`、`world_tick_moves_patrol_route_monsters`、`respawn_timer_parses_spawn_tick_config_and_ticks_by_player_count`、`ticks_spawn_points_refill_on_global_wave_counter`、`world_tick_advances_respawn_timer_without_active_maps`；`dist_server_has_maps_and_spawns_monsters` 追加校验 dist 自带 Routes 并加载全部 12 个 ROUTE 点；`town_guards_use_database_ai_and_are_neutral` 改为无路线守卫固定/带路线守卫可动；client 新增 `gamedata_spawn_rows_show_wave_ticks_and_patrol_route`。全量 119 项通过（client 67 / common 30 / server 22），release 重建并更新 `dist`。
+- 未覆盖：`SAVETIME` 跨重启保存刷怪进度、进图按 `Globals.DataRange` 视野裁剪/移除对象（仍整图下发）、刷怪点 `MonsterRarity` 稀有度与 `SpawnMultiplier` 配置。
+
+
+## SAVETIME、视野裁剪、怪物稀有度与 SpawnMultiplier（阶段 27）
+- 背景：阶段 26 结束后仍有四项与 C# 的差距：`SAVETIME` 刷怪进度未跨重启保存；进图/换图整图下发 1900+ 怪物包未按 `DataRange` 裁剪；怪物稀有度（`MonsterRarity.ini`）与 `SpawnMultiplier` 未生效。
+- SAVETIME（`server/src/state.rs`、`world.rs`）：
+  - 新增 `RespawnSaveEntry { next_tick, spawned }`、`load_respawn_saves` / `save_respawn_saves`，存档为 `Configs/RespawnSaves.txt`（`地图文件<TAB>刷怪编号<TAB>next_tick<TAB>spawned`，只收 `SAVETIME && TICKS != 0` 的点）。保存时与旧文件合并（保留未访问地图条目），无变化不重写，避免读写放大与测试污染。
+  - `ensure_world` 对带存档的点恢复 `next_tick`：`spawned=true`（存档时满员）立即按目标数补满，`false` 不刷、等波次计数器达到 `next_tick` 由 `process_respawns` 补满；无存档点行为不变。`RuntimeState::save()` 与 `Runtime::stop()`（清空 `worlds` 前）落盘；`main.rs` 重载数据时刷新 `respawn_saves_path` / `respawn_saves`。
+- 怪物稀有度与倍率（`server/src/rarity.rs` + `state/world/items`）：
+  - `MonsterRarity::load(root)` 读 `Configs/MonsterRarity.ini`（`[General] Enabled` 与三项概率，`[Uncommon]/[Rare]/[Elite]` 的 HP/Defense/Damage/Exp/Gold 倍率与 ItemDrop/GoldDrop 百分比；缺失/非法值回退 C# 默认 3% / 0.75% / 0.1%）。`roll_with` 按万分比阈值先判精英再稀有再罕见；`scaled_monster` 按 `ApplyMonsterTypeBonuses` 缩放 HP/防御/攻击/经验；`name_colour` 对应 LightGreen/DeepSkyBlue/Gold。
+  - 刷怪时逐只掷稀有度（C# `MapRespawn.Spawn`），`Monster` 新增 `rarity: u8`，`monster_packet` 写入协议已有 `rarity` 字段与稀有名字颜色（守卫保持 SkyBlue）。掉落 `roll_drops` 增加 `rarity` 参数：命中率按 `(100+bonus)%` 放大（金币用 GoldDrop、物品用 ItemDrop），金币数量再乘 GoldMultiplier；近战/远程/中毒/召唤兽/技能击杀路径都传怪物 rarity。
+  - `load_spawn_multiplier(root)` 读 `Setup.ini [Game] SpawnMultiplier`（四舍五入取偶、至少 1），`RuntimeState.spawn_multiplier` 作用于 `ensure_world`、`process_respawns` 的目标数量与 SAVETIME 的满员判定。
+  - 客户端 `MonsterView` / `WorldMarker::Monster` 保存 `rarity`，名字颜色按稀有度绘制（浅绿/深天蓝/金色），`MonsterView` 仅在实体包与定义包中取 `m.rarity`。
+- 视野裁剪（`server/src/world.rs`、`net.rs`、`items.rs`、`state.rs`）：
+  - `DATA_RANGE = 16`（C# `Globals.DataRange`，方形判定）与 `Session.visible: HashSet<u32>`。新增 `broadcast_events`（`broadcast_locked` / `broadcast_game` / 物品与技能广播统一投递）：`ObjectMonster`/`ObjectNpc`/`ObjectItem`/`ObjectGold`/`ObjectPlayer` 只发给事件坐标 ±16 格内同图玩家并登记可见；`ObjectRemove` 发给可见集合包含该 id 的玩家（以及同图玩家）并清理可见；其它事件包沿用同图广播。
+  - `sync_player_visibility` 按玩家当前坐标对比 `visible`：新进入范围的怪物/NPC/掉落/其他玩家下发实体包，离开范围的下发 `ObjectRemove`（进图/换图/玩家移动/`tick_active` 末尾每 250ms 调用）；`sync_mover_visibility` 在玩家移动后增量给同图其他玩家下发/移除该玩家的 `ObjectPlayer`。`enter_game`/`teleport_player` 不再整图下发，改调 `sync_player_visibility`（传送先清空 `visible`）；`move_player` 先回 `UserLocation` 再同步，避免大量实体包排在地图移动回包前；`items.rs` 三处手写同图广播循环改用 `broadcast_locked`。`Session.world_ready` 在进图/换图握手与首次视野同步入队前为 `false`，此期间 `tick_active` 的玩家/视野同步与 `broadcast_events`/`sync_mover_visibility` 均跳过该会话，消除世界 tick 并发抢先下发实体包导致握手包乱序（`StartGame`→`MapInformation`→`UserInformation`→`UserLocation` 顺序稳定）。
+- 测试：server 新增 `spawn_multiplier_scales_respawn_counts`、`save_time_restores_respawn_progress_across_restarts`、`non_savetime_spawn_points_ignore_saved_progress`、rarity 模块 3 项（ini 解析默认值、万分比阈值、属性缩放与名字颜色）、net 新增 `data_range_visibility_sync_on_enter_and_move`（进图仅收到 ±16 格怪物/NPC、移远后旧实体 `ObjectRemove` + 新位置实体补发、集合一致）；`full_respawn_spawns_exact_counts_within_spread_without_stacking` 追加逐只稀有度属性/协议校验；`town_guards_use_database_ai_and_are_neutral` 血量断言改按稀有度倍率；`login_select_enter_game_flow` / `special_effects_flow` 的进图期望改为 ±16 格内数量并允许视野同步噪声包；client 在怪物定义测试中断言 `rarity` 保存。全量 126 项通过（client 67 / common 30 / server 29），release 重建并更新 `dist`。
+- 未覆盖：非实体事件包仍同图广播（未按可见集合裁剪）；`SAVETIME` 当前仅文本存档（未做启动时清理过期条目）；`TICKS`/`SAVETIME` 在当前数据中无配置点。
+
+
+## 玩家交易（阶段 28）
+- 背景：C# `PlayerObject` 交易逻辑（`#region Trading`）与客户端 `TradeDialog`/`GuestTradeDialog` 在本项目中完全缺失，聊天栏交易按钮仍是「暂未开放」占位。
+- 协议（`common/src/protocol.rs`）：新增 `C.DepositTradeItem(30)` / `C.RetrieveTradeItem(31)` / `C.ChangeTrade(46)` / `C.TradeRequest(96)` / `C.TradeReply(97)` / `C.TradeGold(98)` / `C.TradeConfirm(99)` / `C.TradeCancel(100)`，以及 `S.DepositTradeItem(50)` / `S.RetrieveTradeItem(51)` / `S.LoseGold(68)` / `S.TradeRequest(192)` / `S.TradeAccept(193)` / `S.TradeGold(194)` / `S.TradeItem(195)` / `S.TradeConfirm(196)` / `S.TradeCancel(197)`；`TradeItem` 为 `count` + 每项 `bool exists` + `UserItemView`；新增 `trade_packets_roundtrip` 覆盖包号顺序与字段回环。
+- 服务端（新建 `server/src/trade.rs`，`state.rs` 加 `TRADE_SLOTS=10` 与 `Session` 交易字段，`net.rs` 分发 8 个客户端包并在断开时 `trade::on_disconnect`）：`request` 校验 2 秒冷却、面向 1 格与互相面对、对方无待处理邀请/允许交易/未在交易中；`reply` 拒绝通知邀请者、接受后互设伙伴并互发 `TradeAccept`；`deposit`/`retrieve` 移动背包与交易栏物品、解锁双方、回结果包并同步对方 `TradeItem`、刷新 `CharacterStats` 并落盘；`gold` 校验余额后扣金币、`LoseGold` 给自己、`TradeGold` 累计给对方；`confirm` 在双方锁定后校验同图/DataRange/面对、背包空位与金币溢出，成功交换物品金币并发送 `GainedItem`/`GainGold`/「交易成功」/`TradeConfirm`；`cancel` 归还物品与金币（背包满走系统邮件 `MailRecord` 并回 `RetrieveTradeItem{success:false}`），结算前用 `unlock=true` 仅解锁；`@allowtrade` 聊天命令接入 `social::chat_command` 切换 `allow_trade`。
+- 客户端（`client/src/main.rs`、`client/src/ui.rs`）：`GameState` 新增交易字段与 `begin_trade/end_trade/trade_item/guest_item/first_free_trade_slot`；`handle_event` 处理全部 9 个服务端交易包；`ConfirmAction::TradeInvite` 接 Yes/No、`InputAction::TradeGold` 解析数量；聊天栏交易按钮发 `C.TradeRequest`；绘制 `Prguse/389` 与 `Prguse/390`（204×152，5×2 列优先格 `trade_cell_pos`），确认按钮切换锁定、关闭按钮与 `Esc` 取消、金币标签输入金额；左键选中背包物品点交易格放入或右键背包物品直接放入首个空格，右键交易格取回。
+- 测试：common `trade_packets_roundtrip`；client `trade_packets_drive_dialog_state`、`trade_gold_input_and_escape_cancel`、`trade_dialogs_layout_and_click_interactions`；server 端到端 `trade_flow_end_to_end`（双 TCP 客户端：邀请/接受、放入与取回、金币、双锁交换校验金币物品、取消归还、未面对拒绝、`@allowtrade` 与拒绝邀请提示、背包满取消走邮件、断线/取消状态清理）。`login_select_enter_game_flow` 聊天等待上限由 40 放宽到 300 包以消除并行测试负载下的偶发超时。全量 131 项通过（client 70 / common 31 / server 30），release 重建并更新 `dist`。
+- 未覆盖：交易栏内格子移动/合并（`MoveItem`/`MergeItem` 协议不在本次纵切内）；`ChangeTrade` 无图形开关（仅 `@allowtrade`）；交易窗口不可拖动（原版可拖动）。

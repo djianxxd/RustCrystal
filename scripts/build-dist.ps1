@@ -64,7 +64,8 @@ if (-not $fullDataDir) {
 $libs = @(
     "ChrSel.Lib", "Title.Lib", "Prguse.Lib", "Prguse2.Lib",
     "Items.Lib", "StateItem.Lib", "MagIcon.Lib", "MagIcon2.Lib",
-    "MMap.Lib", "UI_32bit.Lib", "Help.Lib"
+    "MMap.Lib", "UI_32bit.Lib", "Help.Lib",
+    "Magic.Lib", "Magic2.Lib", "Magic3.Lib"
 )
 foreach ($lib in $libs) {
     $src = Join-Path $fullDataDir $lib
@@ -170,6 +171,18 @@ if (Test-Path (Join-Path $ServerRoot "Envir\GameData.db")) {
     $srcNpcScripts = Join-Path $ServerRoot "Envir\NPCs"
     if (Test-Path $srcNpcScripts) {
         Copy-Item $srcNpcScripts $dstServerEnvir -Recurse -Force
+    }
+    # 巡逻路线（ROUTE[...] 引用）与刷怪波次配置（TICKS 基准间隔）：缺失时路线怪不动、
+    # 波次按默认 20 分钟推进，因此随发布目录一起带上。
+    $srcRoutes = Join-Path $ServerRoot "Envir\Routes"
+    if (Test-Path $srcRoutes) {
+        $dstRoutes = Join-Path $dstServerEnvir "Routes"
+        New-Item -ItemType Directory -Force -Path $dstRoutes | Out-Null
+        Copy-Item (Join-Path $srcRoutes "*") $dstRoutes -Recurse -Force
+    }
+    $srcSpawnTick = Join-Path $ServerRoot "Envir\SpawnTick.txt"
+    if (Test-Path $srcSpawnTick) {
+        Copy-Item $srcSpawnTick $dstServerEnvir -Force
     }
     if (Test-Path (Join-Path $clientDir "Map")) {
         Copy-Item (Join-Path $clientDir "Map\*.map") $dstServerMaps -Force

@@ -1,10 +1,13 @@
 //! 服务端内存状态与演示账号库。
 
-use rustcrystal_common::data::{load_game_entities, load_map_grid, GameEntities, MapGrid, SpawnInfo};
+use rustcrystal_common::data::{
+    load_game_entities, load_map_grid, GameEntities, MapGrid, RoutePoint, SpawnInfo,
+};
+use crate::rarity::MonsterRarity;
 use rustcrystal_common::protocol::SelectInfo;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::sync::Arc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -184,6 +187,26 @@ pub struct Session {
     pub next_teleport_at: Option<Instant>,
     /// 近战攻击冷却（原版 `GameScene.AttackTime` / `User.AttackSpeed`，约 500ms）。
     pub next_attack_at: Option<Instant>,
+    /// 客户端当前已知（已下发实体包、尚未移除）的 object_id 集合：
+    /// 视野裁剪（C# `Globals.DataRange`）用来增量下发/移除同图实体。
+    pub visible: HashSet<u32>,
+    /// 进图握手包（StartGame/MapInformation/UserInformation/...）与首次视野同步是否已全部下发：
+    /// 为 false 时世界 tick 与其它玩家的视野广播不会向该会话插入实体包，避免抢在握手包之前。
+    pub world_ready: bool,
+    /// 是否允许他人向自己发起交易（C# `PlayerObject.AllowTrade`，默认允许）。
+    pub allow_trade: bool,
+    /// 向自己发起交易邀请的对方 session id（C# `TradeInvitation`）。
+    pub trade_invite: Option<u64>,
+    /// 当前交易伙伴 session id（C# `TradePartner`）。
+    pub trade_partner: Option<u64>,
+    /// 自己放入交易栏的物品（10 格，C# `Info.Trade`）。
+    pub trade_items: Vec<Option<CharacterItem>>,
+    /// 自己放入交易栏的金币（C# `TradeGoldAmount`）。
+    pub trade_gold: u32,
+    /// 自己是否已锁定交易（C# `TradeLocked`）。
+    pub trade_locked: bool,
+    /// 下一次允许发起交易请求的时刻（C# `NextTradeTime`，间隔 `TradeDelay`）。
+    pub next_trade_at: Option<Instant>,
     pub tx: Sender<Vec<u8>>,
 }
 
@@ -204,6 +227,8 @@ pub struct Monster {
     pub image: u16,
     pub ai: u8,
     pub effect: u8,
+    /// 怪物稀有度（C# `MonsterType`：0 普通 / 1 罕见 / 2 稀有 / 3 精英）。
+    pub rarity: u8,
     pub light: u8,
     pub level: u16,
     pub view: i32,
@@ -218,7 +243,10 @@ pub struct Monster {
     pub hp: i32,
     pub max_hp: i32,
     pub spawn: SpawnInfo,
-    pub respawn_at: Option<Instant>,
+    /// 所属 RESPAWN 刷怪点在 `GameWorld.respawns` 中的下标；召唤兽/宠物为 None。
+    pub spawn_slot: Option<usize>,
+    /// 出生后到该时刻前不行动（C# `MonsterObject.Spawned` 的 `ActionTime = now + 2000`）。
+    pub wake_at: Instant,
     pub last_attack: Option<Instant>,
     /// 数据库攻击/移动间隔（毫秒，C# `MonsterInfo.AttackSpeed/MoveSpeed`）。
     pub attack_speed_ms: u32,
@@ -232,6 +260,14 @@ pub struct Monster {
     /// 召唤兽：跟随主人攻击，不攻击玩家，主人下线后移除。
     pub is_pet: bool,
     pub owner_session: Option<u64>,
+    /// 巡逻路线（C# `MonsterObject.Route`）：生成时从刷怪点的路线复制，空表示无路线。
+    pub route: Vec<RoutePoint>,
+    /// 当前要前往的路线点下标（C# `RoutePoint`）。
+    pub route_point: usize,
+    /// 已到达带停留时间的路线点并正在等待（C# `Waiting`）。
+    pub route_waiting: bool,
+    /// 下次可执行巡逻寻路的时刻（C# `RoamTime`：普通寻路 +500ms，停留点 +1000ms+Delay）。
+    pub roam_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -261,9 +297,195 @@ pub struct GroundItem {
     pub gold_amount: u32,
 }
 
+/// 单个 RESPAWN 刷怪点的运行时状态（对应 C# `MapRespawn`）。
+#[derive(Clone, Debug)]
+pub struct RespawnPoint {
+    pub spawn: SpawnInfo,
+    /// 该点当前存活的怪物数（对应 C# `MapRespawn.Count`）。
+    pub alive: i32,
+    /// 下一次补刷时刻（对应 C# `MapRespawn.RespawnTime`；`RespawnTicks == 0` 时使用）。
+    pub next_at: Option<Instant>,
+    /// 下一次波次补刷的计数器目标（对应 C# `MapRespawn.NextSpawnTick`；`RespawnTicks != 0` 时使用）。
+    pub next_tick: u64,
+    /// 连续生成失败次数（对应 C# `MapRespawn.ErrorCount`）。
+    pub error_count: u32,
+    /// 该点怪物的巡逻路线（C# `MapRespawn.Route`，构建世界时从路线文件读入）。
+    pub route: Vec<RoutePoint>,
+}
+
+/// SAVETIME 刷怪点跨重启保存的进度（C# `RespawnSave`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RespawnSaveEntry {
+    /// 下一次波次补刷目标（C# `RespawnSave.NextSpawnTick`）。
+    pub next_tick: u64,
+    /// 保存时该点是否满员（C# `RespawnSave.Spawned`：`alive >= count * SpawnMultiplier`）。
+    pub spawned: bool,
+}
+
+/// 读取 `Configs/RespawnSaves.txt`（C# 把 `SavedSpawns` 存在全局库里；这里用独立文本文件）。
+/// 每行：`地图文件名<TAB>刷怪编号<TAB>next_tick<TAB>spawned(0/1)`；坏行跳过。
+pub fn load_respawn_saves(path: &Path) -> HashMap<(String, i32), RespawnSaveEntry> {
+    let mut out = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else { return out };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Ok(index) = parts[1].trim().parse::<i32>() else { continue };
+        let Ok(next_tick) = parts[2].trim().parse::<u64>() else { continue };
+        let spawned = match parts[3].trim() {
+            "1" | "true" | "True" => true,
+            "0" | "false" | "False" => false,
+            _ => continue,
+        };
+        out.insert((parts[0].trim().to_string(), index), RespawnSaveEntry { next_tick, spawned });
+    }
+    out
+}
+
+/// 刷怪波次计时的一项玩家数选项（C# `RespawnTickOption`）。
+#[derive(Clone, Debug)]
+pub struct RespawnTickOption {
+    /// 在线玩家数达到该值（含）时启用本项倍率。
+    pub user_count: i32,
+    /// 波次间隔时间倍率（0.5 = 间隔减半 = 波次快一倍）。
+    pub delay_loss: f64,
+}
+
+/// 全局刷怪波次计时器（C# `RespawnTimer`）：每隔 `BaseSpawnRate × 倍率` 分钟把
+/// `current_tick_counter` 加一；`TICKS(n)` 刷怪点在计数器达到 `next_tick` 时补刷。
+/// 配置来自 `Envir/SpawnTick.txt`（BASERATE=分钟、OPTION 玩家数 倍率）。
+#[derive(Clone, Debug)]
+pub struct RespawnTimer {
+    /// 基准波次间隔（分钟，默认 20；C# `BaseSpawnRate`）。
+    pub base_spawn_rate: u8,
+    pub current_tick_counter: u64,
+    pub last_tick: Option<Instant>,
+    pub last_user_count: i32,
+    pub current_delay: Duration,
+    pub options: Vec<RespawnTickOption>,
+}
+
+impl Default for RespawnTimer {
+    fn default() -> Self {
+        let base_spawn_rate = 20u8;
+        Self {
+            base_spawn_rate,
+            current_tick_counter: 0,
+            last_tick: None,
+            last_user_count: -1,
+            current_delay: Duration::from_secs(base_spawn_rate as u64 * 60),
+            options: vec![RespawnTickOption { user_count: 0, delay_loss: 1.0 }],
+        }
+    }
+}
+
+impl RespawnTimer {
+    /// 读取 `<root>/Envir/SpawnTick.txt`；文件不存在或没有有效配置时用默认值。
+    pub fn load(root: &Path) -> Self {
+        let path = root.join("Envir").join("SpawnTick.txt");
+        match fs::read(&path) {
+            Ok(raw) => Self::from_text(&String::from_utf8_lossy(&raw)),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// 解析 `SpawnTick.txt` 文本（C# `RespawnTickText.Load` 的逐行容错规则）：
+    /// `BASERATE=n`（0 按 1 处理）、`OPTION 玩家数 倍率`；坏行跳过，不影响其它行。
+    pub fn from_text(text: &str) -> Self {
+        let text = text.trim_start_matches('\u{feff}');
+        let mut timer = Self::default();
+        let mut options = Vec::new();
+        let mut loaded = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") || line.starts_with(';') {
+                continue;
+            }
+            if let Some(eq) = line.find('=') {
+                let key = line[..eq].trim();
+                let value = line[eq + 1..].trim();
+                if !key.eq_ignore_ascii_case("BASERATE") {
+                    continue;
+                }
+                if let Ok(rate) = value.parse::<u8>() {
+                    timer.base_spawn_rate = if rate == 0 { 1 } else { rate };
+                    loaded = true;
+                }
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("OPTION") {
+                continue;
+            }
+            let Ok(user_count) = parts[1].parse::<i32>() else { continue };
+            let Ok(delay_loss) = parts[2].parse::<f64>() else { continue };
+            if user_count < 0 || !(delay_loss > 0.0) || !delay_loss.is_finite() {
+                continue;
+            }
+            options.push(RespawnTickOption { user_count, delay_loss });
+            loaded = true;
+        }
+        if loaded {
+            if !options.is_empty() {
+                timer.options = options;
+            }
+            // 与 C# 一致：只有 BASERATE 时保留默认选项；下次 process 重算间隔。
+            timer.last_user_count = -1;
+            timer.current_delay = Duration::from_secs(timer.base_spawn_rate as u64 * 60);
+        }
+        timer
+    }
+
+    /// 按在线玩家数计算波次间隔倍率（C# `GetTickSpeed`：取满足条件的选项里最小倍率）。
+    fn delay_loss_for(&self, user_count: i32) -> f64 {
+        let mut bonus = 1.0f64;
+        for option in &self.options {
+            if option.user_count <= user_count {
+                bonus = bonus.min(option.delay_loss);
+            }
+        }
+        bonus
+    }
+
+    pub fn get_tick_speed(&mut self, user_count: i32) {
+        if self.last_user_count == user_count {
+            return;
+        }
+        self.last_user_count = user_count;
+        let bonus = self.delay_loss_for(user_count);
+        let ms = (self.base_spawn_rate as f64 * 60_000.0 * bonus).round().max(0.0) as u64;
+        self.current_delay = Duration::from_millis(ms);
+    }
+
+    /// 主循环推进（C# `RespawnTimer.Process`）：到达间隔则波次 +1。
+    pub fn process(&mut self, now: Instant, user_count: i32) {
+        self.get_tick_speed(user_count);
+        let due = self.last_tick
+            .map(|last| now.duration_since(last) >= self.current_delay)
+            .unwrap_or(true);
+        if due {
+            self.current_tick_counter = self.current_tick_counter.saturating_add(1);
+            if self.current_tick_counter >= i64::MAX as u64 {
+                self.current_tick_counter = 0;
+            }
+            self.last_tick = Some(now);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GameWorld {
     pub map_file: String,
+    /// 是否已按 RESPAWN / NPC 初始化过（空地图也能区分「未构建」和「构建后无怪」）。
+    pub built: bool,
+    /// 本图刷怪点（按 MapInfo 中有效怪物定义顺序）。
+    pub respawns: Vec<RespawnPoint>,
     pub monsters: HashMap<u32, Monster>,
     pub npcs: HashMap<u32, Npc>,
     pub ground_items: HashMap<u32, GroundItem>,
@@ -317,6 +539,8 @@ pub struct CharacterDerived {
 
 /// 角色背包总容量：6 个腰带格 + 80 个背包格（C# `InventoryDialog` 两页 40 格）。
 pub const BAG_SLOTS: u16 = 86;
+/// 交易栏格子数（C# `UserItem[10]`，客户端 5×2 格）。
+pub const TRADE_SLOTS: usize = 10;
 
 fn calc_stat(level: i32, base: f32, gain: f32) -> i32 {
     if gain == 0.0 { return base as i32; }
@@ -360,6 +584,8 @@ pub struct RuntimeState {
     pub start_map: String,
     pub start_pos: (i32, i32),
     pub maps_dir: PathBuf,
+    /// 巡逻路线目录（`<root>/Envir/Routes`）。
+    pub routes_dir: PathBuf,
     pub accounts_path: PathBuf,
     pub current_map: String,
     pub grid: Option<Arc<MapGrid>>,
@@ -373,11 +599,20 @@ pub struct RuntimeState {
     /// 内存行会表（简化版行会系统，重启后重置）。
     pub guilds: Vec<GuildRecord>,
     pub rng: u64,
-    pub monster_cap: usize,
     pub next_item_unique_id: u64,
     pub next_mail_id: u64,
     /// 各等级升级所需经验（`Configs/ExpList.ini` 的 `[Exp] LevelN`，索引 N-1）。
     pub exp_table: Vec<i64>,
+    /// 全局刷怪波次计时器（C# `Envir.RespawnTick`，配置见 `Envir/SpawnTick.txt`）。
+    pub respawn_tick: RespawnTimer,
+    /// SAVETIME 刷怪进度的存档路径（`Configs/RespawnSaves.txt`）。
+    pub respawn_saves_path: PathBuf,
+    /// 启动时读入的 SAVETIME 刷怪进度，键为 (地图文件名, 刷怪编号)。
+    pub respawn_saves: HashMap<(String, i32), RespawnSaveEntry>,
+    /// 怪物稀有度配置（`Configs/MonsterRarity.ini`）。
+    pub monster_rarity: MonsterRarity,
+    /// 刷怪数量倍率（C# `Envir.SpawnMultiplier`，`Setup.ini [Game] SpawnMultiplier`）。
+    pub spawn_multiplier: i32,
 }
 
 impl RuntimeState {
@@ -393,6 +628,8 @@ impl RuntimeState {
             .max()
             .unwrap_or(0) + 1;
         let exp_table = Self::exp_table_from_ini(&root.join("Configs").join("ExpList.ini"));
+        let respawn_saves_path = root.join("Configs").join("RespawnSaves.txt");
+        let respawn_saves = load_respawn_saves(&respawn_saves_path);
         Self {
             accounts,
             sessions: HashMap::new(),
@@ -403,6 +640,7 @@ impl RuntimeState {
             start_map: "0".to_string(),
             start_pos: (288, 616),
             maps_dir: root.join("Maps"),
+            routes_dir: root.join("Envir").join("Routes"),
             accounts_path,
             current_map: "0".to_string(),
             grid: None,
@@ -413,10 +651,14 @@ impl RuntimeState {
             groups: Vec::new(),
             guilds: Vec::new(),
             rng: 0x9E3779B97F4A7C15,
-            monster_cap: 180,
             next_item_unique_id,
             next_mail_id,
             exp_table,
+            respawn_tick: RespawnTimer::load(root),
+            respawn_saves_path,
+            respawn_saves,
+            monster_rarity: MonsterRarity::load(root),
+            spawn_multiplier: crate::rarity::load_spawn_multiplier(root),
         }
     }
 
@@ -454,13 +696,15 @@ impl RuntimeState {
             .map(|c| c.map.clone())
     }
 
-    /// 所有已构建过的地图，AI 循环会逐张切换处理。
+    /// 当前有在线玩家的地图列表。AI 与刷怪循环只处理这些地图
+    /// （对应 C# `MonsterObject.Process` 对无玩家地图直接短路）。
     pub fn active_maps(&self) -> Vec<String> {
-        let mut maps: Vec<String> = self.worlds.keys().cloned().collect();
-        if !maps.contains(&self.current_map) {
-            maps.push(self.current_map.clone());
-        }
+        let mut maps: Vec<String> = self.sessions.values()
+            .filter(|s| s.stage == Stage::Game)
+            .filter_map(|s| self.character_map(s.id))
+            .collect();
         maps.sort();
+        maps.dedup();
         maps
     }
 
@@ -762,7 +1006,7 @@ impl RuntimeState {
     }
 
     pub fn monster_cell_taken(&self, x: i32, y: i32) -> bool {
-        self.world.monsters.values().any(|m| m.respawn_at.is_none() && m.x == x && m.y == y)
+        self.world.monsters.values().any(|m| m.x == x && m.y == y)
     }
 
     pub fn session_views(&self) -> Vec<SessionView> {
@@ -779,6 +1023,49 @@ impl RuntimeState {
     pub fn save(&self) {
         if let Err(e) = save_accounts(&self.accounts_path, &self.accounts) {
             eprintln!("保存账号库失败：{e}");
+        }
+        self.save_respawn_saves();
+    }
+
+    /// 收集已构建地图里 `SAVETIME + TICKS` 刷怪点的当前进度，合并旧存档后写回
+    /// `Configs/RespawnSaves.txt`（对应 C# `Envir` 保存 `SavedSpawns`）。
+    pub fn save_respawn_saves(&self) {
+        let old = load_respawn_saves(&self.respawn_saves_path);
+        let mut merged = old.clone();
+        for world in self.worlds.values().chain(std::iter::once(&self.world)) {
+            if !world.built || world.map_file.is_empty() {
+                continue;
+            }
+            for point in &world.respawns {
+                if !point.spawn.save_respawn_time || point.spawn.respawn_ticks == 0 {
+                    continue;
+                }
+                let target = (point.spawn.count * self.spawn_multiplier).max(0);
+                merged.insert(
+                    (world.map_file.clone(), point.spawn.index),
+                    RespawnSaveEntry {
+                        next_tick: point.next_tick,
+                        spawned: point.alive >= target,
+                    },
+                );
+            }
+        }
+        if merged == old {
+            return;
+        }
+        if merged.is_empty() {
+            let _ = fs::remove_file(&self.respawn_saves_path);
+            return;
+        }
+        let mut lines: Vec<String> = merged.iter().map(|((map, index), entry)| {
+            format!("{map}\t{index}\t{}\t{}", entry.next_tick, if entry.spawned { 1 } else { 0 })
+        }).collect();
+        lines.sort();
+        if let Some(parent) = self.respawn_saves_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&self.respawn_saves_path, lines.join("\n") + "\n") {
+            eprintln!("保存刷怪进度失败：{e}");
         }
     }
 }
