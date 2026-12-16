@@ -205,6 +205,7 @@ fn serve_client(
             mentor_invite: None,
             world_map_setup_sent: false,
             next_teleport_at: None,
+            next_attack_at: None,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -402,7 +403,7 @@ fn handle(
                     let index = guard.next_character_id;
                     guard.next_character_id += 1;
                     let safe_class = class_id.min(4);
-                    let (inventory, equipment, magics, gold) = guard.starter_loadout(safe_class);
+                    let (inventory, equipment, magics, gold) = guard.starter_loadout(safe_class, gender);
                     let mut character = crate::state::Character {
                         index,
                         name: name.clone(),
@@ -594,6 +595,7 @@ fn enter_game(
             session.mentor_invite = None;
             session.world_map_setup_sent = false;
             session.next_teleport_at = None;
+            session.next_attack_at = None;
         }
         (character, guard.sessions.get(&session_id).unwrap().object_id,
          guard.maps_dir.clone(), derived.max_experience, start_hp, start_mp)
@@ -1083,7 +1085,9 @@ mod tests {
                 | ServerMessage::MentorUpdate { .. }
                 | ServerMessage::GuildNameRequest
                 | ServerMessage::MailCost { .. }
-                | ServerMessage::ReceiveMail { .. })
+                | ServerMessage::ReceiveMail { .. }
+                // 战斗血量同步旁路包：测试主流程不校验，避免污染战斗包序列。
+                | ServerMessage::ObjectHealth { .. })
         }
 
         fn recv_raw(&mut self) -> ServerMessage {
@@ -1210,17 +1214,19 @@ mod tests {
             (guard.world.monsters.len(), guard.world.npcs.len())
         };
         let (mut monster_count, mut npc_count) = (0, 0);
+        let (mut equip_count, mut monster_hp_ok) = (0, false);
         for _ in 0..(expected_world.0 + expected_world.1 + 80) {
             match peer.recv() {
-                ServerMessage::ObjectMonster(_) => monster_count += 1,
+                ServerMessage::ObjectMonster(ref m) => {
+                    if m.max_hp > 0 && m.hp > 0 && m.hp <= m.max_hp { monster_hp_ok = true; }
+                    monster_count += 1;
+                }
                 ServerMessage::ObjectNpc(_) => npc_count += 1,
                 ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::NewItemInfo(_)
                 | ServerMessage::GainedItem(_)
                 | ServerMessage::NewMagic(_)
-                | ServerMessage::EquipResult { .. }
-                | ServerMessage::EquippedItem { .. }
                 | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::ObjectItem(_)
@@ -1228,6 +1234,8 @@ mod tests {
                 | ServerMessage::ObjectGold { .. }
                 | ServerMessage::StatusEffect { .. }
                 | ServerMessage::KeepAlive { .. } => {}
+                ServerMessage::EquipResult { .. }
+                | ServerMessage::EquippedItem { .. } => equip_count += 1,
                 other => panic!("期望世界包，收到 {other:?}"),
             }
             if monster_count >= expected_world.0 && npc_count >= expected_world.1 {
@@ -1236,6 +1244,8 @@ mod tests {
         }
         assert!(monster_count > 0, "地图应刷出怪物");
         assert!(npc_count > 0, "地图应刷出 NPC");
+        assert!(monster_hp_ok, "怪物包应携带有效血量供客户端绘制血条");
+        assert!(equip_count >= 2, "新角色应带武器与衣服两件装备（实际 {equip_count}）");
 
         // 把角色挪到怪物旁边，并保证下一步有可走格，验证攻击 → 受击 → 移动链路。
         let (teleport_x, teleport_y, attack_direction, walk_direction, walk_x, walk_y) = {
@@ -1294,6 +1304,15 @@ mod tests {
             }
         }
         assert!(hit, "攻击应产生伤害或经验包");
+
+        // 近战攻击后会话应进入冷却（原版 GameScene.AttackTime）。
+        {
+            let guard = state.lock().unwrap();
+            let cooling = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game)
+                .any(|s| s.next_attack_at.is_some());
+            assert!(cooling, "攻击后应设置 next_attack_at 冷却");
+        }
 
         peer.send(ClientMessage::Walk { direction: walk_direction });
         let mut walked = false;

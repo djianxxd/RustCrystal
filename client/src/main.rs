@@ -465,6 +465,8 @@ struct App {
     right_ui_block: bool,
     /// 下一次可发送 Walk/Run 的最早时间（按 600ms 单步节奏节流）。
     next_move_at: Instant,
+    /// 下一次可发送 Attack 的最早时间（原版 `GameScene.AttackTime` / `AttackSpeed`）。
+    next_attack_at: Instant,
     /// 自动寻路队列（原版 `MapControl.CurrentPath`）：逐格发 Walk/Run，同时用于大地图路径预览。
     auto_path: Vec<(i32, i32)>,
     quit_requested: bool,
@@ -572,6 +574,7 @@ impl App {
             mouse_left: false, mouse_right: false,
             left_ui_block: false, right_ui_block: false,
             next_move_at: Instant::now(),
+            next_attack_at: Instant::now(),
             auto_path: Vec::new(),
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
@@ -867,22 +870,28 @@ impl App {
             ServerMessage::ObjectMonster(m) => {
                 let now = Instant::now();
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
-                    name: m.name.clone(), x: m.x, y: m.y, hp: 1, max_hp: 1, buffs: Vec::new(),
+                    name: m.name.clone(), x: m.x, y: m.y,
+                    hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
                     image: m.image, direction: m.direction, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
                     action_at: now, move_from: (m.x, m.y),
                 });
-                // 同一 object_id 从死亡状态重生：恢复站立动作，清掉旧的动作计时。
+                // 同一 object_id 从死亡状态重生：恢复站立动作，清掉旧的动作计时与满血。
                 if entry.dead && !m.dead {
                     entry.action = ACT_STANDING;
                     entry.action_at = now;
+                    entry.hp = m.hp.max(0);
                 }
                 entry.name = m.name; entry.x = m.x; entry.y = m.y;
                 entry.image = m.image;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
                 entry.buffs = m.buffs;
-                if !m.dead { entry.max_hp = entry.max_hp.max(1); }
+                // 实体包每次都带真实血量（进图满血、复活满血），以此为准刷新血条。
+                if m.max_hp > 0 {
+                    entry.max_hp = m.max_hp;
+                    entry.hp = m.hp.max(0).min(m.max_hp);
+                }
             }
             ServerMessage::ObjectNpc(n) => {
                 self.game.npcs.insert(n.object_id, NpcView {
@@ -951,6 +960,12 @@ impl App {
                 if self.game.effects.len() > 40 { self.game.effects.remove(0); }
             }
             ServerMessage::HealthChanged { hp, mp } => { self.game.hp = hp; self.game.mp = mp; }
+            ServerMessage::ObjectHealth { object_id, percent, .. } => {
+                // 原版 `S.ObjectHealth`：按百分比刷新怪物血条（服务端攻击命中的存活怪）。
+                if let Some(monster) = self.game.monsters.get_mut(&object_id) {
+                    monster.hp = (monster.max_hp * percent as i32 / 100).max(0);
+                }
+            }
             ServerMessage::Death => { self.game.push_chat("你阵亡了，已在出生点复活".into(), 2); }
             ServerMessage::ObjectDied { object_id, x, y, direction, .. } => {
                 // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
@@ -1548,6 +1563,68 @@ impl App {
             Keycode::_8 => self.cast_slot(7),
             _ => {}
         }
+    }
+
+    /// 点击怪物：近身则锁定并立即砍一刀，远则沿本地 A* 寻路靠近（原版点怪追击）。
+    pub(crate) fn attack_target(&mut self, object_id: u32, mx: i32, my: i32) {
+        let (px, py) = (self.game.x, self.game.y);
+        let direction = direction_from_cell_delta(mx - px, my - py).unwrap_or(self.game.direction);
+        self.game.direction = direction;
+        self.game.target = Some(object_id);
+        // 超过近战 1 格范围：寻路靠近，到达后由 update_auto_attack 接管连续攻击。
+        if (mx - px).abs().max((my - py).abs()) > 1 {
+            if let Some(grid) = self.game.grid.clone() {
+                if let Some(mut path) = find_path(&grid, (px, py), (mx, my)) {
+                    // 走到目标相邻格即可，最后一格是怪物本身不可站立。
+                    if path.len() > 1 { path.pop(); }
+                    self.auto_path = path;
+                }
+            }
+            return;
+        }
+        self.next_attack_at = Instant::now() + Duration::from_millis(MOVE_STEP_MS);
+        self.send(ClientMessage::Attack { direction, spell: 0 });
+    }
+
+    /// 锁定目标后的连续近战攻击（原版 `GameScene.CheckInput` 中对 `TargetObject` 的持续攻击）：
+    /// 目标存活且在 1 格范围内、攻击动作播完、节拍到点时朝目标发 `Attack`。
+    /// 玩家开始移动、目标死亡/离开范围时解除锁定。
+    fn update_auto_attack(&mut self, now: Instant) {
+        if self.screen != Screen::Game { return; }
+        if self.focus == InputFocus::Chat || self.game.npc_dialog.is_some() { return; }
+        if self.input_box.is_some() || self.confirm_box.is_some() { return; }
+        // 手动按住移动或自动寻路会中断锁定攻击（原版鼠标动作停止自动攻击）。
+        if !self.auto_path.is_empty()
+            || (self.mouse_left && !self.left_ui_block)
+            || (self.mouse_right && !self.right_ui_block)
+        {
+            self.game.target = None;
+            return;
+        }
+        let Some(target_id) = self.game.target else { return };
+        let Some(monster) = self.game.monsters.get(&target_id) else {
+            self.game.target = None;
+            return;
+        };
+        if monster.dead {
+            self.game.target = None;
+            return;
+        }
+        let (mx, my) = (monster.x, monster.y);
+        let (px, py) = (self.game.x, self.game.y);
+        // 近战攻击范围为 1 格（切比雪夫距离），超出则放弃目标。
+        if (mx - px).abs().max((my - py).abs()) > 1 {
+            self.game.target = None;
+            return;
+        }
+        let Some(direction) = direction_from_cell_delta(mx - px, my - py) else {
+            self.game.target = None;
+            return;
+        };
+        if self.self_action_busy(now) || now < self.next_attack_at { return; }
+        self.game.direction = direction;
+        self.next_attack_at = now + Duration::from_millis(MOVE_STEP_MS);
+        self.send(ClientMessage::Attack { direction, spell: 0 });
     }
 
     /// 鼠标按住移动（原版 `GameScene.CheckInput`）：左键按住走 1 格、右键按住跑 2 格，
@@ -3285,7 +3362,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         app.pump_network();
-        app.update_mouse_movement(Instant::now());
+        let now = Instant::now();
+        app.update_mouse_movement(now);
+        app.update_auto_attack(now);
         app.tick_animation();
         match app.screen {
             Screen::Login => app.draw_login(&mut canvas),
@@ -3300,6 +3379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustcrystal_common::protocol::ObjectMonsterPacket;
 
     fn test_app() -> App {
         App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."))
@@ -3766,5 +3846,68 @@ mod tests {
         app.mouse_left = true;
         app.update_mouse_movement(Instant::now() + Duration::from_millis(1400));
         assert!(app.auto_path.is_empty());
+    }
+
+    #[test]
+    fn attack_target_locks_near_monster_and_chases_far_one() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.grid = Some(Arc::new(open_grid(20, 20)));
+        app.game.x = 5; app.game.y = 5;
+        // 近身：锁定并立即进入攻击冷却
+        app.attack_target(1, 6, 5);
+        assert_eq!(app.game.target, Some(1));
+        assert_eq!(app.game.direction, 2);
+        assert!(app.next_attack_at > Instant::now());
+        assert!(app.auto_path.is_empty());
+        // 远处：设置目标并寻路靠近，不立即进入攻击冷却
+        app.game.target = None;
+        app.next_attack_at = Instant::now();
+        app.attack_target(2, 12, 5);
+        assert_eq!(app.game.target, Some(2));
+        assert!(!app.auto_path.is_empty(), "远处目标应触发寻路靠近");
+    }
+
+    #[test]
+    fn auto_attack_respects_cooldown_and_releases_dead_or_distant_target() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.x = 5; app.game.y = 5;
+        app.game.monsters.insert(10, MonsterView {
+            name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![],
+            image: 3, direction: 6, dead: false, action: ACT_STANDING,
+            action_at: Instant::now(), move_from: (6, 5),
+        });
+        app.game.target = Some(10);
+        let t0 = Instant::now();
+        app.next_attack_at = t0 + Duration::from_millis(600);
+        // 冷却未到：节拍不变
+        app.update_auto_attack(t0);
+        assert_eq!(app.next_attack_at, t0 + Duration::from_millis(600));
+        // 冷却到：推进节拍（朝目标方向）
+        app.update_auto_attack(t0 + Duration::from_millis(700));
+        assert_eq!(app.next_attack_at, t0 + Duration::from_millis(700) + Duration::from_millis(600));
+        assert_eq!(app.game.direction, 2);
+        assert_eq!(app.game.target, Some(10));
+        // 目标死亡：解除锁定
+        if let Some(m) = app.game.monsters.get_mut(&10) { m.dead = true; }
+        app.update_auto_attack(t0 + Duration::from_millis(1400));
+        assert_eq!(app.game.target, None);
+    }
+
+    #[test]
+    fn object_health_packet_refreshes_monster_hp_bar() {
+        let mut app = test_app();
+        app.handle_event(Ok(ServerMessage::ObjectMonster(ObjectMonsterPacket {
+            object_id: 7, name: "沃玛战士".into(), image: 12, x: 3, y: 4,
+            hp: 120, max_hp: 120, ..Default::default()
+        })));
+        assert_eq!(app.game.monsters.get(&7).map(|m| (m.hp, m.max_hp)), Some((120, 120)));
+        // 服务端按百分比同步血量（半血 50%）
+        app.handle_event(Ok(ServerMessage::ObjectHealth { object_id: 7, percent: 50, expire: 0 }));
+        assert_eq!(app.game.monsters.get(&7).map(|m| m.hp), Some(60));
+        // 受击飘字继续扣血
+        app.handle_event(Ok(ServerMessage::DamageIndicator { damage: 10, kind: 0, object_id: 7 }));
+        assert_eq!(app.game.monsters.get(&7).map(|m| m.hp), Some(50));
     }
 }

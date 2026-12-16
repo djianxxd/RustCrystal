@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const WORLD_OBJECT_BASE: u32 = 100_000_000;
 const MONSTER_ATTACK_COOLDOWN: Duration = Duration::from_millis(1300);
+/// 玩家近战攻击间隔（对应 C# `GameScene.AttackTime` / `PlayerObject.AttackSpeed`）。
+pub const PLAYER_ATTACK_COOLDOWN: Duration = Duration::from_millis(540);
 
 /// 进图时构建该地图的怪物/NPC；同一张地图只构建一次。
 pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid) {
@@ -130,6 +132,8 @@ pub fn monster_packet(monster: &Monster) -> ServerMessage {
         light: monster.light,
         dead: monster.respawn_at.is_some(),
         buffs: monster.buffs.clone(),
+        hp: monster.hp,
+        max_hp: monster.max_hp,
         ..Default::default()
     })
 }
@@ -206,8 +210,15 @@ pub fn player_attack(
             if session.stage != Stage::Game {
                 return;
             }
+            let now = Instant::now();
+            if !session.next_attack_at.map(|at| now >= at).unwrap_or(true) {
+                return;
+            }
             (session.object_id, session.account.clone(), session.char_index)
         };
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.next_attack_at = Some(Instant::now() + PLAYER_ATTACK_COOLDOWN);
+        }
         if let Some(map) = guard.character_map(session_id) {
             guard.activate_world(&map);
         }
@@ -240,25 +251,26 @@ pub fn player_attack(
             .find(|(_, m)| m.respawn_at.is_none() && m.x == tx && m.y == ty)
             .map(|(id, _)| *id);
         if let Some(target_id) = target {
-            let (attack, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
+            let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
                  monster_y, monster_level, _dead) = {
                 let (monster_level, defence) = {
                     let monster = guard.world.monsters.get(&target_id).unwrap();
                     (monster.level, monster.min_ac.max(0).min(30))
                 };
                 let (min_dc, max_dc) = attack_range;
-                let attack = if max_dc > min_dc && max_dc < 500 {
+                let hit = if max_dc > min_dc && max_dc < 500 {
                     guard.rand_between(min_dc, max_dc)
                 } else {
                     min_dc.max(1)
                 };
-                let mut damage = (attack + 2 + level as i32 * 2
+                let mut damage = (hit + 2 + level as i32 * 2
                     + guard.rand_between(0, 3) - defence).max(1);
                 if effects.crit > 0 && guard.rand() as i32 % 100 < effects.crit {
                     damage *= 2;
                 }
                 let monster = guard.world.monsters.get_mut(&target_id).unwrap();
-                monster.hp -= damage;
+                let max_hp = monster.max_hp;
+                monster.hp = (monster.hp - damage).max(0);
                 let dead = monster.hp <= 0;
                 let info = (
                     damage,
@@ -273,6 +285,13 @@ pub fn player_attack(
                 );
                 if dead {
                     monster.respawn_at = Some(Instant::now() + Duration::from_secs(monster.spawn.interval.max(3) as u64));
+                } else {
+                    // 存活怪物下发当前血量，客户端血条与服务端一致（原版 ObjectHealth 语义）。
+                    broadcast.push(ServerMessage::ObjectHealth {
+                        object_id: target_id,
+                        percent: (monster.hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
+                        expire: 0,
+                    });
                 }
                 info
             };
@@ -284,7 +303,7 @@ pub fn player_attack(
                 direction: monster_dir,
             });
             broadcast.push(ServerMessage::DamageIndicator {
-                damage: attack,
+                damage,
                 kind: 0,
                 object_id: target_id,
             });
@@ -300,7 +319,7 @@ pub fn player_attack(
                 hit_name = Some(format!("{player_name} 击杀了 {monster_name}，获得 {exp_gain} 经验"));
             } else {
                 to_session.push((session_id, ServerMessage::Chat {
-                    message: format!("命中 {monster_name}，造成 {attack} 伤害（剩余 {monster_hp}）"),
+                    message: format!("命中 {monster_name}，造成 {damage} 伤害（剩余 {monster_hp}）"),
                     chat_type: 1,
                 }));
             }
@@ -310,7 +329,7 @@ pub fn player_attack(
             {
                 character.exp = exp.saturating_add(exp_gain as i64);
                 if effects.lifesteal > 0 {
-                    let heal = (attack as i64 * effects.lifesteal as i64 / 100).max(1) as i32;
+                    let heal = (damage as i64 * effects.lifesteal as i64 / 100).max(1) as i32;
                     character.hp = (character.hp + heal).min(max_hp);
                     to_session.push((session_id, ServerMessage::HealthChanged {
                         hp: character.hp, mp: character.mp,

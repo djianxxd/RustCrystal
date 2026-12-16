@@ -1921,10 +1921,7 @@ impl App {
             .min_by_key(|(_, m)| (m.x - wx).abs() + (m.y - wy).abs())
             .map(|(id, m)| (*id, m.x, m.y));
         if let Some((id, mx, my)) = target {
-            let direction = direction_from_cell_delta(mx - self.game.x, my - self.game.y).unwrap_or(0);
-            self.game.direction = direction;
-            self.game.target = Some(id);
-            self.send(ClientMessage::Attack { direction, spell: 0 });
+            self.attack_target(id, mx, my);
             return true;
         }
         false

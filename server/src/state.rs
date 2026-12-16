@@ -180,6 +180,8 @@ pub struct Session {
     pub world_map_setup_sent: bool,
     /// 坐标传送冷却（原版 `PlayerObject._nextTeleportTime`，1 秒）。
     pub next_teleport_at: Option<Instant>,
+    /// 近战攻击冷却（原版 `GameScene.AttackTime` / `User.AttackSpeed`，约 500ms）。
+    pub next_attack_at: Option<Instant>,
     pub tx: Sender<Vec<u8>>,
 }
 
@@ -498,7 +500,7 @@ impl RuntimeState {
     }
 
     /// 新角色的初始背包/装备/技能（对应 Crystal 的新人物品发放的纵切版本）。
-    pub fn starter_loadout(&mut self, class_id: u8) -> (Vec<CharacterItem>, Vec<Option<CharacterItem>>, Vec<CharacterMagic>, u32) {
+    pub fn starter_loadout(&mut self, class_id: u8, gender: u8) -> (Vec<CharacterItem>, Vec<Option<CharacterItem>>, Vec<CharacterMagic>, u32) {
         let mut inventory = Vec::new();
         // 通用消耗品：金创药(小) 658、魔法药(小) 659。
         for index in [658, 659] {
@@ -517,6 +519,11 @@ impl RuntimeState {
         let mut equipment = vec![None; 14];
         if let Some(item) = self.make_item(weapon, 1) {
             equipment[0] = Some(item);
+        }
+        // 初始布衣（外观 1）：男 317 / 女 318，直接穿在衣服槽，进图纸娃娃即有衣服。
+        let armour = if gender == 1 { 318 } else { 317 };
+        if let Some(item) = self.make_item(armour, 1) {
+            equipment[1] = Some(item);
         }
         let magics = spells.iter().enumerate().map(|(i, &spell)| CharacterMagic {
             spell, level: 1, experience: 0, key: (i + 1) as u8,

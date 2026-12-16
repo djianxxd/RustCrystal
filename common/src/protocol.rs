@@ -98,6 +98,8 @@ pub mod ids {
         pub const OBJECT_STRUCK: i16 = 74;
         pub const DAMAGE_INDICATOR: i16 = 75;
         pub const HEALTH_CHANGED: i16 = 77;
+        /// 怪物血量百分比（C# 包号 139）。
+        pub const OBJECT_HEALTH: i16 = 139;
         pub const DEATH: i16 = 80;
         pub const OBJECT_DIED: i16 = 81;
         pub const GAIN_EXPERIENCE: i16 = 85;
@@ -278,6 +280,10 @@ pub struct ObjectMonsterPacket {
     pub master_id: u32,
     pub rarity: u8,
     pub buffs: Vec<u8>,
+    /// 纵切扩展：真实血量（原版通过 ObjectHealth 百分比单独同步，这里随实体包一起下发，
+    /// 保证进图时怪物血条即为满值，受击后由 DamageIndicator 递减）。
+    pub hp: i32,
+    pub max_hp: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1082,6 +1088,8 @@ pub enum ServerMessage {
     ObjectStruck { object_id: u32, attacker_id: u32, x: i32, y: i32, direction: u8 },
     DamageIndicator { damage: i32, kind: u8, object_id: u32 },
     HealthChanged { hp: i32, mp: i32 },
+    /// 怪物血量百分比（C# `S.ObjectHealth`）。
+    ObjectHealth { object_id: u32, percent: u8, expire: u8 },
     Death,
     ObjectDied { object_id: u32, x: i32, y: i32, direction: u8, kind: u8 },
     GainExperience { amount: u32 },
@@ -1658,6 +1666,8 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
                 }
                 buffs
             },
+            hp: r.i32()?,
+            max_hp: r.i32()?,
         }),
         ids::s::OBJECT_NPC => {
             let object_id = r.u32()?;
@@ -1692,6 +1702,9 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             damage: r.i32()?, kind: r.u8()?, object_id: r.u32()?,
         },
         ids::s::HEALTH_CHANGED => ServerMessage::HealthChanged { hp: r.i32()?, mp: r.i32()? },
+        ids::s::OBJECT_HEALTH => ServerMessage::ObjectHealth {
+            object_id: r.u32()?, percent: r.u8()?, expire: r.u8()?,
+        },
         ids::s::DEATH => ServerMessage::Death,
         ids::s::OBJECT_DIED => ServerMessage::ObjectDied {
             object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?, kind: r.u8()?,
@@ -2111,6 +2124,8 @@ impl ServerMessage {
                 w.u8(m.rarity);
                 w.i32(m.buffs.len() as i32);
                 for buff in &m.buffs { w.u8(*buff); }
+                w.i32(m.hp);
+                w.i32(m.max_hp);
                 framed(ids::s::OBJECT_MONSTER, w.into_inner())
             }
             ServerMessage::ObjectNpc(n) => {
@@ -2164,6 +2179,13 @@ impl ServerMessage {
                 w.i32(*hp);
                 w.i32(*mp);
                 framed(ids::s::HEALTH_CHANGED, w.into_inner())
+            }
+            ServerMessage::ObjectHealth { object_id, percent, expire } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u8(*percent);
+                w.u8(*expire);
+                framed(ids::s::OBJECT_HEALTH, w.into_inner())
             }
             ServerMessage::Death => framed(ids::s::DEATH, Vec::new()),
             ServerMessage::ObjectDied { object_id, x, y, direction, kind } => {
@@ -2718,6 +2740,8 @@ mod tests {
             x: 100,
             y: 200,
             direction: 3,
+            hp: 80,
+            max_hp: 120,
             ..Default::default()
         }).encode());
         buffer.extend(ServerMessage::ObjectNpc(ObjectNpcPacket {
@@ -2744,6 +2768,7 @@ mod tests {
             ServerMessage::ObjectMonster(m) => {
                 assert_eq!(m.name, "沃玛战士");
                 assert_eq!((m.x, m.y), (100, 200));
+                assert_eq!((m.hp, m.max_hp), (80, 120));
             }
             other => panic!("怪物包解析错误：{other:?}"),
         }
