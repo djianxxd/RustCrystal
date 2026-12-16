@@ -118,6 +118,27 @@ fn format_thousands(n: i64) -> String {
     if neg { format!("-{out}") } else { out }
 }
 
+/// 各聊天类型的（底色, 字色），与原版 `ChatDialog.ReceiveChat` 一致。
+fn chat_style(kind: u8) -> (Color, Color) {
+    match kind {
+        1 => (Color::RGB(255, 255, 0), Color::BLACK),        // Shout
+        2 => (Color::RGB(255, 0, 0), Color::WHITE),          // System
+        3 => (Color::WHITE, Color::RGB(0, 100, 0)),          // Hint
+        4 | 16 => (Color::BLUE, Color::WHITE),               // Announcement / LineMessage
+        5 => (Color::WHITE, Color::RGB(165, 42, 42)),        // Group
+        6 => (Color::WHITE, Color::RGB(0, 0, 139)),          // WhisperIn
+        7 => (Color::WHITE, Color::RGB(100, 149, 237)),      // WhisperOut
+        8 => (Color::WHITE, Color::GREEN),                   // Guild
+        10 => (Color::RGB(225, 185, 250), Color::BLUE),      // LevelUp
+        11 => (Color::RGB(139, 0, 0), Color::WHITE),         // System2
+        12 => (Color::RGB(0, 0, 0), Color::RGB(255, 105, 180)), // Relationship (transparent bg)
+        13 => (Color::WHITE, Color::RGB(128, 0, 128)),       // Mentor
+        14 => (Color::RGB(0, 128, 0), Color::WHITE),         // Shout2
+        15 => (Color::RGB(128, 0, 128), Color::WHITE),       // Shout3
+        _ => (Color::WHITE, Color::BLACK),                   // Normal
+    }
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -209,20 +230,49 @@ impl App {
     }
 
     fn push_hint(&mut self, text: &str) {
-        self.game.chat.push(text.to_string());
-        if self.game.chat.len() > 100 {
-            self.game.chat.remove(0);
-        }
+        // 原版客户端提示文字走 ChatType.Hint（白底深绿字）。
+        self.game.push_chat(text.to_string(), 3);
         self.on_chat_message();
     }
 
     // -----------------------------------------------------------------------
-    // 聊天滚动
+    // 聊天过滤 / 配色 / 滚动
     // -----------------------------------------------------------------------
+
+    fn chat_kind_at(&self, index: usize) -> u8 {
+        self.game.chat_types.get(index).copied().unwrap_or(0)
+    }
+
+    /// 某条历史消息是否通过聊天设置里的过滤开关（`true` 表示隐藏该频道）。
+    fn chat_line_visible(&self, index: usize) -> bool {
+        match self.chat_kind_at(index) {
+            0 | 16 => !self.chat_filters[0],
+            6 | 7 => !self.chat_filters[1],
+            1 | 14 | 15 => !self.chat_filters[2],
+            2 | 11 => !self.chat_filters[3],
+            12 => !self.chat_filters[4],
+            13 => !self.chat_filters[5],
+            5 => !self.chat_filters[6],
+            8 => !self.chat_filters[7],
+            _ => true,
+        }
+    }
+
+    /// 过滤后的聊天历史（保持原顺序）。
+    pub(crate) fn visible_chat_lines(&self) -> Vec<(String, u8)> {
+        self.game.chat.iter().enumerate()
+            .filter(|(i, _)| self.chat_line_visible(*i))
+            .map(|(i, text)| (text.clone(), self.chat_kind_at(i)))
+            .collect()
+    }
+
+    fn visible_chat_len(&self) -> usize {
+        (0..self.game.chat.len()).filter(|i| self.chat_line_visible(*i)).count()
+    }
 
     pub(crate) fn on_chat_message(&mut self) {
         let lines = chat_line_count(self.chat_size);
-        let len = self.game.chat.len();
+        let len = self.visible_chat_len();
         // 原本停在底部时，新消息到达自动跟随到底部。
         if self.chat_start + lines + 1 >= len {
             self.chat_start = len.saturating_sub(lines);
@@ -231,12 +281,14 @@ impl App {
 
     pub(crate) fn scroll_chat(&mut self, delta: i32) {
         let lines = chat_line_count(self.chat_size);
-        let len = self.game.chat.len();
+        let len = self.visible_chat_len();
         let max_start = len.saturating_sub(lines);
         if delta > 0 {
             self.chat_start = self.chat_start.saturating_sub(delta as usize);
         } else if delta < 0 {
             self.chat_start = (self.chat_start + (-delta) as usize).min(max_start);
+        } else {
+            self.chat_start = self.chat_start.min(max_start);
         }
     }
 
@@ -373,18 +425,30 @@ impl App {
         let size = self.chat_size.min(2);
         let top = chat_top_y(size);
         self.draw_image(canvas, "Prguse", chat_frame_index(size), CHAT_X, top, false);
+        if self.transparent_chat {
+            // 原版聊天设置“透明”页：聊天框整体半透明。
+            self.ui_fill(canvas, CHAT_X, top, 632, chat_height(size), Color::RGBA(0, 0, 0, 90));
+        }
 
         let line_count = chat_line_count(size);
-        let len = self.game.chat.len();
+        let all = self.visible_chat_lines();
+        let len = all.len();
         let max_start = len.saturating_sub(line_count);
         if self.chat_start > max_start {
             self.chat_start = max_start;
         }
         let start = self.chat_start;
-        let lines: Vec<String> = self.game.chat.iter().skip(start).take(line_count).cloned().collect();
-        for (i, line) in lines.iter().enumerate() {
+        let lines: Vec<(String, u8)> = all.into_iter().skip(start).take(line_count).collect();
+        for (i, (line, kind)) in lines.iter().enumerate() {
             let text = truncate_chars(line, 92);
-            self.draw_text(canvas, &text, CHAT_X + 1, top + 1 + i as i32 * 13, 11, Color::BLACK);
+            let (back, fore) = chat_style(*kind);
+            let ly = top + 1 + i as i32 * 13;
+            if back.a > 0 {
+                let (tw, th) = self.text_metrics(&text, 11, fore);
+                self.ui_fill(canvas, CHAT_X + 1, ly, tw.max(1), th.max(1),
+                    Color::RGBA(back.r, back.g, back.b, 255));
+            }
+            self.draw_text(canvas, &text, CHAT_X + 1, ly, 11, fore);
         }
 
         // 输入框（只在获得焦点时显示，同原版 ChatTextBox）
@@ -487,78 +551,194 @@ impl App {
 
     fn draw_minimap_panel(&mut self, canvas: &mut Canvas<Window>) {
         let (mx, my) = (MINIMAP_X, 0);
-        self.draw_image(canvas, "Prguse", 2090, mx, my, false);
+        let small = self.minimap_small;
+        let (frame, height) = if small { (2091, 45) } else { (2090, 154) };
+        self.draw_image(canvas, "Prguse", frame, mx, my, false);
+        let footer_y = height - 23;
 
-        // 地图底图裁剪绘制（MMap.Lib 帧 mini_map）
-        let map_idx = self.game.mini_map;
-        let map_w = self.game.map_width;
-        let map_h = self.game.map_height;
-        if map_idx > 0 && map_w > 0 && map_h > 0 {
-            let frame = self.gfx.image("MMap", map_idx as usize).map(|t| {
-                let q = t.query();
-                (q.width as f32, q.height as f32)
-            });
-            if let Some((mw, mh)) = frame {
-                let scale_x = mw / map_w as f32;
-                let scale_y = mh / map_h as f32;
-                let mut vx = (scale_x * self.game.x as f32) as i32 - 60;
-                let mut vy = (scale_y * self.game.y as f32) as i32 - 54;
-                if vx + 120 >= mw as i32 { vx = mw as i32 - 120; }
-                if vy + 108 >= mh as i32 { vy = mh as i32 - 108; }
-                if vx < 0 { vx = 0; }
-                if vy < 0 { vy = 0; }
-                let vw = (mw as i32 - vx).clamp(0, 120);
-                let vh = (mh as i32 - vy).clamp(0, 108);
-                if vw > 0 && vh > 0 {
-                    self.draw_src(canvas, "MMap", map_idx as usize,
-                        (vx, vy, vw, vh), (mx + 3, my + 22, vw, vh));
-                }
-
-                // 彩点：玩家白、NPC/AI6 绿、怪物红（跳过死亡与物品）
-                let start_x = vx as f32 / scale_x;
-                let start_y = vy as f32 / scale_y;
-                let dot = |canvas: &mut Canvas<Window>, gx: i32, gy: i32, color: Color| {
-                    let px = mx + 3 + ((gx as f32 - start_x) * scale_x) as i32;
-                    let py = my + 22 + ((gy as f32 - start_y) * scale_y) as i32;
-                    if in_rect(px, py, mx + 3, my + 22, vw, vh) {
-                        canvas.set_draw_color(color);
-                        let _ = canvas.fill_rect(Rect::new(px, py, 2, 2));
+        // 大地图模式：地图底图裁剪绘制（MMap.Lib 帧 mini_map）与彩点。
+        if !small {
+            let map_idx = self.game.mini_map;
+            let map_w = self.game.map_width;
+            let map_h = self.game.map_height;
+            if map_idx > 0 && map_w > 0 && map_h > 0 {
+                let frame = self.gfx.image("MMap", map_idx as usize).map(|t| {
+                    let q = t.query();
+                    (q.width as f32, q.height as f32)
+                });
+                if let Some((mw, mh)) = frame {
+                    let scale_x = mw / map_w as f32;
+                    let scale_y = mh / map_h as f32;
+                    let mut vx = (scale_x * self.game.x as f32) as i32 - 60;
+                    let mut vy = (scale_y * self.game.y as f32) as i32 - 54;
+                    if vx + 120 >= mw as i32 { vx = mw as i32 - 120; }
+                    if vy + 108 >= mh as i32 { vy = mh as i32 - 108; }
+                    if vx < 0 { vx = 0; }
+                    if vy < 0 { vy = 0; }
+                    let vw = (mw as i32 - vx).clamp(0, 120);
+                    let vh = (mh as i32 - vy).clamp(0, 108);
+                    if vw > 0 && vh > 0 {
+                        self.draw_src(canvas, "MMap", map_idx as usize,
+                            (vx, vy, vw, vh), (mx + 3, my + 22, vw, vh));
                     }
-                };
-                dot(canvas, self.game.x, self.game.y, Color::RGB(0, 0, 255));
-                let others: Vec<(i32, i32, bool)> = self.game.others.values()
-                    .map(|p| (p.x, p.y, p.dead)).collect();
-                for (x, y, dead) in others {
-                    if !dead { dot(canvas, x, y, Color::WHITE); }
-                }
-                let npcs: Vec<(i32, i32)> = self.game.npcs.values().map(|n| (n.x, n.y)).collect();
-                for (x, y) in npcs {
-                    dot(canvas, x, y, Color::RGB(0, 255, 50));
-                }
-                let mons: Vec<(i32, i32, bool)> = self.game.monsters.values()
-                    .map(|m| (m.x, m.y, m.dead)).collect();
-                for (x, y, dead) in mons {
-                    if !dead { dot(canvas, x, y, Color::RGB(255, 0, 0)); }
+
+                    // 彩点：玩家/队友蓝、其他玩家白、NPC 绿、怪红（跳过死亡与物品）
+                    let start_x = vx as f32 / scale_x;
+                    let start_y = vy as f32 / scale_y;
+                    let dot = |canvas: &mut Canvas<Window>, gx: i32, gy: i32, color: Color| {
+                        let px = mx + 3 + ((gx as f32 - start_x) * scale_x) as i32;
+                        let py = my + 22 + ((gy as f32 - start_y) * scale_y) as i32;
+                        if in_rect(px, py, mx + 3, my + 22, vw, vh) {
+                            canvas.set_draw_color(color);
+                            let _ = canvas.fill_rect(Rect::new(px, py, 2, 2));
+                        }
+                    };
+                    dot(canvas, self.game.x, self.game.y, Color::RGB(0, 0, 255));
+                    let others: Vec<(i32, i32, bool)> = self.game.others.values()
+                        .map(|p| (p.x, p.y, p.dead)).collect();
+                    for (x, y, dead) in others {
+                        if !dead { dot(canvas, x, y, Color::WHITE); }
+                    }
+                    let npcs: Vec<(i32, i32)> = self.game.npcs.values().map(|n| (n.x, n.y)).collect();
+                    for (x, y) in npcs {
+                        dot(canvas, x, y, Color::RGB(0, 255, 50));
+                    }
+                    let mons: Vec<(i32, i32, bool)> = self.game.monsters.values()
+                        .map(|m| (m.x, m.y, m.dead)).collect();
+                    for (x, y, dead) in mons {
+                        if !dead { dot(canvas, x, y, Color::RGB(255, 0, 0)); }
+                    }
                 }
             }
         }
 
-        // 地图名与坐标
+        // 地图名与坐标（小地图模式底栏上移到 y=22）
         let title = self.game.map_title.clone();
-        self.draw_centered(canvas, &title, mx + 2, my + 2, 120, 18, 11, Color::WHITE);
+        self.draw_centered(canvas, &title, mx + 2, my + 2, 110, 18, 11, Color::WHITE);
         let loc = format!("{}, {}", self.game.x, self.game.y);
-        self.draw_centered(canvas, &loc, mx + 46, my + 131, 56, 18, 10, Color::WHITE);
+        self.draw_centered(canvas, &loc, mx + 46, my + footer_y, 56, 18, 10, Color::WHITE);
 
-        // 按钮：邮件 / 大地图 / 灯光 / 折叠
-        self.draw_ui_button(canvas, "Prguse", 2099, 2100, 2101, mx + 4, my + 131, 20, 20);
-        self.draw_ui_button(canvas, "Prguse", 2096, 2097, 2098, mx + 25, my + 131, 20, 20);
+        // 按钮：邮件 / 大地图 / 灯光 / 折叠（位置随帧高度变化）
+        self.draw_ui_button(canvas, "Prguse", 2099, 2100, 2101, mx + 4, my + footer_y, 20, 20);
+        self.draw_ui_button(canvas, "Prguse", 2096, 2097, 2098, mx + 25, my + footer_y, 20, 20);
         self.draw_ui_button(canvas, "Prguse", 2102, 2103, 2104, mx + 109, my + 3, 16, 15);
-        self.draw_image(canvas, "Prguse", 2093, mx + 102, my + 131, false);
+        self.draw_image(canvas, "Prguse", 2093, mx + 102, my + footer_y, false);
 
-        // DuraStatusPanel 按钮（原版挂在 MiniMap 下方，按钮内部偏移 +20）
+        // DuraStatusPanel 按钮（原版挂在 MiniMap 下方，随小地图帧高度变化；开启面板时用 2110 帧）
         let dx = MINIMAP_X + 86 + 20;
-        let dy = 154;
-        self.draw_ui_button(canvas, "Prguse", 2113, 2111, 2112, dx, dy, 20, 19);
+        let dy = height;
+        if self.show_dura {
+            self.draw_image(canvas, "Prguse", 2110, dx, dy, false);
+        } else {
+            self.draw_ui_button(canvas, "Prguse", 2113, 2111, 2112, dx, dy, 20, 19);
+        }
+
+        if self.show_dura {
+            self.draw_dura_panel(canvas);
+        }
+    }
+
+    /// 原版 `CharacterDuraPanel`（Prguse/2105，位于 ScreenW-61,200；内部各部位对应 2122..2160 帧）。
+    fn draw_dura_panel(&mut self, canvas: &mut Canvas<Window>) {
+        let (px, py) = (W - 61, 200);
+        self.draw_image(canvas, "Prguse", 2105, px, py, false);
+        let (bx, by) = (px + 3, py + 3);
+        self.draw_image(canvas, "Prguse", 2162, bx, by, false);
+
+        // 各部位：槽位、相对 Background 的位置、健康/受损/危险三帧（元组含尺寸，仅用于定位）。
+        const PIECES: [(usize, i32, i32, usize, usize, usize); 14] = [
+            (0, 4, 5, 2125, 2126, 2127),     // Weapon
+            (1, 16, 11, 2149, 2150, 2151),   // Armour
+            (2, 24, 3, 2155, 2156, 2157),    // Helmet
+            (3, 44, 5, 2146, 2147, 2148),    // Torch
+            (4, 3, 67, 2122, 2123, 2124),    // Necklace
+            (5, 3, 43, 2143, 2144, 2145),    // BraceletL
+            (6, 43, 43, 2143, 2144, 2145),   // BraceletR
+            (7, 3, 54, 2131, 2132, 2133),    // RingL
+            (8, 43, 54, 2131, 2132, 2133),   // RingR
+            (9, 16, 54, 2134, 2135, 2136),   // Amulet
+            (10, 23, 23, 2158, 2159, 2160),  // Belt
+            (11, 17, 43, 2152, 2153, 2154),  // Boots
+            (12, 30, 54, 2137, 2137, 2137),  // Stone（仅持久为 0 时显示 2137）
+            (13, 43, 68, 2140, 2141, 2142),  // Mount
+        ];
+        let equipment: Vec<Option<UserItemView>> = (0..14)
+            .map(|slot| self.game.equipment.get(slot).and_then(|e| e.as_ref()).map(|(_, it)| it.clone()))
+            .collect();
+        for &(slot, ox, oy, healthy, warning, danger) in PIECES.iter() {
+            let Some(item) = equipment.get(slot).cloned().flatten() else { continue; };
+            let frame = match slot {
+                9 => {
+                    // 护身符按叠加上限 5000 分三档：>2500 正常、<=2500 警告、<=1000 危险。
+                    if item.count == 0 { None }
+                    else if item.count > 2500 { Some(healthy) }
+                    else if item.count > 1000 { Some(warning) }
+                    else { Some(danger) }
+                }
+                12 => {
+                    // 原版 Stone 仅持久归零时画 2137。
+                    if item.current_dura == 0 { Some(healthy) } else { None }
+                }
+                _ => {
+                    if item.current_dura == 0 {
+                        None
+                    } else {
+                        let warn = item.max_dura / 2;
+                        let danger_at = item.max_dura / 5;
+                        if item.current_dura > warn { Some(healthy) }
+                        else if item.current_dura > danger_at { Some(warning) }
+                        else { Some(danger) }
+                    }
+                }
+            };
+            if let Some(frame) = frame {
+                self.draw_image(canvas, "Prguse", frame, bx + ox, by + oy, false);
+            }
+        }
+    }
+
+    /// 原版 `ChatOptionDialog`（Title/466 过滤页、Title/467 聊天页，224x180，居中）。
+    fn draw_chat_options(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = ((W - 224) / 2, (H - 180) / 2);
+        let tab = self.chat_options_tab;
+        self.draw_image(canvas, "Title", if tab == 0 { 466 } else { 467 }, dx, dy, false);
+
+        // 页签与关闭按钮
+        self.draw_image(canvas, "Title", if tab == 0 { 463 } else { 462 }, dx + 8, dy + 8, false);
+        self.draw_image(canvas, "Title", if tab == 0 { 464 } else { 465 }, dx + 78, dy + 8, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + 198, dy + 3, 21, 21);
+
+        if tab == 0 {
+            let any_on = self.chat_filters.iter().any(|b| *b);
+            self.draw_image(canvas, "Prguse", if any_on { 2086 } else { 2087 }, dx + 74, dy + 47, false);
+            // (x, y, 开启帧, 关闭帧, 过滤器下标)
+            const BOXES: [(i32, i32, usize, usize, usize); 8] = [
+                (40, 69, 2070, 2071, 0),   // General
+                (40, 92, 2074, 2075, 1),   // Whisper
+                (40, 115, 2072, 2073, 2),  // Shout
+                (40, 138, 2084, 2085, 3),  // System
+                (135, 69, 2076, 2077, 4),  // Lover
+                (135, 92, 2078, 2079, 5),  // Mentor
+                (135, 115, 2080, 2081, 6), // Group
+                (135, 138, 2082, 2083, 7), // Guild
+            ];
+            for &(x, y, on, off, idx) in BOXES.iter() {
+                let frame = if self.chat_filters[idx] { on } else { off };
+                self.draw_image(canvas, "Prguse", frame, dx + x, dy + y, false);
+            }
+        } else {
+            let hover = |x, y| self.ui_mouse_in(x, y, 60, 25);
+            let off_hover = hover(dx + 45, dy + 90);
+            let on_hover = hover(dx + 115, dy + 90);
+            let off_frame = if self.transparent_chat { 470 } else if off_hover { 472 } else { 471 };
+            let on_frame = if self.transparent_chat {
+                if on_hover { 475 } else { 474 }
+            } else {
+                473
+            };
+            self.draw_image(canvas, "Title", off_frame, dx + 45, dy + 90, false);
+            self.draw_image(canvas, "Title", on_frame, dx + 115, dy + 90, false);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -973,6 +1153,9 @@ impl App {
         self.draw_hero_behaviour(canvas);
         self.draw_skill_bars(canvas);
 
+        if self.show_chat_options {
+            self.draw_chat_options(canvas);
+        }
         if let Some(dialog) = self.game.npc_dialog.clone() {
             self.draw_npc_dialog(canvas, &dialog);
         }
@@ -992,8 +1175,13 @@ impl App {
         let size = self.chat_size;
         if in_rect(ix, iy, CHAT_X, chat_bar_y(size), 632, 16) { return true; }
         if in_rect(ix, iy, CHAT_X, chat_top_y(size), 632, chat_height(size)) { return true; }
-        if in_rect(ix, iy, MINIMAP_X, 0, 128, 154) { return true; }
-        if in_rect(ix, iy, MINIMAP_X + 86 + 20, 154, 20, 19) { return true; }
+        let mini_h = if self.minimap_small { 45 } else { 154 };
+        if in_rect(ix, iy, MINIMAP_X, 0, 128, mini_h) { return true; }
+        if in_rect(ix, iy, MINIMAP_X + 86 + 20, mini_h, 20, 19) { return true; }
+        if self.show_dura && in_rect(ix, iy, W - 61, 200, 64, 85) { return true; }
+        if self.show_chat_options && in_rect(ix, iy, (W - 224) / 2, (H - 180) / 2, 224, 180) {
+            return true;
+        }
         if in_rect(ix, iy, W - 170, 0, 44, 34) { return true; }
         if self.show_buffs_expanded
             && in_rect(ix, iy, W - 170, 36, 150, self.game.buffs.len() as i32 * 14 + 8)
@@ -1052,6 +1240,50 @@ impl App {
                 }
             }
             return;
+        }
+
+        // 0.5 聊天设置对话框（原版 ChatOptionDialog，居中 224x180）
+        if self.show_chat_options {
+            let (dx, dy) = ((W - 224) / 2, (H - 180) / 2);
+            if in_rect(ix, iy, dx + 198, dy + 3, 21, 21) {
+                self.show_chat_options = false;
+                return;
+            }
+            if in_rect(ix, iy, dx + 8, dy + 8, 72, 24) {
+                self.chat_options_tab = 0;
+                return;
+            }
+            if in_rect(ix, iy, dx + 78, dy + 8, 72, 24) {
+                self.chat_options_tab = 1;
+                return;
+            }
+            if self.chat_options_tab == 0 {
+                if in_rect(ix, iy, dx + 74, dy + 47, 16, 13) {
+                    let turn_on = !self.chat_filters.iter().any(|b| *b);
+                    for f in self.chat_filters.iter_mut() { *f = turn_on; }
+                    return;
+                }
+                const BOXES: [(i32, i32, usize); 8] = [
+                    (40, 69, 0), (40, 92, 1), (40, 115, 2), (40, 138, 3),
+                    (135, 69, 4), (135, 92, 5), (135, 115, 6), (135, 138, 7),
+                ];
+                for &(x, y, idx) in BOXES.iter() {
+                    if in_rect(ix, iy, dx + x, dy + y, 16, 13) {
+                        self.chat_filters[idx] = !self.chat_filters[idx];
+                        return;
+                    }
+                }
+            } else {
+                if in_rect(ix, iy, dx + 45, dy + 90, 60, 25) {
+                    self.transparent_chat = false;
+                    return;
+                }
+                if in_rect(ix, iy, dx + 115, dy + 90, 60, 25) {
+                    self.transparent_chat = true;
+                    return;
+                }
+            }
+            if in_rect(ix, iy, dx, dy, 224, 180) { return; }
         }
 
         // 1. 技能栏（两栏，位于最上层）
@@ -1224,19 +1456,24 @@ impl App {
             }
         }
 
-        // 5. 小地图与持久按钮
-        if in_rect(ix, iy, MINIMAP_X, 0, 128, 154) {
+        // 5. 小地图与持久按钮（折叠模式帧高 45，底栏按钮 y = 帧高 - 23）
+        let mini_h = if self.minimap_small { 45 } else { 154 };
+        let footer_y = mini_h - 23;
+        if in_rect(ix, iy, MINIMAP_X, 0, 128, mini_h) {
             if in_rect(ix, iy, MINIMAP_X + 109, 3, 16, 15) {
-                self.push_hint("小地图折叠暂未开放");
-            } else if in_rect(ix, iy, MINIMAP_X + 4, 131, 20, 20) {
+                self.minimap_small = !self.minimap_small;
+            } else if in_rect(ix, iy, MINIMAP_X + 4, footer_y, 20, 20) {
                 self.push_hint("邮件暂未开放");
-            } else if in_rect(ix, iy, MINIMAP_X + 25, 131, 20, 20) {
+            } else if in_rect(ix, iy, MINIMAP_X + 25, footer_y, 20, 20) {
                 self.push_hint("大地图暂未开放");
             }
             return;
         }
-        if in_rect(ix, iy, MINIMAP_X + 86 + 20, 154, 20, 19) {
-            self.push_hint("装备持久面板暂未开放");
+        if in_rect(ix, iy, MINIMAP_X + 86 + 20, mini_h, 20, 19) {
+            self.show_dura = !self.show_dura;
+            return;
+        }
+        if self.show_dura && in_rect(ix, iy, W - 61, 200, 64, 85) {
             return;
         }
 
@@ -1327,12 +1564,12 @@ impl App {
                 let new_lines = chat_line_count(self.chat_size);
                 // 保持底边锚定：按行差调整顶部行号
                 self.chat_start = top_line.saturating_add(old_lines).saturating_sub(new_lines);
-                let max_start = self.game.chat.len().saturating_sub(new_lines);
+                let max_start = self.visible_chat_len().saturating_sub(new_lines);
                 if self.chat_start > max_start { self.chat_start = max_start; }
                 return;
             }
             if in_rect(ix, iy, CHAT_X + 596, bar_y + 1, 22, 13) {
-                self.push_hint("聊天设置暂未开放");
+                self.show_chat_options = !self.show_chat_options;
                 return;
             }
             return;
@@ -1343,7 +1580,7 @@ impl App {
         let top = chat_top_y(size);
         if in_rect(ix, iy, CHAT_X, top, 632, chat_height(size)) {
             let sx = CHAT_X + 618;
-            let len = self.game.chat.len();
+            let len = self.visible_chat_len();
             let lines = chat_line_count(size);
             let max_start = len.saturating_sub(lines);
             if in_rect(ix, iy, sx, top + 1, 12, 8) {
@@ -1640,5 +1877,71 @@ mod tests {
         // 第二页映射到槽位 46
         app.game_inventory_page = 1;
         assert_eq!(app.item_tooltip_at(10, 38), None);
+    }
+
+    #[test]
+    fn minimap_fold_and_dura_panel_toggle_follow_original() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        // 折叠按钮 ToggleButton @(MINIMAP_X+109, 3)
+        app.game_click_btn((MINIMAP_X + 109 + 5) as f32, 3.0 + 5.0, 0, false);
+        assert!(app.minimap_small);
+        // 折叠后 DuraStatusPanel 按钮随帧高度 45 上移
+        app.game_click_btn((MINIMAP_X + 86 + 20 + 5) as f32, 45.0 + 5.0, 0, false);
+        assert!(app.show_dura);
+        assert!(app.mouse_over_ui(MINIMAP_X + 86 + 20 + 1, 46), "持久按钮属于界面");
+        // 再点一次关闭；展开小地图后按钮回到 y=154
+        app.game_click_btn((MINIMAP_X + 86 + 20 + 5) as f32, 45.0 + 5.0, 0, false);
+        assert!(!app.show_dura);
+        app.game_click_btn((MINIMAP_X + 109 + 5) as f32, 3.0 + 5.0, 0, false);
+        assert!(!app.minimap_small);
+        app.game_click_btn((MINIMAP_X + 86 + 20 + 5) as f32, 154.0 + 5.0, 0, false);
+        assert!(app.show_dura);
+        // 持久面板区域点击被吞掉（不触发世界点击）
+        assert!(app.mouse_over_ui(W - 61 + 10, 200 + 10));
+    }
+
+    #[test]
+    fn chat_options_filter_and_transparency_follow_original() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        app.game.push_chat("普通".into(), 0);
+        app.game.push_chat("系统".into(), 2);
+        app.game.push_chat("提示".into(), 3);
+        assert_eq!(app.visible_chat_lines().len(), 3);
+        // 聊天控制条设置按钮 @(CHAT_X+596, chat_bar_y+1, 22x13)
+        let bar_y = chat_bar_y(app.chat_size);
+        app.game_click_btn((CHAT_X + 596 + 5) as f32, (bar_y + 1 + 5) as f32, 0, false);
+        assert!(app.show_chat_options);
+        let (dx, dy) = ((W - 224) / 2, (H - 180) / 2);
+        // 过滤页“普通”复选框 (40,69) 16x13：勾选后隐藏普通消息
+        app.game_click_btn((dx + 40 + 4) as f32, (dy + 69 + 4) as f32, 0, false);
+        assert!(app.chat_filters[0]);
+        assert_eq!(app.visible_chat_lines().len(), 2);
+        // 全选按钮 (74,47)：当前已有过滤开启（非 AllFiltersOff）→ 原版 ToggleAllFilters 全部关闭
+        app.game_click_btn((dx + 74 + 4) as f32, (dy + 47 + 4) as f32, 0, false);
+        assert!(app.chat_filters.iter().all(|b| !*b));
+        assert_eq!(app.visible_chat_lines().len(), 3);
+        // 全部关闭（AllFiltersOff）时再点全选 → 全部开启
+        app.game_click_btn((dx + 74 + 4) as f32, (dy + 47 + 4) as f32, 0, false);
+        assert!(app.chat_filters.iter().all(|b| *b));
+        // 原版 ChatDialog.Update 的过滤 switch 不包含 Hint，提示消息始终显示。
+        assert_eq!(app.visible_chat_lines().len(), 1, "Hint 不受过滤影响");
+        // 再次点击全部关闭，恢复显示
+        app.game_click_btn((dx + 74 + 4) as f32, (dy + 47 + 4) as f32, 0, false);
+        assert!(app.chat_filters.iter().all(|b| !*b));
+        assert_eq!(app.visible_chat_lines().len(), 3);
+        // 切到聊天页，点“透明” (115,90)
+        app.game_click_btn((dx + 78 + 10) as f32, (dy + 8 + 10) as f32, 0, false);
+        assert_eq!(app.chat_options_tab, 1);
+        app.game_click_btn((dx + 115 + 6) as f32, (dy + 90 + 6) as f32, 0, false);
+        assert!(app.transparent_chat);
+        // 关闭按钮 (198,3)
+        app.game_click_btn((dx + 198 + 6) as f32, (dy + 3 + 6) as f32, 0, false);
+        assert!(!app.show_chat_options);
+        // 原版配色抽查
+        assert_eq!(chat_style(0), (Color::WHITE, Color::BLACK));
+        assert_eq!(chat_style(2).0, Color::RGB(255, 0, 0));
+        assert_eq!(chat_style(3).1, Color::RGB(0, 100, 0));
     }
 }

@@ -218,6 +218,8 @@ struct GameState {
     gold: u32,
     target: Option<u32>,
     chat: Vec<String>,
+    /// 与 `chat` 等长的消息类型（C# `ChatType`，0 普通 / 1 喊话 / 2 系统 / 3 提示）。
+    chat_types: Vec<u8>,
     inventory: Vec<UserItemView>,
     equipment: Vec<Option<(u8, UserItemView)>>,
     magics: Vec<ClientMagicView>,
@@ -228,6 +230,18 @@ struct GameState {
     selected_item: Option<u64>,
     npc_dialog: Option<NpcDialog>,
     last_npc_object_id: Option<u32>,
+}
+
+impl GameState {
+    /// 追加一条聊天并把历史限制在 100 条（与 `chat` 同步裁剪）。
+    pub(crate) fn push_chat(&mut self, text: String, kind: u8) {
+        self.chat.push(text);
+        self.chat_types.push(kind);
+        while self.chat.len() > 100 {
+            self.chat.remove(0);
+            if !self.chat_types.is_empty() { self.chat_types.remove(0); }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +367,16 @@ struct App {
     show_belt: bool,
     belt_flipped: bool,
     show_buffs_expanded: bool,
+    /// 小地图折叠态（原版 MiniMapDialog `_bigMode=false`，帧 2091）。
+    minimap_small: bool,
+    /// 装备持久面板（原版 CharacterDuraPanel）显示状态。
+    show_dura: bool,
+    /// 聊天设置对话框（原版 ChatOptionDialog）及其页签/过滤开关/透明模式。
+    show_chat_options: bool,
+    chat_options_tab: u8,
+    /// 过滤开关（true = 隐藏该频道），顺序 Normal/Whisper/Shout/System/Lover/Mentor/Group/Guild。
+    chat_filters: [bool; 8],
+    transparent_chat: bool,
     last_click: Option<(Instant, i32, i32)>,
     game: GameState,
     net: Option<NetClient>,
@@ -401,6 +425,9 @@ impl App {
             show_character: false, char_page: 0, char_start: 0,
             chat_size: 0, chat_start: 0, chat_filter: 0,
             show_belt: true, belt_flipped: false, show_buffs_expanded: false,
+            minimap_small: false, show_dura: false,
+            show_chat_options: false, chat_options_tab: 0, chat_filters: [false; 8],
+            transparent_chat: false,
             last_click: None,
             game: GameState::default(), net: None, gfx,
             focus: InputFocus::LoginAccount, mouse: (0.0, 0.0), mouse_down: false,
@@ -572,7 +599,7 @@ impl App {
             }
             ServerMessage::MapChanged { info, x, y, direction } => {
                 self.apply_map_info(&info, x, y, direction);
-                self.game.chat.push(format!("传送到地图「{}」", info.title));
+                self.game.push_chat(format!("传送到地图「{}」", info.title), 3);
             }
             ServerMessage::UserInformation(info) => {
                 self.game.object_id = info.object_id;
@@ -672,9 +699,10 @@ impl App {
                 self.game.ground_gold.remove(&object_id);
                 if self.game.target == Some(object_id) { self.game.target = None; }
             }
-            ServerMessage::Chat { message, .. } => {
-                self.game.chat.push(message);
-                if self.game.chat.len() > 100 { self.game.chat.remove(0); }
+            ServerMessage::Chat { message, chat_type } => {
+                // 服务端目前用 0 普通 / 1 系统提示（对应原版 ChatType 0 / 2）。
+                let kind = match chat_type { 0 => 0, 1 => 2, other => other };
+                self.game.push_chat(message, kind);
                 self.on_chat_message();
             }
             ServerMessage::ObjectMonster(m) => {
@@ -764,7 +792,7 @@ impl App {
                 if self.game.effects.len() > 40 { self.game.effects.remove(0); }
             }
             ServerMessage::HealthChanged { hp, mp } => { self.game.hp = hp; self.game.mp = mp; }
-            ServerMessage::Death => { self.game.chat.push("你阵亡了，已在出生点复活".into()); }
+            ServerMessage::Death => { self.game.push_chat("你阵亡了，已在出生点复活".into(), 2); }
             ServerMessage::ObjectDied { object_id, x, y, direction, .. } => {
                 // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
                 if let Some(m) = self.game.monsters.remove(&object_id) {
@@ -778,7 +806,7 @@ impl App {
             }
             ServerMessage::GainExperience { amount } => {
                 self.game.exp += amount as i64;
-                self.game.chat.push(format!("获得 {amount} 点经验"));
+                self.game.push_chat(format!("获得 {amount} 点经验"), 3);
             }
             ServerMessage::NpcResponse { lines } => {
                 if lines.is_empty() {
@@ -786,7 +814,7 @@ impl App {
                 } else {
                     let object_id = self.game.last_npc_object_id.unwrap_or(0);
                     self.game.npc_dialog = Some(NpcDialog { object_id, lines: lines.clone() });
-                    for line in lines { self.game.chat.push(line); }
+                    for line in lines { self.game.push_chat(line, 0); }
                 }
             }
             ServerMessage::NewItemInfo(_) => {}
@@ -833,7 +861,7 @@ impl App {
             }
             ServerMessage::GainGold { amount, total } => {
                 self.game.gold = total;
-                self.game.chat.push(format!("拾取金币 {amount}，当前金币 {total}"));
+                self.game.push_chat(format!("拾取金币 {amount}，当前金币 {total}"), 3);
             }
             ServerMessage::CharacterStats(stats) => {
                 self.game.gold = stats.gold;
@@ -2507,6 +2535,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // 原版 ESC：依次关闭 NPC 对话 / 人物面板 / 背包 / 聊天输入。
                         if app.game.npc_dialog.is_some() {
                             app.game.npc_dialog = None;
+                        } else if app.show_chat_options {
+                            app.show_chat_options = false;
                         } else if app.show_character {
                             app.show_character = false;
                         } else if app.show_bag {

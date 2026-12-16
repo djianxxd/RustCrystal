@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 41 项测试全部通过（client 19、common 17、server 5）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 54 项测试全部通过（client 32、common 17、server 5）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
