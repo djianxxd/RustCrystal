@@ -1042,6 +1042,26 @@ pub struct MapGrid {
 }
 
 impl MapGrid {
+    /// 地图文件缺失时的兜底网格：按出生点与所有 RESPAWN 点的坐标范围
+    /// 构造一个略大的全可走网格，保证刷怪点落格、玩家进图能看见怪，
+    /// 而不是退化成 1×1 假格子导致全场无怪（2026-12-17 实际故障）。
+    pub fn spawn_fallback(start: Option<(i32, i32)>, spawns: &[SpawnInfo]) -> Self {
+        let mut max_x = start.map(|p| p.0).unwrap_or(0);
+        let mut max_y = start.map(|p| p.1).unwrap_or(0);
+        for s in spawns {
+            max_x = max_x.max(s.x + s.spread + 1);
+            max_y = max_y.max(s.y + s.spread + 1);
+        }
+        let width = (max_x.max(64) as usize + 1).min(2048);
+        let height = (max_y.max(64) as usize + 1).min(2048);
+        Self {
+            width,
+            height,
+            walkable: vec![true; width * height],
+            cells: vec![Default::default(); width * height],
+        }
+    }
+
     pub fn in_bounds(&self, x: i32, y: i32) -> bool {
         x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height
     }
@@ -1377,6 +1397,21 @@ mod tests {
         assert!(data.stats.count("Items") > 1000, "物品表应读到真实数据");
         assert!(data.maps.len() > 100, "MapInfo.txt 应读到地图条目");
         assert!(data.maps.iter().any(|m| m.start.is_some()), "应能解析出生安全区");
+    }
+
+    #[test]
+    fn spawn_fallback_covers_spawn_points_and_start() {
+        use crate::data::{MapGrid, SpawnInfo};
+        let spawns = vec![
+            SpawnInfo { x: 288, y: 616, spread: 40, ..Default::default() },
+            SpawnInfo { x: 100, y: 90, spread: 5, ..Default::default() },
+        ];
+        let grid = MapGrid::spawn_fallback(Some((288, 616)), &spawns);
+        // 出生点与刷怪点都必须在兜底网格内且可走。
+        assert!(grid.is_walkable(288, 616));
+        assert!(grid.is_walkable(100, 90));
+        assert!(grid.is_walkable(288 + 40, 616 + 40));
+        assert!(grid.width > 300 && grid.height > 650);
     }
 
     #[test]

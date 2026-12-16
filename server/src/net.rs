@@ -612,9 +612,15 @@ fn enter_game(
     let grid = Arc::new(match load_map_grid(&maps_dir, &map_name) {
         Ok(grid) => grid,
         Err(e) => {
-            push_log(logs, format!("[地图] {map_name}.map 加载失败：{e}"));
-            let fallback = MapGrid { width: 1, height: 1, walkable: vec![true], cells: vec![Default::default()] };
-            fallback
+            // 地图文件缺失时按出生点+刷怪点范围造全可走兜底网格，保证进图能看见怪；
+            // 绝不再退化成 1×1 假格子（那样所有刷怪点落空，玩家一只怪都看不到）。
+            push_log(logs, format!(
+                "[地图] {map_name}.map 加载失败：{e}；使用刷怪点兜底网格（请检查 dist/server/Maps）"
+            ));
+            MapGrid::spawn_fallback(
+                map.as_ref().and_then(|m| m.start),
+                map.as_ref().map(|m| m.spawns.as_slice()).unwrap_or(&[]),
+            )
         }
     });
     {

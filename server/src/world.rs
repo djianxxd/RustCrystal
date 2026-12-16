@@ -963,6 +963,27 @@ mod tests {
         assert_eq!((npc.x, npc.y), (287, 615));
     }
 
+    /// 回归：独立发布的 dist/server 必须自带 Maps/0.map，否则进图退化成 1×1 假格子，
+    /// 所有刷怪点落空，玩家一只怪都看不到（2026-12-17 实际故障）。
+    #[test]
+    fn dist_server_has_maps_and_spawns_monsters() {
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist/server");
+        if !dist.join("Envir/GameData.db").exists() { return; }
+        assert!(dist.join("Maps/0.map").exists(),
+            "dist/server/Maps/0.map 缺失：服务端会退化成 1×1 假格子导致全场无怪");
+        let maps = load_all(&dist).unwrap().maps;
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&dist.join("Maps"), "0").unwrap();
+        assert!(grid.width > 100 && grid.height > 100, "0.map 应加载为真实尺寸格子");
+        let mut state = RuntimeState::new(&dist, PathBuf::from("accounts_dist_test.txt"), true);
+        ensure_world(&mut state, &map, &grid);
+        let origin = map.start.unwrap();
+        let near = state.world.monsters.values()
+            .filter(|m| (m.x - origin.0).abs().max((m.y - origin.1).abs()) <= 60)
+            .count();
+        assert!(near >= 3, "dist 出生点附近应有可见怪物，实际 {near} 只");
+    }
+
     #[test]
     fn town_guards_use_database_ai_and_are_neutral() {
         let (mut guard, maps) = test_state();

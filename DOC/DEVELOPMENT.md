@@ -91,3 +91,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - 远程仓库名：`gitea149`
 - 远程地址：`ssh://git@192.168.100.149:222/djian22/RustMir2.git`
 - 首次推送：`git push -u gitea149 master`
+
+## 独立发布无怪修复（阶段 21）
+- 症状：用户运行 `dist/server` 进图后一只怪都看不到，怀疑刷怪点/重生点问题。服务端逻辑（RESPAWN 解析、按出生点距离优先刷怪、进图下发全部怪物包）本身正确，源码目录测试也能刷出怪。
+- 根因：`dist/server` 缺少 `Maps/*.map` —— 服务端 `maps_dir = <数据根>/Maps`，双击 exe 时数据根就是 `dist/server`。`load_map_grid("0")` 失败后旧代码退化成 1×1 全可走假格子，所有刷怪点坐标越界，只有第一只怪落在 (0,0)，玩家出生在 (288,616) 完全看不到。
+- 双重修复：① 把客户端已有的 7 张 `.map`（含与服务端完全一致的 `0.map`）复制到 `dist/server/Maps`，与构建脚本既有逻辑对齐；② `net.rs` 地图加载失败时改用 `MapGrid::spawn_fallback(start, spawns)` 按出生点+刷怪点范围造全可走网格并打警告日志，绝不再用 1×1 假格子掩盖问题。
+- 新增回归测试 `dist_server_has_maps_and_spawns_monsters`（校验 dist 地图齐全且真实 0.map 能刷出怪）与 `spawn_fallback_covers_spawn_points_and_start`；全量 93 项通过（client 56 / common 27 / server 10），release 打包并更新 dist exe。
+- 排查要点：若独立发布仍无怪，先看服务端日志 `[进游戏] ... 怪物 N / NPC M` 与 `[地图] ... 加载失败` 两行即可定位是刷怪还是地图文件问题。
