@@ -1386,14 +1386,15 @@ impl App {
         if !matches!(anim.action, ACT_WALKING | ACT_RUNNING) {
             return (0, 0);
         }
-        let duration = player_frame_def(anim.action)
-            .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
-            .unwrap_or(600);
+        let (count, interval) = player_frame_def(anim.action)
+            .map(|d| (d.count.max(1), d.interval.max(1) as u64))
+            .unwrap_or((6, 100));
+        let duration = count as u64 * interval;
         let elapsed = now.saturating_duration_since(anim.at).as_millis() as u64;
         if elapsed >= duration {
             return (0, 0);
         }
-        let (ox, oy) = move_offset_px(anim.from, (self.game.x, self.game.y), elapsed, duration);
+        let (ox, oy) = move_offset_px(anim.from, (self.game.x, self.game.y), elapsed, count, interval);
         (-ox, -oy)
     }
 
@@ -2232,15 +2233,27 @@ fn frame_index(def: &LibFrame, action: u8, elapsed_ms: u64) -> i32 {
     }
 }
 
-/// 行走/奔跑插值：返回相对目标格锚点的像素偏移（从起点格线性滑向终点格，同 C# 步行 `OffSetMove`）。
-fn move_offset_px(from: (i32, i32), to: (i32, i32), elapsed_ms: u64, duration_ms: u64) -> (i32, i32) {
-    if from == to || duration_ms == 0 {
+/// 原版行走/奔跑逐帧位移（C# `PlayerObject`/`MonsterObject` 的 `OffSetMove`）：
+/// 动画每帧（默认 100ms）推进一次，每帧前进 `1/count` 格（整数截断），
+/// 再按 C# `x % 2 + x` 对齐到偶数像素；返回相对目标格锚点的像素偏移。
+/// 与逐帧线性插值不同，位置只在帧切换时跳变，保持原版“顿挫”的移动手感。
+fn move_offset_px(from: (i32, i32), to: (i32, i32), elapsed_ms: u64,
+                  count: i32, interval_ms: u64) -> (i32, i32) {
+    if from == to {
         return (0, 0);
     }
-    let remain = 1.0 - (elapsed_ms.min(duration_ms) as f32 / duration_ms as f32);
+    let count = count.max(1);
+    let interval = interval_ms.max(1);
+    let idx = (elapsed_ms / interval).min((count - 1) as u64) as i32;
+    let total_x = (to.0 - from.0) * CELL_W;
+    let total_y = (to.1 - from.1) * CELL_H;
+    // C#：OffSetMove = (int)(-Cell * i / (float)count * (index + 1))，再 x % 2 + x。
+    let step_x = (-(total_x as f32) * (idx + 1) as f32 / count as f32) as i32;
+    let step_y = (-(total_y as f32) * (idx + 1) as f32 / count as f32) as i32;
+    let snap_even = |v: i32| v % 2 + v;
     (
-        ((from.0 - to.0) as f32 * CELL_W as f32 * remain).round() as i32,
-        ((from.1 - to.1) as f32 * CELL_H as f32 * remain).round() as i32,
+        -total_x - snap_even(step_x),
+        -total_y - snap_even(step_y),
     )
 }
 
@@ -2257,15 +2270,16 @@ fn monster_anim_state(gfx: &mut Resources, m: &MonsterView, now: Instant) -> (u8
     match action {
         ACT_STANDING | ACT_DEAD => {}
         ACT_WALKING | ACT_RUNNING => {
-            let duration = gfx::monster_lib_name(m.image)
+            let (count, interval) = gfx::monster_lib_name(m.image)
                 .and_then(|lib| resolve_frame_def(gfx, &lib, m.image, false, m.direction, action))
-                .map(|def| def.count.max(1) as u64 * def.interval.max(1) as u64)
-                .unwrap_or(600);
+                .map(|def| (def.count.max(1), def.interval.max(1) as u64))
+                .unwrap_or((6, 100));
+            let duration = count as u64 * interval;
             if elapsed >= duration {
                 action = if m.dead { ACT_DEAD } else { ACT_STANDING };
                 elapsed_ms = 0;
             } else {
-                offset = move_offset_px(m.move_from, (m.x, m.y), elapsed, duration);
+                offset = move_offset_px(m.move_from, (m.x, m.y), elapsed, count, interval);
             }
         }
         _ => {
@@ -2322,14 +2336,15 @@ fn player_anim_state(action: u8, at: Instant, from: (i32, i32), to: (i32, i32),
     match action {
         ACT_STANDING | ACT_DEAD => {}
         ACT_WALKING | ACT_RUNNING => {
-            let duration = player_frame_def(action)
-                .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
-                .unwrap_or(600);
+            let (count, interval) = player_frame_def(action)
+                .map(|d| (d.count.max(1), d.interval.max(1) as u64))
+                .unwrap_or((6, 100));
+            let duration = count as u64 * interval;
             if elapsed >= duration {
                 action = if dead { ACT_DEAD } else { ACT_STANDING };
                 elapsed_ms = 0;
             } else {
-                offset = move_offset_px(from, to, elapsed, duration);
+                offset = move_offset_px(from, to, elapsed, count, interval);
             }
         }
         _ => {
@@ -2713,13 +2728,17 @@ mod tests {
         assert_eq!(bomb.offset(), 0, "HellBomb 用 skip=-9：每方向只有 1 个帧位");
         assert!(special_monster_frame(9, 0, ACT_STANDING).is_none());
 
-        // 行走插值：起点偏移 -48 像素，半程 -24，终点 0。
-        assert_eq!(move_offset_px((10, 10), (11, 10), 0, 600), (-CELL_W, 0));
-        assert_eq!(move_offset_px((10, 10), (11, 10), 300, 600), (-CELL_W / 2, 0));
-        assert_eq!(move_offset_px((10, 10), (11, 10), 600, 600), (0, 0));
-        assert_eq!(move_offset_px((10, 10), (10, 11), 300, 600), (0, -(CELL_H / 2)));
-        assert_eq!(move_offset_px((10, 10), (10, 10), 100, 600), (0, 0));
-        assert_eq!(move_offset_px((10, 10), (11, 10), 100, 0), (0, 0));
+        // 原版逐帧位移：6 帧 ×100ms，每帧走 1/6 格并偶像素对齐（C# OffSetMove）。
+        // 向右走 1 格（48px）：逐帧相对目标格偏移 -40/-32/-24/-16/-8/0。
+        assert_eq!(move_offset_px((10, 10), (11, 10), 0, 6, 100), (-40, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 100, 6, 100), (-32, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 300, 6, 100), (-16, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 599, 6, 100), (0, 0));
+        assert_eq!(move_offset_px((10, 10), (11, 10), 600, 6, 100), (0, 0));
+        // 向下走 1 格（32px）：-32/6 截断为 -5，再对齐偶数成 -6，故首帧 -26、半程 -10。
+        assert_eq!(move_offset_px((10, 10), (10, 11), 0, 6, 100), (0, -26));
+        assert_eq!(move_offset_px((10, 10), (10, 11), 300, 6, 100), (0, -10));
+        assert_eq!(move_offset_px((10, 10), (10, 10), 100, 6, 100), (0, 0));
     }
 
     #[test]
@@ -2761,10 +2780,10 @@ mod tests {
             image: 9, direction: 2, dead: false,
             action: ACT_WALKING, action_at: t0, move_from: (10, 10),
         };
-        // 默认行走帧表 6 帧 × 100ms = 600ms。
+        // 默认行走帧表 6 帧 × 100ms = 600ms；300ms 为第 4 帧，向右 1 格偏移 -16。
         let (action, elapsed, offset) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(300));
         assert_eq!((action, elapsed), (ACT_WALKING, 300));
-        assert_eq!(offset, (-CELL_W / 2, 0));
+        assert_eq!(offset, (-16, 0));
         let (action, elapsed, offset) = monster_anim_state(&mut gfx, &m, t0 + Duration::from_millis(600));
         assert_eq!((action, elapsed, offset), (ACT_STANDING, 0, (0, 0)));
 
@@ -2851,20 +2870,22 @@ mod tests {
     fn player_anim_state_walks_interpolates_and_reverts() {
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
-        // 行走 6 帧 ×100ms = 600ms；从 (10,10) 走到 (11,10)：偏移相对目标格，起点在左一格。
+        // 行走 6 帧 ×100ms = 600ms；从 (10,10) 走到 (11,10)：逐帧跳步（每帧 1/6 格），首帧已走 8px。
         let (action, elapsed, offset) = player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(0));
         assert_eq!((action, elapsed), (ACT_WALKING, 0));
-        assert_eq!(offset, (-CELL_W, 0));
+        assert_eq!(offset, (-40, 0));
         let (action, elapsed, offset) = player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(300));
         assert_eq!((action, elapsed), (ACT_WALKING, 300));
-        assert_eq!(offset, (-CELL_W / 2, 0));
+        assert_eq!(offset, (-16, 0));
+        // 同一帧内的亚帧时刻位置保持不变（每 100ms 才跳一帧，不做连续插值）。
+        assert_eq!(player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(399)).2, (-16, 0));
         // 播完回到站立、偏移清零。
         assert_eq!(player_anim_state(ACT_WALKING, t0, (10, 10), (11, 10), false, at(600)),
             (ACT_STANDING, 0, (0, 0)));
-        // 奔跑同样 6 帧 ×100ms。
+        // 奔跑同样 6 帧 ×100ms，两格共 96px，每帧 16px。
         let (action, _, offset) = player_anim_state(ACT_RUNNING, t0, (10, 10), (12, 10), false, at(300));
         assert_eq!(action, ACT_RUNNING);
-        assert_eq!(offset, (-CELL_W, 0));
+        assert_eq!(offset, (-32, 0));
         // 攻击 6 帧 ×100ms：播完回站立；受击 3 帧 ×100ms = 300ms。
         assert_eq!(player_anim_state(ACT_ATTACK1, t0, (0, 0), (0, 0), false, at(300)),
             (ACT_ATTACK1, 300, (0, 0)));
@@ -2885,7 +2906,7 @@ mod tests {
         let t0 = Instant::now();
         app.game.self_anim = Some(AnimState { action: ACT_WALKING, at: t0, from: (100, 100) });
         let base = app.world_to_object_screen(101, 100);
-        for (ms, expected_pan) in [(0u64, CELL_W), (300, CELL_W / 2), (600, 0)] {
+        for (ms, expected_pan) in [(0u64, 40), (300, 16), (600, 0)] {
             let now = t0 + Duration::from_millis(ms);
             let pan = app.camera_pan(now);
             assert_eq!(pan, (expected_pan, 0));
@@ -2894,10 +2915,10 @@ mod tests {
             assert_eq!((base.0 + offset.0 + pan.0, base.1 + offset.1 + pan.1), base,
                 "人物在移动中应固定在屏幕焦点 ms={ms}");
         }
-        // 奔跑两格：镜头按相同比例平移，人物锚点不变。
+        // 奔跑两格：镜头按同样的逐帧节拍平移，人物锚点不变。
         app.game.x = 102;
         app.game.self_anim = Some(AnimState { action: ACT_RUNNING, at: t0, from: (100, 100) });
-        assert_eq!(app.camera_pan(t0 + Duration::from_millis(300)), (CELL_W, 0));
+        assert_eq!(app.camera_pan(t0 + Duration::from_millis(300)), (32, 0));
         // 非移动动作与空闲时镜头不偏移。
         app.game.self_anim = Some(AnimState { action: ACT_ATTACK1, at: t0, from: (102, 100) });
         assert_eq!(app.camera_pan(t0 + Duration::from_millis(100)), (0, 0));

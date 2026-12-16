@@ -18,7 +18,7 @@
 - 客户端游戏画面按原版 C# `MapControl` 规则用 `Data/Map/WemadeMir2` 图库渲染：48×32 格、画面偏移 `(10, 11)`、地面层只铺偶数格的 96×64 Back 图与整格大小的 Middle/Front 图，对象层绘制大号 Middle 图、前景物件（底部对齐格下沿）、带 Add 混合的动画图层，并每 100ms 推进一次地图动画计数。
 - 游戏内实体用原版图库帧绘制，与地图对象层按行（y）穿插：
   - NPC：`NPC/{外观:02}.Lib`（外观 1000..1100 用 `Flag`），按库内嵌帧表或 `DefaultNPC`（站立 4 帧 / 450ms）播放站立循环动画，方向偏移 `(count + skip) * dir`，帧自带锚点偏移。
-  - 怪物：按「外观」枚举值取 `Monster/{image:03}.Lib`，特殊外观走 `Dragon`（EvilMir/DragonStatue）、`Monster/247`（HellBomb）、`Siege`（攻城器械）、`Gate`（城门/城墙）、`Pet`（宠物），DragonStatue/CaveStatue/HellBomb 使用原版固定帧表；动作同步 `ObjectAttack`→Attack1、`ObjectStruck`→Struck、`ObjectWalk`/`ObjectRun`→按帧时长在起止格间线性插值滑动并转向，一次性动作播完自动回 Standing（进入视野时已死亡的怪显示 Dead 帧），帧表带 `blend` 的用 Add 混合。
+  - 怪物：按「外观」枚举值取 `Monster/{image:03}.Lib`，特殊外观走 `Dragon`（EvilMir/DragonStatue）、`Monster/247`（HellBomb）、`Siege`（攻城器械）、`Gate`（城门/城墙）、`Pet`（宠物），DragonStatue/CaveStatue/HellBomb 使用原版固定帧表；动作同步 `ObjectAttack`→Attack1、`ObjectStruck`→Struck、`ObjectWalk`/`ObjectRun`→按原版 6 帧 × 100ms 逐帧跳步（每帧走 1/6 格、偶像素对齐，同 C# `OffSetMove`）并转向，一次性动作播完自动回 Standing（进入视野时已死亡的怪显示 Dead 帧），帧表带 `blend` 的用 Add 混合。
   - 尸体：`ObjectDied` 后服务端虽同批 `ObjectRemove`，客户端仍保留尸体播放 `Die` 帧，播完停在 `Dead` 帧，约 2.7 秒后清理。
   - 地面物品与金币：`DNItems.Lib` 帧按非透明包围盒在 48×32 格内居中（同 C# `ItemObject`），金币按金额用 112~116 帧；物品名/金币数标在精灵上方。
   - 其他玩家与自己使用原版纸娃娃分层绘制：按职业/性别/发型/装备叠画衣服（`CArmour`，刺客/弓手替换动作时 `AArmour`/`ARArmour`）、头发（`CHair`/`AHair`/`ARHair`）、武器（`CWeapon`；刺客/弓手职业武器走 `AWeapon`/`ARWeapon`）、武器发光（`CWeaponEffect`，Add 混合）与翅膀（`CHumEffect`）；朝左/上类方向武器先于身体绘制，朝右/下类方向武器最后绘制，弓手职业武器双次叠画；动作按 `FrameSet.Player` 播放 Standing/Walking/Running/Stance/Attack1-4/Spell/Struck/Die/Dead 等，行走/跑步在起止格间线性插值，一次性动作播完回站立，死亡停留 Dead；装备/卸下外观变化由 `PlayerUpdate` 即时同步；怪物名字旁显示血量条与状态图标。
