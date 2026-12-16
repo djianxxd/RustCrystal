@@ -308,6 +308,9 @@ fn apply_actions(
                     }
                 }
             }
+            ScriptAction::PlaySound(sound) => {
+                to_session.push(ServerMessage::PlaySound { sound: *sound });
+            }
             ScriptAction::LocalMessage(message) => {
                 lines.push(message.clone());
             }

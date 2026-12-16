@@ -104,6 +104,8 @@ pub mod ids {
         pub const OBJECT_HEALTH: i16 = 139;
         /// 远程攻击动画（C# `ServerPacketIds.ObjectRangeAttack`，包号 143）。
         pub const OBJECT_RANGE_ATTACK: i16 = 143;
+        /// 服务端触发音效（C# `ServerPacketIds.PlaySound`，包号 268）。
+        pub const PLAY_SOUND: i16 = 268;
         pub const DEATH: i16 = 80;
         pub const OBJECT_DIED: i16 = 81;
         pub const GAIN_EXPERIENCE: i16 = 85;
@@ -1114,6 +1116,8 @@ pub enum ServerMessage {
     HealthChanged { hp: i32, mp: i32 },
     /// 怪物血量百分比（C# `S.ObjectHealth`）。
     ObjectHealth { object_id: u32, percent: u8, expire: u8 },
+    /// 服务端触发音效（C# `S.PlaySound`，body 为 int sound）。
+    PlaySound { sound: i32 },
     Death,
     ObjectDied { object_id: u32, x: i32, y: i32, direction: u8, kind: u8 },
     GainExperience { amount: u32 },
@@ -1741,6 +1745,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::OBJECT_HEALTH => ServerMessage::ObjectHealth {
             object_id: r.u32()?, percent: r.u8()?, expire: r.u8()?,
         },
+        ids::s::PLAY_SOUND => ServerMessage::PlaySound { sound: r.i32()? },
         ids::s::DEATH => ServerMessage::Death,
         ids::s::OBJECT_DIED => ServerMessage::ObjectDied {
             object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?, kind: r.u8()?,
@@ -2228,6 +2233,11 @@ impl ServerMessage {
                 w.u8(*percent);
                 w.u8(*expire);
                 framed(ids::s::OBJECT_HEALTH, w.into_inner())
+            }
+            ServerMessage::PlaySound { sound } => {
+                let mut w = PacketWriter::new();
+                w.i32(*sound);
+                framed(ids::s::PLAY_SOUND, w.into_inner())
             }
             ServerMessage::Death => framed(ids::s::DEATH, Vec::new()),
             ServerMessage::ObjectDied { object_id, x, y, direction, kind } => {
@@ -2854,6 +2864,18 @@ mod tests {
                 assert_eq!((object_id, x, y, target_id, target_x, target_y), (5, 100, 200, 77, 105, 200));
             }
             other => panic!("远程攻击动画解析错误：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn play_sound_packet_roundtrip() {
+        let frame = ServerMessage::PlaySound { sound: 10156 }.encode();
+        let frames = take_frames(&mut frame.clone()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::PLAY_SOUND);
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::PlaySound { sound } => assert_eq!(sound, 10156),
+            other => panic!("PlaySound 包解析错误：{other:?}"),
         }
     }
 

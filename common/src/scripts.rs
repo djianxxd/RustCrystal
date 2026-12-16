@@ -54,6 +54,8 @@ pub enum ScriptAction {
     GiveExp(i64),
     GiveHp(i32),
     GiveMp(i32),
+    /// 播放音效（原版 NPC 脚本 `PLAYSOUND <编号>` / `PLAYMUSIC <编号>`）。
+    PlaySound(i32),
     LocalMessage(String),
     Break,
 }
@@ -393,6 +395,7 @@ fn parse_action(line: &str) -> Option<ScriptAction> {
         "GIVEEXP" => Some(ScriptAction::GiveExp(parts.next()?.parse().ok()?)),
         "GIVEHP" => Some(ScriptAction::GiveHp(parts.next()?.parse().ok()?)),
         "GIVEMP" => Some(ScriptAction::GiveMp(parts.next()?.parse().ok()?)),
+        "PLAYSOUND" | "PLAYMUSIC" => Some(ScriptAction::PlaySound(parts.next()?.parse().ok()?)),
         "GIVEITEM" => {
             let name = parts.next()?.to_string();
             let count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);

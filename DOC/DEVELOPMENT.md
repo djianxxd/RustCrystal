@@ -78,7 +78,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 
 ## 当前边界与后续方向
 
-- 登录、选人与游戏内地图（地面/中层/前景图块）、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的原版纸娃娃均已使用 `.Lib` 帧与动画；音效尚未接入，骑乘/垂钓/弓箭专属动作段（`FrameSet.Player` 其余条目）尚未接入；刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
+- 登录、选人与游戏内地图（地面/中层/前景图块）、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的原版纸娃娃均已使用 `.Lib` 帧与动画；骑乘/垂钓/弓箭专属动作段（`FrameSet.Player` 其余条目）尚未接入；刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
+- **音效系统**：`client/src/audio.rs` 移植 C# `MirSounds/SoundManager` + `SoundList`：`SoundList.lst` 解析编号→文件名（缺号按 `>20000 → M{g}-{n}`、否则 `{i/10:000}-{i%10}` 回退），SDL3 `AudioSpecWAV` 解码立体声取平均/采样率线性重采样到 44.1kHz 单声道 f32 并缓存（5 分钟 TTL、30 秒回收），一条回调式 `open_playback_stream` 常驻由音频线程混音（等价 C# 每帧 `Update()` 补料，一次性音效上限 64、循环音同编号单实例、延迟队列、`StopSound`）。本地触发：走/跑脚步（10001..10004 左右脚交替）、近战挥砍（按武器 `Shape/100` 选 10050..10056）、远程起手、受击 Flinch（10138/10139）、拾取金币/物品（10106/10118）、死亡（10144/10145）；服务端 `S.PlaySound`（包号 268）由 NPC 脚本 `PLAYSOUND/PLAYMUSIC <编号>` 触发，客户端 `handle_event` 播放。音量拖动条同步到引擎增益；无音频设备时保持静音不影响主流程。`dist/client/Sound` 从 `ClientData/Sound` 同步完整 1608 个 wav + 索引表。
 - 召唤兽是简化 Monster 对象，无独立技能；装备特效靠名称关键词与属性列。
 - NPC 脚本仅覆盖常见对话/条件/动作子集，未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。
 - 多地图用活动世界切换实现，单线程事件下可保持状态；若要并发需要按地图拆分锁。

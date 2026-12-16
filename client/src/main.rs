@@ -4,9 +4,11 @@
 //! 按 C# LoginScene / SelectScene 的索引绘制动画与按钮；进入游戏后保留
 //! 地图、战斗、背包、技能、NPC 对话等纵切玩法。
 
+mod audio;
 mod gfx;
 mod ui;
 
+use audio::SoundEngine;
 use gfx::{Resources, FLOOR_ITEMS_LIB};
 use rustcrystal_common::data::{is_guard_ai, MapGrid};
 use rustcrystal_common::library::LibFrame;
@@ -404,6 +406,8 @@ impl Button {
 struct App {
     host: String,
     port: u16,
+    /// 客户端资源根目录（`dist/client`），音效从 `<root>/Sound` 读取。
+    resource_root: PathBuf,
     maps_dir: PathBuf,
     account: String,
     password: String,
@@ -459,6 +463,8 @@ struct App {
     observe: bool,
     volume: u8,
     music_volume: u8,
+    /// 原版 SoundManager 的等效实现（无音频设备时为 None，游戏静音继续）。
+    sound: Option<SoundEngine>,
     ui_scale: u16,
     /// `~` 键按住状态（原版 `CMain.Tilde`，仅 tilde 技能模式下生效）。
     tilde_down: bool,
@@ -481,6 +487,8 @@ struct App {
     next_move_at: Instant,
     /// 下一次可发送 Attack 的最早时间（原版 `GameScene.AttackTime` / `AttackSpeed`）。
     next_attack_at: Instant,
+    /// 脚步左右脚交替（原版 WalkGroundL/R、RunGroundL/R 交替）。
+    footstep_left: bool,
     /// 自动寻路队列（原版 `MapControl.CurrentPath`）：逐格发 Walk/Run，同时用于大地图路径预览。
     auto_path: Vec<(i32, i32)>,
     quit_requested: bool,
@@ -558,13 +566,14 @@ struct App {
 
 impl App {
     fn new(host: String, port: u16, resource_dir: PathBuf, maps_dir: PathBuf) -> Self {
+        let resource_root = resource_dir.clone();
         let mut gfx = Resources::new(resource_dir);
         let status = match gfx.load_font() {
             Ok(()) => format!("RustCrystal SDL3 客户端 · 服务端 {host}:{port}"),
             Err(e) => format!("字体加载失败：{e}"),
         };
         Self {
-            host, port, maps_dir,
+            host, port, resource_root, maps_dir,
             account: String::new(), password: String::new(), nonce: String::new(),
             reg_account: String::new(), reg_password: String::new(), reg_confirm: String::new(),
             status, screen: Screen::Login, characters: Vec::new(), selected: None,
@@ -580,7 +589,7 @@ impl App {
             show_option: false, show_menu: false,
             skill_mode: false, skill_bar: true, effect: true, drop_view: true,
             name_view: true, hp_view: true, new_move: false, observe: false,
-            volume: 100, music_volume: 100, ui_scale: 100,
+            volume: 100, music_volume: 100, sound: None, ui_scale: 100,
             tilde_down: false, volume_drag: None,
             last_click: None,
             game: GameState::default(), net: None, gfx,
@@ -589,6 +598,7 @@ impl App {
             left_ui_block: false, right_ui_block: false,
             next_move_at: Instant::now(),
             next_attack_at: Instant::now(),
+            footstep_left: false,
             auto_path: Vec::new(),
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
@@ -618,6 +628,11 @@ impl App {
 
     fn send(&self, message: ClientMessage) {
         if let Some(net) = &self.net { net.send(message); }
+    }
+
+    /// 播放一次音效（无音频设备时静默，对应 C# `SoundManager.PlaySound`）。
+    fn play_sound(&self, index: i32) {
+        if let Some(engine) = &self.sound { engine.play(index); }
     }
 
     fn apply_map_info(&mut self, info: &MapInfoPacket, x: i32, y: i32, direction: u8) {
@@ -981,7 +996,11 @@ impl App {
                     });
                 }
             }
-            ServerMessage::Struck { .. } => {}
+            ServerMessage::Struck { .. } => {
+                // 原版玩家受击：男/女角色的 Flinch（10138 / 10139）。
+                let flinch = if self.game.gender == 1 { 10139 } else { 10138 };
+                self.play_sound(flinch);
+            }
             ServerMessage::DamageIndicator { damage, kind, object_id } => {
                 let label = if kind == 1 { "MISS".to_string() } else { format!("-{damage}") };
                 if let Some(monster) = self.game.monsters.get_mut(&object_id) {
@@ -1004,7 +1023,15 @@ impl App {
                     monster.hp = (monster.max_hp * percent as i32 / 100).max(0);
                 }
             }
-            ServerMessage::Death => { self.game.push_chat("你阵亡了，已在出生点复活".into(), 2); }
+            ServerMessage::PlaySound { sound } => {
+                // 服务端触发音效（NPC 脚本 / 等级提升等，对应 C# `S.PlaySound`）。
+                if let Some(engine) = &self.sound { engine.play(sound); }
+            }
+            ServerMessage::Death => {
+                self.game.push_chat("你阵亡了，已在出生点复活".into(), 2);
+                let die = if self.game.gender == 1 { 10145 } else { 10144 };
+                if let Some(engine) = &self.sound { engine.play(die); }
+            }
             ServerMessage::ObjectDied { object_id, x, y, direction, .. } => {
                 // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
                 if let Some(m) = self.game.monsters.remove(&object_id) {
@@ -1042,6 +1069,7 @@ impl App {
                 } else {
                     self.game.inventory.push(item.clone());
                 }
+                self.play_sound(10118); // ClickItem
             }
             ServerMessage::DeleteItem { unique_id, count } => {
                 if let Some(slot) = self.game.inventory.iter_mut().find(|v| v.unique_id == unique_id) {
@@ -1074,6 +1102,7 @@ impl App {
             ServerMessage::GainGold { amount, total } => {
                 self.game.gold = total;
                 self.game.push_chat(format!("拾取金币 {amount}，当前金币 {total}"), 3);
+                self.play_sound(10106); // Gold
             }
             ServerMessage::CharacterStats(stats) => {
                 self.game.gold = stats.gold;
@@ -1616,6 +1645,27 @@ impl App {
         if bow { 9 } else { 1 }
     }
 
+    /// 脚步声（原版按地面材质分 10001..10032，这里以 Ground 组近似），左右脚交替。
+    fn play_footstep(&mut self, run: bool) {
+        self.footstep_left = !self.footstep_left;
+        let base = if run { 10003 } else { 10001 }; // RunGroundL/R / WalkGroundL/R
+        self.play_sound(base + if self.footstep_left { 0 } else { 1 });
+    }
+
+    /// 近战挥砍音效（C# `MapObject.Attack` 按武器 `Shape / 100` 选 Swing 10050..10056）。
+    fn weapon_swing_sound(&self) -> i32 {
+        let shape = self.game.equipment.first().and_then(|slot| slot.as_ref())
+            .map(|(_, item)| item.shape / 100).unwrap_or(0);
+        match shape {
+            1 => 10051, // 木剑
+            2 => 10052, // 剑
+            3 => 10053, // 高级剑
+            4 => 10054, // 斧
+            5 => 10055, // 锤/棍
+            _ => 10050, // 短兵器/空手
+        }
+    }
+
     /// 点击怪物：在射程内锁定并立即攻击，超出射程则沿 A* 寻路靠近（原版点怪追击）。
     pub(crate) fn attack_target(&mut self, object_id: u32, mx: i32, my: i32) {
         let (px, py) = (self.game.x, self.game.y);
@@ -1640,8 +1690,11 @@ impl App {
             self.send(ClientMessage::RangeAttack {
                 direction, x: px, y: py, target_id: object_id, target_x: mx, target_y: my,
             });
+            self.play_sound(10052); // 弓弦/远程攻击起手
         } else {
             self.send(ClientMessage::Attack { direction, spell: 0 });
+            let swing = self.weapon_swing_sound();
+            self.play_sound(swing);
         }
     }
 
@@ -1696,8 +1749,11 @@ impl App {
             self.send(ClientMessage::RangeAttack {
                 direction, x: px, y: py, target_id, target_x: mx, target_y: my,
             });
+            self.play_sound(10052);
         } else {
             self.send(ClientMessage::Attack { direction, spell: 0 });
+            let swing = self.weapon_swing_sound();
+            self.play_sound(swing);
         }
     }
 
@@ -1720,6 +1776,7 @@ impl App {
                         self.game.direction = direction;
                         self.next_move_at = now + Duration::from_millis(MOVE_STEP_MS);
                         self.send(ClientMessage::Walk { direction });
+                        self.play_footstep(false);
                     } else {
                         self.auto_path.clear();
                     }
@@ -1748,6 +1805,7 @@ impl App {
             } else {
                 ClientMessage::Walk { direction }
             });
+            self.play_footstep(run);
         } else if !self.self_move_anim_playing(now) && direction != self.game.direction {
             // 静止/被墙挡住时允许原地转向；移动动画期间保持当前朝向，避免滑步时朝向错乱。
             self.game.direction = direction;
@@ -3391,6 +3449,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut app = App::new(host, port, resources, maps);
     app.gfx.set_creator(creator);
+    // 音效设备初始化失败时保持静音，不影响游戏主流程（同 C# Sdl3Audio.Ready 判断）。
+    if let Ok(audio) = sdl.audio() {
+        let sound_dir = app.resource_root.join("Sound");
+        if let Some(engine) = SoundEngine::new(sound_dir, &audio) {
+            engine.set_volume(app.volume);
+            app.sound = Some(engine);
+        }
+    }
 
     let mut event_pump = sdl.event_pump()?;
     let mut text_input_on = false;
@@ -3481,6 +3547,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         app.pump_network();
         let now = Instant::now();
+        if let Some(sound) = &app.sound { sound.update(); }
         app.update_mouse_movement(now);
         app.update_auto_attack(now);
         app.tick_animation();

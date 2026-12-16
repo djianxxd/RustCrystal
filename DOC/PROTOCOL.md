@@ -50,6 +50,8 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 124 | `CharacterStats` | Rust 扩展：装备汇总属性、幸运、暴击、吸血、金币 |
 | 125 / 126 | `GainGold` / `ObjectGold` | Rust 扩展：金币变动与地面金币堆 |
 | 127 | `StatusEffect` | Rust 扩展：Buff / Debuff 图标与持续时间 |
+| 139 / 143 | `ObjectHealth` / `ObjectRangeAttack` | 怪物血量百分比 / 远程攻击动画 |
+| 268 | `PlaySound` | C# 原版：服务端触发音效（`sound: i32`，NPC 脚本 `PLAYSOUND`） |
 
 > 标注为 Rust 扩展的包字段顺序与 C# 原版不完全一致，仅在本项目的服务端/客户端之间使用。
 
@@ -59,4 +61,4 @@ NPC 脚本文本中的 `<文字/@KEY>` 由客户端解析为按钮，点击后�
 
 ## 测试覆盖
 
-`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。
+`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。

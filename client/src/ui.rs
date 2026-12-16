@@ -850,7 +850,10 @@ impl App {
         let (dx, _) = option_origin();
         let local = x - (dx + 159) as f32;
         let pct = ((local / 76.0) * 100.0).floor().clamp(0.0, 100.0) as u8;
-        if which == 0 { self.volume = pct; } else { self.music_volume = pct; }
+        if which == 0 {
+            self.volume = pct;
+            if let Some(engine) = &self.sound { engine.set_volume(pct); }
+        } else { self.music_volume = pct; }
     }
 
     /// 原版 `ChangeSkillMode(ctrl)`：`None` 对应左键（~）按钮，`Some(true)` 对应右键（Ctrl）按钮。
