@@ -1263,11 +1263,17 @@ impl App {
         self.draw_image(canvas, "Title", 40, 468, 20, false);
         // 服务器名标签（原版 ServerLabel，水平居中于 155x17 区域）。
         self.draw_text(canvas, "热血传奇", 485, 62, 17, Color::RGB(232, 210, 160));
-        // 底部状态条先画，原版底部按钮位于 ScreenHeight-32（736..761），需叠在状态条之上才不会被遮挡。
-        let bar_y = SCREEN_H as i32 - 28;
-        Self::draw_panel(canvas, 0, bar_y, SCREEN_W as i32, 28);
-        let status: String = self.status.chars().take(8).collect();
-        self.draw_text(canvas, &status, 12, bar_y + 6, 15, Color::RGB(240, 206, 128));
+        // 状态提示框放在顶部“热血传奇”名称下方居中（原版选人界面底部无状态条，底部留给 5 个按钮）。
+        let (sx, sy, sw, sh) = (412, 90, 200, 24);
+        Self::draw_panel(canvas, sx, sy, sw, sh);
+        let status: String = {
+            let mut s: String = self.status.chars().take(13).collect();
+            if self.status.chars().count() > 13 { s.push('…'); }
+            s
+        };
+        let tw = status.chars().count() as i32 * 14;
+        self.draw_text(canvas, &status, sx + (sw - tw).max(4) / 2, sy + 5, 14,
+            Color::RGB(240, 206, 128));
 
         let entries: Vec<_> = self.characters.iter().take(4).cloned().collect();
         for (i, info) in entries.iter().enumerate() {
