@@ -377,6 +377,26 @@ struct App {
     /// 过滤开关（true = 隐藏该频道），顺序 Normal/Whisper/Shout/System/Lover/Mentor/Group/Guild。
     chat_filters: [bool; 8],
     transparent_chat: bool,
+    /// 原版 OptionDialog（系统设置）与 MenuDialog（主菜单）显示状态。
+    show_option: bool,
+    show_menu: bool,
+    /// 原版 `Settings` 开关：技能模式（true = ~ + F1~F8 触发第二栏，false = Ctrl + F1~F8）、
+    /// 技能栏/特效/掉落名字/角色名字/血球文本显示、新移动方式、观察模式。
+    skill_mode: bool,
+    skill_bar: bool,
+    effect: bool,
+    drop_view: bool,
+    name_view: bool,
+    hp_view: bool,
+    new_move: bool,
+    observe: bool,
+    volume: u8,
+    music_volume: u8,
+    ui_scale: u16,
+    /// `~` 键按住状态（原版 `CMain.Tilde`，仅 tilde 技能模式下生效）。
+    tilde_down: bool,
+    /// 正在拖动的音量条（0 音效 / 1 音乐）。
+    volume_drag: Option<u8>,
     last_click: Option<(Instant, i32, i32)>,
     game: GameState,
     net: Option<NetClient>,
@@ -428,6 +448,11 @@ impl App {
             minimap_small: false, show_dura: false,
             show_chat_options: false, chat_options_tab: 0, chat_filters: [false; 8],
             transparent_chat: false,
+            show_option: false, show_menu: false,
+            skill_mode: false, skill_bar: true, effect: true, drop_view: true,
+            name_view: true, hp_view: true, new_move: false, observe: false,
+            volume: 100, music_volume: 100, ui_scale: 100,
+            tilde_down: false, volume_drag: None,
             last_click: None,
             game: GameState::default(), net: None, gfx,
             focus: InputFocus::LoginAccount, mouse: (0.0, 0.0), mouse_down: false,
@@ -984,7 +1009,14 @@ impl App {
     fn on_key(&mut self, code: Keycode, mods: Mod) {
         if self.door_opening { return; }
         if self.screen == Screen::Game {
-            // F1..F8 施放技能栏 1，Ctrl+F1..F8 施放技能栏 2（原版 SkillBarDialog 的 1/2 栏绑定）。
+            // 原版 `CMain.KeyDown`：~ 键按住标记，用于 tilde 技能模式下触发第二栏。
+            if code == Keycode::Grave {
+                self.tilde_down = true;
+                return;
+            }
+            // F1..F8 施放技能栏（原版 KeyBindSettings 的 Bar1/Bar2 绑定）：
+            // Ctrl 模式（默认）：F1..F8 = 栏 1，Ctrl+F1..F8 = 栏 2；
+            // ~ 模式：F1..F8 = 栏 1，~+F1..F8 = 栏 2（Ctrl 不再触发）。
             let f_slot = match code {
                 Keycode::F1 => Some(0usize), Keycode::F2 => Some(1), Keycode::F3 => Some(2),
                 Keycode::F4 => Some(3), Keycode::F5 => Some(4), Keycode::F6 => Some(5),
@@ -992,7 +1024,9 @@ impl App {
             };
             if let Some(slot) = f_slot {
                 let ctrl = mods.contains(Mod::LCTRLMOD) || mods.contains(Mod::RCTRLMOD);
-                self.cast_bar_slot(if ctrl { 1 } else { 0 }, slot);
+                if let Some(bar) = self.skill_bar_for_fkey(ctrl) {
+                    self.cast_bar_slot(bar, slot);
+                }
                 return;
             }
             if self.focus == InputFocus::Chat {
@@ -1012,6 +1046,9 @@ impl App {
                 Keycode::B => { self.show_bag = !self.show_bag; return; }
                 Keycode::C => { self.toggle_character_page(0); return; }
                 Keycode::N => { self.toggle_character_page(3); return; }
+                // 原版 Options 默认 F12 / O；R 开关技能栏（GameScene_KeyDown Skillbar）。
+                Keycode::F12 | Keycode::O => { self.show_option = !self.show_option; return; }
+                Keycode::R => { self.skill_bar = !self.skill_bar; return; }
                 _ => {}
             }
         }
@@ -1098,6 +1135,24 @@ impl App {
         let Some(anim) = self.game.self_anim else { return false; };
         matches!(anim.action, ACT_WALKING | ACT_RUNNING)
             && now.saturating_duration_since(anim.at).as_millis() < MOVE_STEP_MS as u128
+    }
+
+    /// F1..F8 在当前技能模式与修饰键下对应的技能栏（原版 KeyBindSettings 的
+    /// RequireCtrl / RequireTilde 匹配规则）；没有匹配的绑定返回 `None`。
+    pub(crate) fn skill_bar_for_fkey(&self, ctrl: bool) -> Option<usize> {
+        if self.skill_mode {
+            if self.tilde_down {
+                Some(1)
+            } else if ctrl {
+                None
+            } else {
+                Some(0)
+            }
+        } else if ctrl {
+            Some(1)
+        } else {
+            Some(0)
+        }
     }
 
     fn cast_slot(&mut self, slot: usize) {
@@ -1886,9 +1941,11 @@ impl App {
                     canvas.set_draw_color(Color::RGB(255, 208, 64));
                     let _ = canvas.fill_rect(Rect::new(cx - 6, feet - 16, 12, 12));
                 }
-                let top = sprite.map(|(_, y)| y).unwrap_or(feet - 16);
-                self.draw_text(canvas, &label, centered(&label, 11), top - 16, 11,
-                    Color::RGB(255, 226, 110));
+                if self.drop_view {
+                    let top = sprite.map(|(_, y)| y).unwrap_or(feet - 16);
+                    self.draw_text(canvas, &label, centered(&label, 11), top - 16, 11,
+                        Color::RGB(255, 226, 110));
+                }
             }
             WorldMarker::GroundItem { name, image } => {
                 let sprite = self.draw_ground_item(canvas, *image as i32, (sx, sy));
@@ -1896,23 +1953,31 @@ impl App {
                     canvas.set_draw_color(Color::RGB(224, 196, 88));
                     let _ = canvas.fill_rect(Rect::new(cx - 6, feet - 15, 12, 12));
                 }
-                let top = sprite.map(|(_, y)| y).unwrap_or(feet - 15);
-                self.draw_text(canvas, name, centered(name, 11), top - 16, 11,
-                    Color::RGB(232, 210, 152));
+                // 原版 `Settings.DropView` 控制地面掉落物名字。
+                if self.drop_view {
+                    let top = sprite.map(|(_, y)| y).unwrap_or(feet - 15);
+                    self.draw_text(canvas, name, centered(name, 11), top - 16, 11,
+                        Color::RGB(232, 210, 152));
+                }
             }
             WorldMarker::Npc { name, image, dir } => {
                 let anim_ms = self.map_anim as u64 * 100;
                 let sprite = self.draw_npc_sprite(canvas, *image, *dir, anim_ms, (sx, sy));
-                let label_y = match sprite {
-                    Some((_, top)) => (top - 16).min(sy - 4),
-                    None => {
-                        canvas.set_draw_color(Color::RGB(60, 190, 180));
-                        let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
-                        feet - 46
-                    }
-                };
-                self.draw_text(canvas, name, centered(name, 12), label_y, 12,
-                    Color::RGB(180, 240, 230));
+                if self.name_view {
+                    let label_y = match sprite {
+                        Some((_, top)) => (top - 16).min(sy - 4),
+                        None => {
+                            canvas.set_draw_color(Color::RGB(60, 190, 180));
+                            let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
+                            feet - 46
+                        }
+                    };
+                    self.draw_text(canvas, name, centered(name, 12), label_y, 12,
+                        Color::RGB(180, 240, 230));
+                } else if sprite.is_none() {
+                    canvas.set_draw_color(Color::RGB(60, 190, 180));
+                    let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
+                }
             }
             WorldMarker::Monster { name, hp, max_hp, buffs, targeted,
                                    image, dir, action, elapsed_ms, .. } => {
@@ -1930,21 +1995,23 @@ impl App {
                         feet - 42
                     }
                 };
-                if *max_hp > 0 {
-                    canvas.set_draw_color(Color::RGB(110, 230, 100));
-                    let ratio = ((*hp).max(0) as f32 / (*max_hp).max(1) as f32).clamp(0.0, 1.0);
-                    let _ = canvas.fill_rect(Rect::new(cx - 12, label_y + 12, (24.0 * ratio) as u32, 3));
+                if self.name_view {
+                    if *max_hp > 0 {
+                        canvas.set_draw_color(Color::RGB(110, 230, 100));
+                        let ratio = ((*hp).max(0) as f32 / (*max_hp).max(1) as f32).clamp(0.0, 1.0);
+                        let _ = canvas.fill_rect(Rect::new(cx - 12, label_y + 12, (24.0 * ratio) as u32, 3));
+                    }
+                    if !buffs.is_empty() {
+                        let icons: String = buffs.iter()
+                            .map(|b| match b { 1 => "毒", 2 => "麻", 3 => "冰", _ => "?" })
+                            .collect();
+                        self.draw_text(canvas, &icons, centered(&icons, 11), label_y - 16, 11,
+                            Color::RGB(180, 240, 180));
+                    }
+                    let label = format!("{} {}", name, hp);
+                    self.draw_text(canvas, &label, centered(&label, 11), label_y, 11,
+                        if *targeted { Color::RGB(255, 150, 120) } else { Color::RGB(255, 210, 170) });
                 }
-                if !buffs.is_empty() {
-                    let icons: String = buffs.iter()
-                        .map(|b| match b { 1 => "毒", 2 => "麻", 3 => "冰", _ => "?" })
-                        .collect();
-                    self.draw_text(canvas, &icons, centered(&icons, 11), label_y - 16, 11,
-                        Color::RGB(180, 240, 180));
-                }
-                let label = format!("{} {}", name, hp);
-                self.draw_text(canvas, &label, centered(&label, 11), label_y, 11,
-                    if *targeted { Color::RGB(255, 150, 120) } else { Color::RGB(255, 210, 170) });
             }
             WorldMarker::Corpse { image, dir, elapsed_ms } => {
                 let _ = self.draw_corpse_sprite(canvas, *image, *dir, *elapsed_ms, (sx, sy));
@@ -1966,13 +2033,17 @@ impl App {
                     }
                 };
                 if let Some(name) = name {
-                    self.draw_text(canvas, name, centered(name, 11), label_y, 11,
-                        Color::RGB(180, 210, 255));
+                    if self.name_view {
+                        self.draw_text(canvas, name, centered(name, 11), label_y, 11,
+                            Color::RGB(180, 210, 255));
+                    }
                 }
             }
             WorldMarker::Effect { text } => {
-                self.draw_text(canvas, text, centered(text, 16), sy - 8, 16,
-                    Color::RGB(255, 200, 90));
+                if self.effect {
+                    self.draw_text(canvas, text, centered(text, 16), sy - 8, 16,
+                        Color::RGB(255, 200, 90));
+                }
             }
         }
     }
@@ -2535,6 +2606,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // 原版 ESC：依次关闭 NPC 对话 / 人物面板 / 背包 / 聊天输入。
                         if app.game.npc_dialog.is_some() {
                             app.game.npc_dialog = None;
+                        } else if app.show_option {
+                            app.show_option = false;
+                            app.volume_drag = None;
+                        } else if app.show_menu {
+                            app.show_menu = false;
                         } else if app.show_chat_options {
                             app.show_chat_options = false;
                         } else if app.show_character {
@@ -2553,6 +2629,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::KeyDown { keycode: Some(code), repeat: false, keymod, .. } => app.on_key(code, keymod),
+                Event::KeyUp { keycode: Some(Keycode::Grave), .. } => app.tilde_down = false,
                 Event::TextInput { text, .. } => app.on_text(&text),
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => {
                     app.mouse = (x, y);
@@ -2596,6 +2673,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.mouse_down = false;
                     app.mouse_left = false;
                     app.left_ui_block = false;
+                    app.volume_drag = None;
                 }
                 Event::MouseButtonUp { mouse_btn: MouseButton::Right, .. } => {
                     app.mouse_right = false;
@@ -2606,7 +2684,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.scroll_chat(if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 });
                     }
                 }
-                Event::MouseMotion { x, y, .. } => app.mouse = (x, y),
+                Event::MouseMotion { x, y, .. } => {
+                    app.mouse = (x, y);
+                    // 原版 OptionDialog 音量条按下后拖动（ActiveControl 持续接收 MouseMove）。
+                    if app.screen == Screen::Game && app.mouse_left {
+                        app.option_volume_drag(x, y);
+                    }
+                }
                 _ => {}
             }
         }

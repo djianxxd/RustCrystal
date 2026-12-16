@@ -22,6 +22,44 @@ const CHAR_PAGE_Y: i32 = CHAR_Y + 90; // 90
 /// 聊天框底边固定（初始 y=671 + 高 68 = 739）。
 const CHAT_BOTTOM_Y: i32 = H - 29; // 739
 
+/// 原版 `OptionDialog`（Title/411，260x356）居中显示。
+const OPTION_W: i32 = 260;
+const OPTION_H: i32 = 356;
+/// 原版 `MenuDialog`（Title/567，36x282）贴在主界面右侧（`W-36, MAIN_Y-282+15`）。
+const MENU_W: i32 = 36;
+const MENU_H: i32 = 282;
+
+pub(crate) fn option_origin() -> (i32, i32) {
+    ((W - OPTION_W) / 2, (H - OPTION_H) / 2)
+}
+
+pub(crate) fn menu_origin() -> (i32, i32) {
+    (W - MENU_W, MAIN_Y - MENU_H + 15)
+}
+
+/// OptionDialog 各开关行 y（原版按钮 Location y）：SkillMode / SkillBar / Effect /
+/// DropView / NameView / HPView / Observe / NewMove。
+const OPTION_ROWS: [i32; 8] = [68, 93, 118, 143, 168, 193, 271, 296];
+
+/// OptionDialog 某行状态按钮帧（原版 `OptionPanel_BeforeDraw`）：
+/// 返回 (开启帧, 关闭帧, 开启按下帧, 关闭按下帧)。
+pub(crate) fn option_row_frames(row: u8, value: bool) -> (usize, usize, usize, usize) {
+    match row {
+        0 => if value { (452, 453, 451, 454) } else { (450, 455, 451, 454) },
+        5 => if value { (464, 465, 463, 466) } else { (462, 467, 463, 466) },
+        7 => if value { (853, 848, 853, 850) } else { (851, 850, 853, 850) },
+        _ => if value { (458, 459, 457, 460) } else { (456, 461, 457, 460) },
+    }
+}
+
+/// 窗口缩放档位：(百分比, 文案, 相对 OptionDialog 左边 x)。
+pub(crate) const SCALE_OPTIONS: [(u16, &str, i32); 4] = [
+    (100, "100%", 140),
+    (125, "125%", 170),
+    (150, "150%", 200),
+    (200, "200%", 230),
+];
+
 /// 14 个装备槽相对 `CharacterPage` 左上角的坐标（顺序同协议 `EquipmentSlot`）：
 /// Weapon, Armour, Helmet, Torch, Necklace, BraceletL, BraceletR, RingL, RingR,
 /// Amulet, Belt, Boots, Stone, Mount。
@@ -350,13 +388,27 @@ impl App {
                 (51, 80 - mp_h, 50, mp_h), (orb_x + 51, orb_y + 80 - mp_h, 50, mp_h));
         }
 
-        let hp_text = format!("HP {hp}/{max_hp}");
-        let hp_w = self.text_metrics(&hp_text, 11, Color::WHITE).0;
-        self.draw_text(canvas, &hp_text, orb_x + 50 - hp_w / 2, orb_y + 27 - 2, 11, Color::WHITE);
-        if !hp_only {
-            let mp_text = format!("MP {mp}/{max_mp} ");
-            let mp_w = self.text_metrics(&mp_text, 11, Color::WHITE).0;
-            self.draw_text(canvas, &mp_text, orb_x + 50 - mp_w / 2, orb_y + 42 - 2, 11, Color::WHITE);
+        if self.hp_view {
+            let hp_text = format!("HP {hp}/{max_hp}");
+            let hp_w = self.text_metrics(&hp_text, 11, Color::WHITE).0;
+            self.draw_text(canvas, &hp_text, orb_x + 50 - hp_w / 2, orb_y + 27 - 2, 11, Color::WHITE);
+            if !hp_only {
+                let mp_text = format!("MP {mp}/{max_mp} ");
+                let mp_w = self.text_metrics(&mp_text, 11, Color::WHITE).0;
+                self.draw_text(canvas, &mp_text, orb_x + 50 - mp_w / 2, orb_y + 42 - 2, 11, Color::WHITE);
+            }
+        } else {
+            // 原版 Settings.HPView=false：TopLabel @(9,20) 两行、BottomLabel @(9,50)（相对 HealthOrb，
+            // 即 MainDialog 的 y=50 / y=80），宽 85 居中。
+            if hp_only {
+                self.draw_centered(canvas, &format!("{hp}"), mx + 9, my + 50, 85, 12, 11, Color::WHITE);
+                self.draw_centered(canvas, "--", mx + 9, my + 62, 85, 12, 11, Color::WHITE);
+                self.draw_centered(canvas, &format!("{max_hp}"), mx + 9, my + 80, 85, 12, 11, Color::WHITE);
+            } else {
+                self.draw_centered(canvas, &format!(" {hp}    {mp} "), mx + 9, my + 50, 85, 12, 11, Color::WHITE);
+                self.draw_centered(canvas, "---------------", mx + 9, my + 62, 85, 12, 11, Color::WHITE);
+                self.draw_centered(canvas, &format!(" {max_hp}    {max_mp} "), mx + 9, my + 80, 85, 12, 11, Color::WHITE);
+            }
         }
 
         // 等级 / 角色名
@@ -738,6 +790,134 @@ impl App {
             };
             self.draw_image(canvas, "Title", off_frame, dx + 45, dy + 90, false);
             self.draw_image(canvas, "Title", on_frame, dx + 115, dy + 90, false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 系统设置（OptionDialog）与主菜单（MenuDialog）
+    // -----------------------------------------------------------------------
+
+    /// 原版 `OptionDialog`（Title/411，260x356，居中）：开关行 + 音量条 + 窗口缩放。
+    fn draw_option_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = option_origin();
+        self.draw_image(canvas, "Title", 411, dx, dy, false);
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, dx + OPTION_W - 26, dy + 5, 21, 21);
+
+        let values = [
+            self.skill_mode, self.skill_bar, self.effect, self.drop_view,
+            self.name_view, self.hp_view, self.observe, self.new_move,
+        ];
+        for (row, &value) in values.iter().enumerate() {
+            let y = OPTION_ROWS[row];
+            let lib = if row == 7 { "Title" } else { "Prguse2" };
+            let (on_f, off_f, on_p, off_p) = option_row_frames(row as u8, value);
+            let on_hover = self.ui_mouse_in(dx + 159, dy + y, 36, 17);
+            let off_hover = self.ui_mouse_in(dx + 201, dy + y, 36, 17);
+            let on_idx = if on_hover && self.mouse_down { on_p } else { on_f };
+            let off_idx = if off_hover && self.mouse_down { off_p } else { off_f };
+            self.draw_image(canvas, lib, on_idx, dx + 159, dy + y, false);
+            self.draw_image(canvas, lib, off_idx, dx + 201, dy + y, false);
+        }
+
+        // 音量条（Prguse2/468 76x19 裁剪，滑块 Prguse/20 8x22）
+        self.draw_option_volume(canvas, dx, dy, 225, 218, self.volume);
+        self.draw_option_volume(canvas, dx, dy, 251, 244, self.music_volume);
+
+        // 底部窗口缩放行（rowY = Size.Height - 34）
+        let row_y = OPTION_H - 34;
+        self.draw_text(canvas, "窗口缩放", dx + 40, dy + row_y - 1, 11, Color::RGB(230, 210, 170));
+        for (pct, label, x) in SCALE_OPTIONS {
+            let color = if self.ui_scale == pct { Color::RGB(255, 210, 80) } else { Color::GRAY };
+            self.draw_text(canvas, label, dx + x, dy + row_y - 1, 11, color);
+        }
+    }
+
+    fn draw_option_volume(&mut self, canvas: &mut Canvas<Window>, dx: i32, dy: i32,
+                          bar_y: i32, slider_y: i32, value: u8) {
+        let pct = value.min(100) as i32;
+        let w = ((76 - 2) * pct) / 100;
+        if w > 0 {
+            self.draw_src(canvas, "Prguse2", 468, (0, 0, w, 19), (dx + 159, dy + bar_y, w, 19));
+        }
+        let sx = if w > 0 { dx + 159 + w } else { dx + 159 };
+        self.draw_image(canvas, "Prguse", 20, sx, dy + slider_y, false);
+    }
+
+    /// 拖动音量条：x 相对音量条左端（宽 76）换算 0..100。
+    pub(crate) fn option_volume_drag(&mut self, x: f32, _y: f32) {
+        if !self.show_option { return; }
+        let Some(which) = self.volume_drag else { return; };
+        let (dx, _) = option_origin();
+        let local = x - (dx + 159) as f32;
+        let pct = ((local / 76.0) * 100.0).floor().clamp(0.0, 100.0) as u8;
+        if which == 0 { self.volume = pct; } else { self.music_volume = pct; }
+    }
+
+    /// 原版 `ChangeSkillMode(ctrl)`：`None` 对应左键（~）按钮，`Some(true)` 对应右键（Ctrl）按钮。
+    pub(crate) fn change_skill_mode(&mut self, ctrl: Option<bool>) {
+        if self.skill_mode || ctrl == Some(true) {
+            self.skill_mode = false;
+            self.push_hint("技能模式：Ctrl + F1~F8 释放第二栏");
+        } else if !self.skill_mode || ctrl == Some(false) {
+            self.skill_mode = true;
+            self.push_hint("技能模式：按住 ~ + F1~F8 释放第二栏");
+        }
+    }
+
+    fn option_click(&mut self, row: u8, on: bool) {
+        match row {
+            0 => {
+                if on {
+                    self.change_skill_mode(None);
+                } else {
+                    self.change_skill_mode(Some(true));
+                }
+            }
+            1 => self.skill_bar = on,
+            2 => self.effect = on,
+            3 => self.drop_view = on,
+            4 => self.name_view = on,
+            5 => {
+                self.hp_view = on;
+                self.push_hint(if on { "HP/MP 显示：数值/上限" } else { "HP/MP 显示：经典分栏" });
+            }
+            6 => {
+                self.observe = on;
+                self.send(ClientMessage::Chat { message: "@ALLOWOBSERVE".into() });
+                self.push_hint(if on { "已请求开启观察模式" } else { "已请求关闭观察模式" });
+            }
+            7 => {
+                self.new_move = on;
+                self.push_hint(if on { "已切换为新移动方式" } else { "已切换为经典移动方式" });
+            }
+            _ => {}
+        }
+    }
+
+    /// 原版 `MenuDialog`（Title/567，36x282）：退出/登出/帮助/按键/排行榜/宠物/坐骑/钓鱼/
+    /// 好友/师徒/婚姻/组队/行会。
+    fn draw_menu_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        let (dx, dy) = menu_origin();
+        self.draw_image(canvas, "Title", 567, dx, dy, false);
+        // 顺序：Exit, Logout, Help, KeyboardLayout, Ranking, Creature, Mount,
+        // Fishing, Friend, Mentor, Relationship, Group, Guild（Crafting @107 在原版隐藏）
+        const BUTTONS: [(&str, usize, usize, usize, i32); 13] = [
+            ("Title", 633, 634, 635, 12),
+            ("Title", 636, 637, 638, 31),
+            ("Prguse", 1970, 1971, 1972, 50),
+            ("Prguse", 1973, 1974, 1975, 69),
+            ("Prguse", 2000, 2001, 2002, 88),
+            ("Prguse2", 431, 432, 433, 126),
+            ("Prguse", 1976, 1977, 1978, 145),
+            ("Prguse", 1979, 1980, 1981, 164),
+            ("Prguse", 1982, 1983, 1984, 183),
+            ("Prguse", 1985, 1986, 1987, 202),
+            ("Prguse", 1988, 1989, 1990, 221),
+            ("Prguse", 1991, 1992, 1993, 240),
+            ("Prguse", 1994, 1995, 1996, 259),
+        ];
+        for (lib, normal, hover, pressed, y) in BUTTONS {
+            self.draw_ui_button(canvas, lib, normal, hover, pressed, dx + 3, dy + y, 32, 18);
         }
     }
 
@@ -1153,10 +1333,18 @@ impl App {
         }
         self.draw_buffs_dialog(canvas);
         self.draw_hero_behaviour(canvas);
-        self.draw_skill_bars(canvas);
+        if self.skill_bar {
+            self.draw_skill_bars(canvas);
+        }
 
         if self.show_chat_options {
             self.draw_chat_options(canvas);
+        }
+        if self.show_option {
+            self.draw_option_dialog(canvas);
+        }
+        if self.show_menu {
+            self.draw_menu_dialog(canvas);
         }
         if let Some(dialog) = self.game.npc_dialog.clone() {
             self.draw_npc_dialog(canvas, &dialog);
@@ -1173,6 +1361,14 @@ impl App {
     /// 光标是否落在当前打开的任何界面控件上（含技能栏、面板、聊天框、小地图、主界面栏）。
     /// 用于按住鼠标移动时判断“鼠标在界面还是地图上”，与原版 `MouseControl` 语义一致。
     pub(crate) fn mouse_over_ui(&self, ix: i32, iy: i32) -> bool {
+        if self.show_option {
+            let (ox, oy) = option_origin();
+            if in_rect(ix, iy, ox, oy, OPTION_W, OPTION_H) { return true; }
+        }
+        if self.show_menu {
+            let (mx, my) = menu_origin();
+            if in_rect(ix, iy, mx, my, MENU_W, MENU_H) { return true; }
+        }
         if iy >= MAIN_Y { return true; }
         let size = self.chat_size;
         if in_rect(ix, iy, CHAT_X, chat_bar_y(size), 632, 16) { return true; }
@@ -1190,8 +1386,8 @@ impl App {
         {
             return true;
         }
-        // 两栏技能栏（固定在左上角 0..432 × 0..28）。
-        if in_rect(ix, iy, 0, 0, 432, 28) { return true; }
+        // 两栏技能栏（固定在左上角 0..432 × 0..28），可在设置中关闭。
+        if self.skill_bar && in_rect(ix, iy, 0, 0, 432, 28) { return true; }
         if self.show_character && in_rect(ix, iy, CHAR_X, CHAR_Y, 264, 378) { return true; }
         if self.show_bag && in_rect(ix, iy, 0, 0, 316, 236) { return true; }
         if self.show_belt {
@@ -1244,6 +1440,81 @@ impl App {
             return;
         }
 
+        // 0.2 系统设置对话框（原版 OptionDialog，居中 260x356，Sort=true）
+        if self.show_option {
+            let (dx, dy) = option_origin();
+            if in_rect(ix, iy, dx + OPTION_W - 26, dy + 5, 21, 21) {
+                self.show_option = false;
+                self.volume_drag = None;
+                return;
+            }
+            for (row, &y) in OPTION_ROWS.iter().enumerate() {
+                if in_rect(ix, iy, dx + 159, dy + y, 36, 17) {
+                    self.option_click(row as u8, true);
+                    return;
+                }
+                if in_rect(ix, iy, dx + 201, dy + y, 36, 17) {
+                    self.option_click(row as u8, false);
+                    return;
+                }
+            }
+            if in_rect(ix, iy, dx + 159, dy + 225, 76, 19) && left {
+                self.volume_drag = Some(0);
+                self.option_volume_drag(x, y);
+                return;
+            }
+            if in_rect(ix, iy, dx + 159, dy + 251, 76, 19) && left {
+                self.volume_drag = Some(1);
+                self.option_volume_drag(x, y);
+                return;
+            }
+            let row_y = OPTION_H - 34;
+            for (pct, _, sx) in SCALE_OPTIONS {
+                if in_rect(ix, iy, dx + sx, dy + row_y, 30, 16) {
+                    self.ui_scale = pct;
+                    self.push_hint(&format!("窗口缩放：{pct}%"));
+                    return;
+                }
+            }
+            if in_rect(ix, iy, dx, dy, OPTION_W, OPTION_H) { return; }
+        }
+
+        // 0.3 主菜单（原版 MenuDialog，Title/567 @(W-36, MAIN_Y-267)）
+        if self.show_menu {
+            let (dx, dy) = menu_origin();
+            const ROW_YS: [i32; 13] = [
+                12, 31, 50, 69, 88, 126, 145, 164, 183, 202, 221, 240, 259,
+            ];
+            for (i, &ry) in ROW_YS.iter().enumerate() {
+                if in_rect(ix, iy, dx + 3, dy + ry, 32, 18) {
+                    match i {
+                        0 => {
+                            self.show_menu = false;
+                            self.quit_requested = true;
+                        }
+                        1 => {
+                            self.show_menu = false;
+                            self.send(ClientMessage::Logout);
+                        }
+                        2 => self.push_hint("帮助暂未开放"),
+                        3 => self.push_hint("按键设置暂未开放"),
+                        4 => self.push_hint("排行榜暂未开放"),
+                        5 => self.push_hint("宠物系统暂未开放"),
+                        6 => self.push_hint("坐骑系统暂未开放"),
+                        7 => self.push_hint("钓鱼系统暂未开放"),
+                        8 => self.push_hint("好友系统暂未开放"),
+                        9 => self.push_hint("师徒系统暂未开放"),
+                        10 => self.push_hint("婚姻系统暂未开放"),
+                        11 => self.push_hint("组队系统暂未开放"),
+                        12 => self.push_hint("行会系统暂未开放"),
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if in_rect(ix, iy, dx, dy, MENU_W, MENU_H) { return; }
+        }
+
         // 0.5 聊天设置对话框（原版 ChatOptionDialog，居中 224x180）
         if self.show_chat_options {
             let (dx, dy) = ((W - 224) / 2, (H - 180) / 2);
@@ -1288,24 +1559,26 @@ impl App {
             if in_rect(ix, iy, dx, dy, 224, 180) { return; }
         }
 
-        // 1. 技能栏（两栏，位于最上层）
-        for bar in 0..2usize {
-            let (bx, by) = if bar == 0 { (0, 0) } else { (216, 0) };
-            if in_rect(ix, iy, bx, by, 16, 28) {
-                self.push_hint("技能栏绑定切换暂未开放");
-                return;
-            }
-            for slot in 0..8usize {
-                let cx = bx + slot as i32 * 25 + 15;
-                if in_rect(ix, iy, cx, by + 3, 24, 24) {
-                    // 空槽位（没有绑定技能）不拦截点击，避免挡住下层背包/人物面板。
-                    let key = skill_bar_key(bar, slot);
-                    let bound = self.game.magics.iter().any(|m| m.key == key)
-                        || (bar == 0 && !self.game.magics.iter().any(|m| m.key > 0)
-                            && slot < self.game.magics.len());
-                    if bound {
-                        if left { self.cast_bar_slot(bar, slot); }
-                        return;
+        // 1. 技能栏（两栏，位于最上层；可由设置面板关闭）
+        if self.skill_bar {
+            for bar in 0..2usize {
+                let (bx, by) = if bar == 0 { (0, 0) } else { (216, 0) };
+                if in_rect(ix, iy, bx, by, 16, 28) {
+                    // 原版切换绑定按钮点击只调用 Update()，不切换栏位。
+                    return;
+                }
+                for slot in 0..8usize {
+                    let cx = bx + slot as i32 * 25 + 15;
+                    if in_rect(ix, iy, cx, by + 3, 24, 24) {
+                        // 空槽位（没有绑定技能）不拦截点击，避免挡住下层背包/人物面板。
+                        let key = skill_bar_key(bar, slot);
+                        let bound = self.game.magics.iter().any(|m| m.key == key)
+                            || (bar == 0 && !self.game.magics.iter().any(|m| m.key > 0)
+                                && slot < self.game.magics.len());
+                        if bound {
+                            if left { self.cast_bar_slot(bar, slot); }
+                            return;
+                        }
                     }
                 }
             }
@@ -1523,11 +1796,12 @@ impl App {
             return;
         }
         if in_rect(ix, iy, b(27), by + 76, 20, 20) {
-            self.push_hint("系统设置暂未开放");
+            self.show_option = !self.show_option;
+            if !self.show_option { self.volume_drag = None; }
             return;
         }
         if in_rect(ix, iy, b(55), by + 35, 38, 38) {
-            self.push_hint("主菜单暂未开放");
+            self.show_menu = !self.show_menu;
             return;
         }
         if in_rect(ix, iy, b(105), by + 35, 40, 38) {
@@ -1945,5 +2219,143 @@ mod tests {
         assert_eq!(chat_style(0), (Color::WHITE, Color::BLACK));
         assert_eq!(chat_style(2).0, Color::RGB(255, 0, 0));
         assert_eq!(chat_style(3).1, Color::RGB(0, 100, 0));
+    }
+
+    #[test]
+    fn option_dialog_toggles_settings_volume_and_scale_follow_original() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        let by = MAIN_Y;
+        // 主界面设置按钮 b(27) @(W-27, MAIN_Y+76) 打开 OptionDialog
+        app.game_click_btn((W - 27 + 5) as f32, (by + 76 + 5) as f32, 0, false);
+        assert!(app.show_option);
+        let (dx, dy) = option_origin();
+        assert_eq!((dx, dy), ((W - 260) / 2, (H - 356) / 2));
+        assert_eq!((dx, dy), (382, 206), "原版 1024x768 居中");
+
+        // 帧表抽查（OptionPanel_BeforeDraw）
+        assert_eq!(option_row_frames(0, false), (450, 455, 451, 454));
+        assert_eq!(option_row_frames(0, true), (452, 453, 451, 454));
+        assert_eq!(option_row_frames(1, true), (458, 459, 457, 460));
+        assert_eq!(option_row_frames(1, false), (456, 461, 457, 460));
+        assert_eq!(option_row_frames(5, true), (464, 465, 463, 466));
+        assert_eq!(option_row_frames(5, false), (462, 467, 463, 466));
+        assert_eq!(option_row_frames(7, true), (853, 848, 853, 850));
+        assert_eq!(option_row_frames(7, false), (851, 850, 853, 850));
+
+        // 点击右按钮关闭技能栏/特效/掉落名字/名字显示
+        for y in [93i32, 118, 143, 168] {
+            app.game_click_btn((dx + 201 + 5) as f32, (dy + y + 5) as f32, 0, false);
+        }
+        assert!(!app.skill_bar);
+        assert!(!app.effect);
+        assert!(!app.drop_view);
+        assert!(!app.name_view);
+        // 左按钮重新打开
+        app.game_click_btn((dx + 159 + 5) as f32, (dy + 93 + 5) as f32, 0, false);
+        assert!(app.skill_bar);
+        // HPView 右关左开
+        app.game_click_btn((dx + 201 + 5) as f32, (dy + 193 + 5) as f32, 0, false);
+        assert!(!app.hp_view);
+        app.game_click_btn((dx + 159 + 5) as f32, (dy + 193 + 5) as f32, 0, false);
+        assert!(app.hp_view);
+        // 技能模式：右键 Ctrl 模式(false)，左键 ~ 模式(true) 再点回到 Ctrl 模式
+        app.game_click_btn((dx + 201 + 5) as f32, (dy + 68 + 5) as f32, 0, false);
+        assert!(!app.skill_mode);
+        app.game_click_btn((dx + 159 + 5) as f32, (dy + 68 + 5) as f32, 0, false);
+        assert!(app.skill_mode);
+        app.game_click_btn((dx + 159 + 5) as f32, (dy + 68 + 5) as f32, 0, false);
+        assert!(!app.skill_mode);
+        // 新移动方式：默认关，点左开、点右关
+        app.game_click_btn((dx + 159 + 5) as f32, (dy + 296 + 5) as f32, 0, false);
+        assert!(app.new_move);
+        app.game_click_btn((dx + 201 + 5) as f32, (dy + 296 + 5) as f32, 0, false);
+        assert!(!app.new_move);
+
+        // 音量条：点击 x=dx+159+38 → 50%；音乐条拖动到最右 → 100%，最左 → 0
+        app.game_click_btn((dx + 159 + 38) as f32, (dy + 225 + 5) as f32, 0, false);
+        assert_eq!(app.volume, 50);
+        assert_eq!(app.volume_drag, Some(0));
+        app.volume_drag = Some(1);
+        app.option_volume_drag((dx + 159 + 76) as f32, 0.0);
+        assert_eq!(app.music_volume, 100);
+        app.option_volume_drag((dx + 159) as f32, 0.0);
+        assert_eq!(app.music_volume, 0);
+        app.volume_drag = None;
+
+        // 窗口缩放行 (dx+230, dy+322) 宽 30 → 200%
+        let row_y = 356 - 34;
+        app.game_click_btn((dx + 230 + 5) as f32, (dy + row_y + 5) as f32, 0, false);
+        assert_eq!(app.ui_scale, 200);
+        app.game_click_btn((dx + 140 + 5) as f32, (dy + row_y + 5) as f32, 0, false);
+        assert_eq!(app.ui_scale, 100);
+
+        // 设置面板区域算界面：按住鼠标不移动
+        assert!(app.mouse_over_ui(dx + 10, dy + 10));
+        // 关闭按钮 @(Size.Width-26, 5)
+        app.game_click_btn((dx + 260 - 26 + 5) as f32, (dy + 5 + 10) as f32, 0, false);
+        assert!(!app.show_option);
+        assert_eq!(app.volume_drag, None);
+    }
+
+    #[test]
+    fn menu_dialog_lists_original_buttons_and_handles_logout_exit() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        let by = MAIN_Y;
+        // 主界面菜单按钮 b(55) @(W-55, MAIN_Y+35) 38x38
+        app.game_click_btn((W - 55 + 5) as f32, (by + 35 + 5) as f32, 0, false);
+        assert!(app.show_menu);
+        let (dx, dy) = menu_origin();
+        assert_eq!((dx, dy), (W - 36, MAIN_Y - 282 + 15));
+        assert_eq!((dx, dy), (988, 349));
+        // 右侧菜单区域原本在 MAIN_Y(616) 以上，仍应判定为界面
+        assert!(app.mouse_over_ui(dx + 10, dy + 10));
+        assert!(app.mouse_over_ui(dx + 10, 620), "菜单跨过主界面顶边也属于界面");
+
+        // 点击帮助（第 2 项 y=50）写入提示且菜单保留
+        let before = app.game.chat.len();
+        app.game_click_btn((dx + 3 + 5) as f32, (dy + 50 + 5) as f32, 0, false);
+        assert_eq!(app.game.chat.len(), before + 1);
+        assert!(app.show_menu);
+        // 点击登出（第 1 项 y=31）关闭菜单
+        app.game_click_btn((dx + 3 + 5) as f32, (dy + 31 + 5) as f32, 0, false);
+        assert!(!app.show_menu);
+        assert!(!app.quit_requested);
+        // 重新打开并点击退出游戏（第 0 项 y=12）
+        app.game_click_btn((W - 55 + 5) as f32, (by + 35 + 5) as f32, 0, false);
+        assert!(app.show_menu);
+        app.game_click_btn((dx + 3 + 5) as f32, (dy + 12 + 5) as f32, 0, false);
+        assert!(app.quit_requested);
+        assert!(!app.show_menu);
+        // 原版隐藏的 Crafting 位置（y=107）不应命中按钮
+        app.show_menu = true;
+        app.quit_requested = false;
+        app.game_click_btn((dx + 3 + 5) as f32, (dy + 107 + 5) as f32, 0, false);
+        assert!(app.show_menu);
+        assert!(!app.quit_requested);
+    }
+
+    #[test]
+    fn skill_mode_and_tilde_select_skill_bar_like_original_keybinds() {
+        let mut app = App::new("127.0.0.1".into(), 7000, PathBuf::from("."), PathBuf::from("."));
+        app.screen = Screen::Game;
+        // 默认 Ctrl 模式（Settings.SkillMode=false）：F = 栏 1，Ctrl+F = 栏 2
+        assert!(!app.skill_mode);
+        assert_eq!(app.skill_bar_for_fkey(false), Some(0));
+        assert_eq!(app.skill_bar_for_fkey(true), Some(1));
+        // 切到 ~ 模式：F = 栏 1，Ctrl+F 不触发，~+F = 栏 2
+        app.change_skill_mode(Some(false));
+        assert!(app.skill_mode);
+        assert_eq!(app.skill_bar_for_fkey(false), Some(0));
+        assert_eq!(app.skill_bar_for_fkey(true), None);
+        app.tilde_down = true;
+        assert_eq!(app.skill_bar_for_fkey(true), Some(1));
+        assert_eq!(app.skill_bar_for_fkey(false), Some(1));
+        app.tilde_down = false;
+        // Ctrl 按钮强制回到 Ctrl 模式
+        app.change_skill_mode(Some(true));
+        assert!(!app.skill_mode);
+        assert_eq!(app.skill_bar_for_fkey(true), Some(1));
     }
 }

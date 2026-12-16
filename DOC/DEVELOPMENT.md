@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 54 项测试全部通过（client 32、common 17、server 5）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果：`cargo build --workspace` 无警告通过；`cargo test --workspace` 共 57 项测试全部通过（client 35、common 17、server 5）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -62,6 +62,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - **外观数据链路**：`GameData.db` 的 Items `"外观"`/`"效果"` 列分别进入 `ItemInfo::shape/effect` 与 `UserItemView`；服务端 `character_looks()` 从装备槽（0 武器、1 衣服）计算 `(weapon, weapon_effect, armour, wing_effect)`，持久归零且模板持久 >0 的损坏装备不参与外观，空手 `weapon=-1`；进图 `ObjectPlayer` 与 `EquippedItem` 携带该外观，穿脱装备变更时向同图其他玩家广播 `PlayerUpdate`。
 - **客户端动画同步**：`ObjectAttack`/`ObjectStruck`/`ObjectDied` 同时驱动其他玩家与自己的 `AnimState`（攻击/受击等一次性动作播完回 Standing，死亡停留 Dead），`ObjectWalk`/`ObjectRun` 按原版 6 帧 × 100ms 逐帧推进：每 100ms 切一帧并跳步 1/6 格（整数截断 + `x % 2 + x` 偶像素对齐，对应 C# `OffSetMove`），同一帧内不再做线性平滑插值；`UserLocation` 移动 1 格/2 格分别播 Walking/Running，传送/复活直接复位。自己行走/奔跑期间镜头按同一逐帧偏移反向平移地面/物件/实体（对应 C# `User.OffSetMove`），使人物在屏幕上保持固定焦点、地图按原版节拍滚动。
 - **鼠标移动**：不使用键盘方向键/WASD；按住左键发送 `Walk`、按住右键发送 `Run`，由 `mouse_move_direction()` 按 C# `GameScene.MouseDirection` 计算 8 方向（光标在 2 格内按所在格方向，更远按相对人物屏幕中心方位角 45° 分扇区）。单步间隔 600ms（与 6 帧 × 100ms 行走/奔跑动画一致），攻击/受击等一次性动作期间锁定移动；光标在打开的界面控件上时不移动。按下若命中界面或拾取/NPC/攻击等世界交互实体，则本次按住不触发移动（`update_mouse_movement()` + `game_click_btn()` 返回值）。
+- **系统设置与主菜单**：`OptionDialog`（`Title/411` 260×356 居中，`(W-260)/2,(H-356)/2`）的开关按钮按原版 `OptionPanel_BeforeDraw` 切帧（`option_row_frames`：技能模式 450/452..455、技能栏/特效/掉落/名字 456/458/459/461、HP 文本 462..467、新移动 `Title/848/850-853`）；音量条 `Prguse2/468` 裁剪宽 `(76-2)*pct/100`，滑块 `Prguse/20` 在 `159+宽` 处，`volume_drag` 模拟原版 `ActiveControl` 拖动；缩放档位为 100/125/150/200%（x=140 起每 30px）。`MenuDialog`（`Title/567` 36×282，`(W-36, MAIN_Y-282+15)`）按钮 32×18、x=3、y 依次 12/31/50/69/88/126/145/164/183/202/221/240/259（107 处的 Crafting 原版隐藏）；退出直接结束进程，登出发 `ClientMessage::Logout` 并由服务端 `Disconnect` 回到登录界面。设置开关作用点：`skill_bar` 控制技能栏绘制/点击/界面判定，`name_view` 控制 NPC/怪物/其他玩家名字与血条，`drop_view` 控制地面物品/金币名字，`effect` 控制飘字特效，`hp_view` 切换主界面 HP/MP 文本与经典分栏（`TopLabel` 两行 + `BottomLabel`）。技能模式 `skill_mode` 对应原版 `Settings.SkillMode`：false 为 Ctrl 模式（F=栏 1、Ctrl+F=栏 2），true 为 ~ 模式（F=栏 1、按住 `~`+F=栏 2、Ctrl+F 不触发）。
 
 ## 当前边界与后续方向
 
