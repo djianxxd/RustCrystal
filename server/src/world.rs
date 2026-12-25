@@ -882,13 +882,13 @@ pub fn player_attack(
             }
             (session.object_id, session.account.clone(), session.char_index)
         };
-        let (px, py, level, exp, attack_range, effects) = {
+        let (px, py, level, attack_range, effects) = {
             let Some(character) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
             else { return };
             let effects = guard.derived_stats(character);
-            (character.x, character.y, character.level, character.exp,
+            (character.x, character.y, character.level,
              (effects.min_dc, effects.max_dc), effects)
         };
         // 原版 `AttackTime = CMain.Time + User.AttackSpeed`，最低 550ms。
@@ -985,9 +985,6 @@ pub fn player_attack(
                 // 按怪物的掉落文件掷骰，生成地面物品并广播。
                 crate::items::roll_drops(&mut guard, &monster_name, monster_x, monster_y,
                     effects.luck, monster_level, monster_rarity, &mut broadcast);
-                if exp_gain > 0 {
-                    to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
-                }
                 hit_name = Some(format!("{player_name} 击杀了 {monster_name}，获得 {exp_gain} 经验"));
             } else {
                 to_session.push((session_id, ServerMessage::Chat {
@@ -999,13 +996,31 @@ pub fn player_attack(
                 .and_then(|name| guard.accounts.get_mut(name))
                 .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
             {
-                character.exp = exp.saturating_add(exp_gain as i64);
                 if effects.lifesteal > 0 {
                     let heal = (damage as i64 * effects.lifesteal as i64 / 100).max(1) as i32;
                     character.hp = (character.hp + heal).min(max_hp);
                     to_session.push((session_id, ServerMessage::HealthChanged {
                         hp: character.hp, mp: character.mp,
                     }));
+                }
+            }
+            if exp_gain > 0 {
+                if let Some(acc) = account.as_deref() {
+                    let outcome = crate::items::grant_exp(
+                        &mut guard, acc, char_index.unwrap_or(0), object_id, exp_gain,
+                    );
+                    for message in outcome.messages {
+                        to_session.push((session_id, message));
+                    }
+                    broadcast.extend(outcome.broadcast);
+                }
+            }
+        }
+        if let Some(acc) = account.as_deref() {
+            if let Some((message, stats)) = crate::items::damage_weapon(&mut guard, acc, char_index.unwrap_or(0)) {
+                to_session.push((session_id, message));
+                if let Some(stats) = stats {
+                    to_session.push((session_id, stats));
                 }
             }
         }
@@ -1051,7 +1066,7 @@ pub fn player_range_attack(
             if !session.next_attack_at.map(|at| now >= at).unwrap_or(true) { return; }
             (session.object_id, session.account.clone(), session.char_index)
         };
-        let (px, py, level, min_dc, max_dc, luck, crit, attack_speed_ms, exp) = {
+        let (px, py, level, min_dc, max_dc, luck, crit, attack_speed_ms) = {
             let Some(character) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
@@ -1065,7 +1080,7 @@ pub fn player_range_attack(
             if !bow { return; }
             let d = guard.derived_stats(character);
             (character.x, character.y, character.level, d.min_dc, d.max_dc,
-             d.luck, d.crit, d.attack_speed_ms, character.exp)
+             d.luck, d.crit, d.attack_speed_ms)
         };
 
         let (mx, my, monster_dir, defence, monster_level, monster_rarity) = {
@@ -1130,7 +1145,15 @@ pub fn player_range_attack(
             crate::items::roll_drops(&mut guard, &monster_name, mx, my, luck, monster_level,
                 monster_rarity, &mut broadcast);
             if exp_gain > 0 {
-                to_session.push((session_id, ServerMessage::GainExperience { amount: exp_gain }));
+                if let Some(acc) = account.as_deref() {
+                    let outcome = crate::items::grant_exp(
+                        &mut guard, acc, char_index.unwrap_or(0), object_id, exp_gain,
+                    );
+                    for message in outcome.messages {
+                        to_session.push((session_id, message));
+                    }
+                    broadcast.extend(outcome.broadcast);
+                }
             }
             let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
             kill_line = Some(format!("[战斗] {player_name} 远程击杀了 {monster_name}，获得 {exp_gain} 经验"));
@@ -1140,11 +1163,13 @@ pub fn player_range_attack(
                 chat_type: 1,
             }));
         }
-        if let Some(character) = account.as_ref()
-            .and_then(|name| guard.accounts.get_mut(name))
-            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
-        {
-            character.exp = exp.saturating_add(exp_gain as i64);
+        if let Some(acc) = account.as_deref() {
+            if let Some((message, stats)) = crate::items::damage_weapon(&mut guard, acc, char_index.unwrap_or(0)) {
+                to_session.push((session_id, message));
+                if let Some(stats) = stats {
+                    to_session.push((session_id, stats));
+                }
+            }
         }
         broadcast_locked(&mut guard, broadcast, None);
     }
@@ -1461,12 +1486,14 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         (d.max_hp, d.max_mp)
                     })
                     .unwrap_or((1, 1));
+                let mut died = false;
                 if let Some(character) = account.as_ref()
                     .and_then(|name| guard.accounts.get_mut(name))
                     .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
                 {
                     character.hp -= damage;
                     if character.hp <= 0 {
+                        died = true;
                         character.hp = respawn_hp;
                         character.mp = respawn_mp;
                         character.x = start_pos.0;
@@ -1480,6 +1507,18 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     direct.push((session_id, ServerMessage::HealthChanged {
                         hp: character.hp, mp: character.mp,
                     }));
+                }
+                if !died {
+                    if let Some(acc) = account.as_deref() {
+                        if let Some((message, stats)) =
+                            crate::items::damage_armour(&mut guard, acc, char_index.unwrap_or(0))
+                        {
+                            direct.push((session_id, message));
+                            if let Some(stats) = stats {
+                                direct.push((session_id, stats));
+                            }
+                        }
+                    }
                 }
             } else if move_speed_ms > 0 && move_ready {
                 let (dx, dy) = step(direction);

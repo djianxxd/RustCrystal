@@ -10,7 +10,10 @@
 //!   `S.ReceiveMail/MailSent/ParcelCollected/MailCost`，收件箱保存于账号库第 5 列。
 
 use crate::net::{push_log, SharedLog, SharedState};
-use crate::state::{FriendRecord, GuildMemberRecord, GuildRecord, MailRecord, RuntimeState, Stage};
+use crate::state::{
+    bag_add_item, bag_items, FriendRecord, GuildMemberRecord, GuildRecord,
+    MailRecord, RuntimeState, Stage,
+};
 use rustcrystal_common::protocol::{
     ClientMessage, FriendView, GuildMemberView, GuildRankView, GuildStatusView, MailView,
     ServerMessage,
@@ -1023,7 +1026,7 @@ fn send_mail(
     }
     let ids: Vec<u64> = items_idx.iter().copied().filter(|&id| id != 0).collect();
     let taken: Vec<crate::state::CharacterItem> = ids.iter()
-        .filter_map(|id| sender.inventory.iter().find(|i| i.unique_id == *id).cloned())
+        .filter_map(|id| bag_items(&sender.inventory).find(|i| i.unique_id == *id).cloned())
         .collect();
     if taken.len() != ids.len() {
         fail(guard, "附件物品无效");
@@ -1054,7 +1057,13 @@ fn send_mail(
             .and_then(|a| a.characters.iter_mut().find(|c| c.index == sender.index));
         if let Some(character) = character {
             character.gold = (character.gold as u64 - total) as u32;
-            character.inventory.retain(|i| !ids.contains(&i.unique_id));
+            for slot in &mut character.inventory {
+                if let Some(item) = slot {
+                    if ids.contains(&item.unique_id) {
+                        *slot = None;
+                    }
+                }
+            }
         }
         if let Some(account) = guard.accounts.get_mut(&target_account) {
             account.mails.push(record);
@@ -1129,9 +1138,14 @@ fn collect_parcel(guard: &mut RuntimeState, session_id: u64, mail_id: u64) {
         send_msg(guard, session_id, ServerMessage::ParcelCollected { result: 1 });
         return;
     }
-    if (character.gold as u64) + mail.gold as u64 > u32::MAX as u64
-        || character.inventory.len() + mail.items.len() > crate::state::BAG_SLOTS as usize
-    {
+    let mut test_bag = character.inventory.clone();
+    let all_fit = mail.items.iter().all(|it| {
+        let (kind, effect, stack_size) = guard.entities.items.get(&it.item_index)
+            .map(|i| (i.kind, i.effect, i.stack_size.max(1)))
+            .unwrap_or((0, 0, 1));
+        bag_add_item(&mut test_bag, it.clone(), kind, effect, stack_size)
+    });
+    if (character.gold as u64) + mail.gold as u64 > u32::MAX as u64 || !all_fit {
         send_msg(guard, session_id, ServerMessage::ParcelCollected { result: 1 });
         system(guard, session_id, "背包或金币不足，无法领取附件");
         return;
@@ -1143,7 +1157,7 @@ fn collect_parcel(guard: &mut RuntimeState, session_id: u64, mail_id: u64) {
         if let Some(account) = account {
             if let Some(c) = account.characters.iter_mut().find(|c| c.index == character.index) {
                 c.gold += gold;
-                c.inventory.extend(items.iter().cloned());
+                c.inventory = test_bag;
             }
             if let Some(m) = account.mails.iter_mut().find(|m| m.mail_id == mail_id) {
                 m.collected = true;

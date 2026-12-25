@@ -469,23 +469,28 @@ pub enum ItemSpecial {
 }
 
 impl ItemInfo {
-    /// 玩家可装备的物品槽位（EquipmentSlot 的简化映射）。
-    pub fn equip_slot(&self) -> Option<u8> {
+    /// 玩家可装备的物品槽位列表（含双戒指/双护腕槽位，按优先级排列）。
+    pub fn equip_slots(&self) -> &'static [u8] {
         match self.kind {
-            1 => Some(0),  // Weapon
-            2 => Some(1),  // Armour
-            4 => Some(2),  // Helmet
-            5 => Some(4),  // Necklace
-            6 => Some(5),  // Bracelet
-            7 => Some(7),  // Ring
-            8 => Some(9),  // Amulet
-            9 => Some(10), // Belt
-            10 => Some(11),// Boots
-            11 => Some(12),// Stone
-            12 => Some(3), // Torch
-            19 => Some(13),// Mount
-            _ => None,
+            1 => &[0],      // Weapon
+            2 => &[1],      // Armour
+            4 => &[2],      // Helmet
+            5 => &[4],      // Necklace
+            6 => &[5, 6],   // Bracelet（左/右）
+            7 => &[7, 8],   // Ring（左/右）
+            8 => &[9],      // Amulet
+            9 => &[10],     // Belt
+            10 => &[11],    // Boots
+            11 => &[12],    // Stone
+            12 => &[3],     // Torch
+            19 => &[13],    // Mount
+            _ => &[],
         }
+    }
+
+    /// 玩家可装备的物品槽位（EquipmentSlot 的简化映射，取首个允许槽）。
+    pub fn equip_slot(&self) -> Option<u8> {
+        self.equip_slots().first().copied()
     }
 
     /// 可穿戴的性别位掩码（C# `RequiredGender`：1 男、2 女、3 不限）。
@@ -618,45 +623,140 @@ pub struct GameEntities {
 }
 
 /// Crystal 的 Spell 枚举：把 Magics 表的英文技能名映射成协议里的 u8。
-pub fn spell_value(name: &str) -> u8 {
-    match name {
-        "None" => 0,
-        "Fencing" => 1, "Slaying" => 2, "Thrusting" => 3, "HalfMoon" => 4,
-        "ShoulderDash" => 5, "TwinDrakeBlade" => 6, "Entrapment" => 7,
-        "FlamingSword" => 8, "LionRoar" => 9, "CrossHalfMoon" => 10,
-        "BladeAvalanche" => 11, "ProtectionField" => 12, "Rage" => 13,
-        "CounterAttack" => 14, "SlashingBurst" => 15, "Fury" => 16, "ImmortalSkin" => 17,
-        "FireBall" => 31, "Repulsion" => 32, "ElectricShock" => 33, "GreatFireBall" => 34,
-        "HellFire" => 35, "ThunderBolt" => 36, "Teleport" => 37, "FireBang" => 38,
-        "FireWall" => 39, "Lightning" => 40, "FrostCrunch" => 41, "ThunderStorm" => 42,
-        "MagicShield" => 43, "TurnUndead" => 44, "Vampirism" => 45, "IceStorm" => 46,
-        "FlameDisruptor" => 47, "Mirroring" => 48, "FlameField" => 49, "Blizzard" => 50,
-        "MagicBooster" => 51, "MeteorStrike" => 52, "IceThrust" => 53,
-        "FastMove" => 54, "StormEscape" => 55,
-        "Healing" => 61, "SpiritSword" => 62, "Poisoning" => 63, "SoulFireBall" => 64,
-        "SummonSkeleton" => 65, "Hiding" => 67, "MassHiding" => 68, "SoulShield" => 69,
-        "Revelation" => 70, "BlessedArmour" => 71, "EnergyRepulsor" => 72,
-        "TrapHexagon" => 73, "Purification" => 74, "MassHealing" => 75,
-        "Hallucination" => 76, "UltimateEnhancer" => 77, "SummonShinsu" => 78,
-        "Reincarnation" => 79, "SummonHolyDeva" => 80, "Curse" => 81, "Plague" => 82,
-        "PoisonCloud" => 83, "EnergyShield" => 84, "PetEnhancer" => 85, "HealingCircle" => 86,
-        "FatalSword" => 91, "DoubleSlash" => 92, "Haste" => 93, "FlashDash" => 94,
-        "LightBody" => 95, "HeavenlySword" => 96, "FireBurst" => 97, "Trap" => 98,
-        "PoisonSword" => 99, "MoonLight" => 100, "MPEater" => 101, "SwiftFeet" => 102,
-        "DarkBody" => 103, "Hemorrhage" => 104, "CrescentSlash" => 105, "MoonMist" => 106,
-        "CatTongue" => 107,
-        "Focus" => 121, "StraightShot" => 122, "DoubleShot" => 123, "ExplosiveTrap" => 124,
-        "DelayedExplosion" => 125, "Meditation" => 126, "BackStep" => 127,
-        "ElementalShot" => 128, "Concentration" => 129, "Stonetrap" => 130,
-        "ElementalBarrier" => 131, "SummonVampire" => 132, "VampireShot" => 133,
-        "SummonToad" => 134, "PoisonShot" => 135, "CrippleShot" => 136, "SummonSnakes" => 137,
-        "NapalmShot" => 138, "OneWithNature" => 139, "BindingShot" => 140, "MentalState" => 141,
-        "Blink" => 151, "Portal" => 152, "BattleCry" => 153, "FireBounce" => 154,
-        "MeteorShower" => 155,
-        _ => 0,
-    }
+/// 名称比较忽略大小写、空白与下划线（脚本里 `Half Moon` 与枚举 `HalfMoon` 等价）。
+const SPELL_NAMES: &[(&str, u8)] = &[
+    ("fencing", 1),
+    ("slaying", 2),
+    ("thrusting", 3),
+    ("halfmoon", 4),
+    ("shoulderdash", 5),
+    ("twindrakeblade", 6),
+    ("entrapment", 7),
+    ("flamingsword", 8),
+    ("lionroar", 9),
+    ("crosshalfmoon", 10),
+    ("bladeavalanche", 11),
+    ("protectionfield", 12),
+    ("rage", 13),
+    ("counterattack", 14),
+    ("slashingburst", 15),
+    ("fury", 16),
+    ("immortalskin", 17),
+    ("fireball", 31),
+    ("repulsion", 32),
+    ("electricshock", 33),
+    ("greatfireball", 34),
+    ("hellfire", 35),
+    ("thunderbolt", 36),
+    ("teleport", 37),
+    ("firebang", 38),
+    ("firewall", 39),
+    ("lightning", 40),
+    ("frostcrunch", 41),
+    ("thunderstorm", 42),
+    ("magicshield", 43),
+    ("turnundead", 44),
+    ("vampirism", 45),
+    ("icestorm", 46),
+    ("flamedisruptor", 47),
+    ("mirroring", 48),
+    ("flamefield", 49),
+    ("blizzard", 50),
+    ("magicbooster", 51),
+    ("meteorstrike", 52),
+    ("icethrust", 53),
+    ("fastmove", 54),
+    ("stormescape", 55),
+    ("healing", 61),
+    ("spiritsword", 62),
+    ("poisoning", 63),
+    ("soulfireball", 64),
+    ("summonskeleton", 65),
+    ("hiding", 67),
+    ("masshiding", 68),
+    ("soulshield", 69),
+    ("revelation", 70),
+    ("blessedarmour", 71),
+    ("energyrepulsor", 72),
+    ("traphexagon", 73),
+    ("purification", 74),
+    ("masshealing", 75),
+    ("hallucination", 76),
+    ("ultimateenhancer", 77),
+    ("summonshinsu", 78),
+    ("reincarnation", 79),
+    ("summonholydeva", 80),
+    ("curse", 81),
+    ("plague", 82),
+    ("poisoncloud", 83),
+    ("energyshield", 84),
+    ("petenhancer", 85),
+    ("healingcircle", 86),
+    ("fatalsword", 91),
+    ("doubleslash", 92),
+    ("haste", 93),
+    ("flashdash", 94),
+    ("lightbody", 95),
+    ("heavenlysword", 96),
+    ("fireburst", 97),
+    ("trap", 98),
+    ("poisonsword", 99),
+    ("moonlight", 100),
+    ("mpeater", 101),
+    ("swiftfeet", 102),
+    ("darkbody", 103),
+    ("hemorrhage", 104),
+    ("crescentslash", 105),
+    ("moonmist", 106),
+    ("cattongue", 107),
+    ("focus", 121),
+    ("straightshot", 122),
+    ("doubleshot", 123),
+    ("explosivetrap", 124),
+    ("delayedexplosion", 125),
+    ("meditation", 126),
+    ("backstep", 127),
+    ("elementalshot", 128),
+    ("concentration", 129),
+    ("stonetrap", 130),
+    ("elementalbarrier", 131),
+    ("summonvampire", 132),
+    ("vampireshot", 133),
+    ("summontoad", 134),
+    ("poisonshot", 135),
+    ("crippleshot", 136),
+    ("summonsnakes", 137),
+    ("napalmshot", 138),
+    ("onewithnature", 139),
+    ("bindingshot", 140),
+    ("mentalstate", 141),
+    ("blink", 151),
+    ("portal", 152),
+    ("battlecry", 153),
+    ("firebounce", 154),
+    ("meteorshower", 155),
+];
+
+pub fn normalize_spell_key(name: &str) -> String {
+    name.chars().filter(|c| !c.is_whitespace() && *c != '_').collect::<String>().to_ascii_lowercase()
 }
 
+pub fn spell_pairs() -> &'static [(&'static str, u8)] { SPELL_NAMES }
+
+pub fn spell_value(name: &str) -> u8 {
+    let key = normalize_spell_key(name);
+    SPELL_NAMES.iter().find(|(n, _)| *n == key).map(|(_, v)| *v).unwrap_or(0)
+}
+
+/// 把脚本里的技能名（英文枚举名或中文技能名）解析成 Spell 编号。
+pub fn resolve_spell_name(name: &str, magics: &HashMap<u8, MagicInfo>) -> Option<u8> {
+    let key = normalize_spell_key(name);
+    if key.is_empty() { return None; }
+    if let Some((_, id)) = SPELL_NAMES.iter().find(|(n, _)| *n == key) {
+        return Some(*id);
+    }
+    magics.iter().find(|(_, info)| normalize_spell_key(&info.name) == key).map(|(id, _)| *id)
+}
 fn db_i64(row: &rusqlite::Row<'_>, index: usize) -> i64 {
     row.get::<_, i64>(index)
         .or_else(|_| row.get::<_, f64>(index).map(|v| v as i64))

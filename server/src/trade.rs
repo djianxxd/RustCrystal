@@ -9,7 +9,8 @@
 use crate::items::{item_view, stats_message};
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
-    Character, CharacterItem, MailRecord, RuntimeState, Stage, BAG_SLOTS, TRADE_SLOTS,
+    bag_add_item, bag_first_free, bag_free_slots, bag_take, Character, CharacterItem, MailRecord,
+    RuntimeState, Stage, BELT_SIZE, TRADE_SLOTS,
 };
 use rustcrystal_common::protocol::{ServerMessage, UserItemView};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -126,7 +127,7 @@ fn reset_offer(guard: &mut RuntimeState, session_id: u64) {
 }
 
 /// 解除双方锁定（放入/取出物品或金币时由 C# `TradeUnlock` 触发）。
-fn unlock_both(guard: &mut RuntimeState, session_id: u64) {
+pub(crate) fn unlock_both(guard: &mut RuntimeState, session_id: u64) {
     let partner = guard.sessions.get(&session_id).and_then(|s| s.trade_partner);
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         session.trade_locked = false;
@@ -160,8 +161,15 @@ fn send_stats(guard: &RuntimeState, session_id: u64) {
 }
 
 /// 把发起者交易栏的当前内容（10 格视图）同步给交易伙伴（C# `S.TradeItem`）。
-fn notify_partner_items(guard: &RuntimeState, session_id: u64) {
-    let Some(partner) = guard.sessions.get(&session_id).and_then(|s| s.trade_partner) else { return };
+pub(crate) fn notify_partner_items(guard: &RuntimeState, session_id: u64) {
+    if let Some((partner, message)) = partner_items_message(guard, session_id) {
+        send(guard, partner, message);
+    }
+}
+
+/// 构造同步给交易伙伴的 `S.TradeItem`（可在持锁状态下调用，不含二次加锁）。
+pub(crate) fn partner_items_message(guard: &RuntimeState, session_id: u64) -> Option<(u64, ServerMessage)> {
+    let partner = guard.sessions.get(&session_id)?.trade_partner?;
     let mut views: Vec<Option<UserItemView>> = guard.sessions.get(&session_id)
         .map(|s| {
             let mut slots = s.trade_items.clone();
@@ -170,7 +178,7 @@ fn notify_partner_items(guard: &RuntimeState, session_id: u64) {
         })
         .unwrap_or_default();
     views.resize(TRADE_SLOTS, None);
-    send(guard, partner, ServerMessage::TradeItem { trade_items: views });
+    Some((partner, ServerMessage::TradeItem { trade_items: views }))
 }
 
 /// 背包已满时把交易栏物品通过系统邮件退回（对应 C# `GainItemMail`）。
@@ -201,13 +209,14 @@ fn return_offer(guard: &mut RuntimeState, session_id: u64) {
     let mut mailed = false;
     for (slot, item) in items.into_iter().enumerate() {
         let Some(item) = item else { continue };
-        let inv_len = character(guard, session_id)
-            .map(|c| c.inventory.len())
-            .unwrap_or(usize::MAX);
-        if inv_len < BAG_SLOTS as usize {
+        let can_hold = character(guard, session_id)
+            .map(|c| bag_free_slots(&c.inventory) > 0)
+            .unwrap_or(false);
+        if can_hold {
             let to = if let Some(c) = character_mut(guard, session_id) {
-                c.inventory.push(item);
-                (c.inventory.len() - 1) as i32
+                let Some(to) = bag_first_free(&c.inventory, BELT_SIZE) else { continue };
+                c.inventory[to] = Some(item);
+                to as i32
             } else {
                 continue;
             };
@@ -387,11 +396,11 @@ pub fn deposit(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32
     }
     let item = {
         let Some(c) = character(&guard, session_id) else { fail(&guard); return };
-        if from as usize >= c.inventory.len() {
+        if from < 0 || from as usize >= c.inventory.len() || c.inventory[from as usize].is_none() {
             fail(&guard);
             return;
         }
-        c.inventory[from as usize].clone()
+        c.inventory[from as usize].clone().unwrap()
     };
     ensure_offer_slots(&mut guard, session_id);
     let slot_used = guard.sessions.get(&session_id)
@@ -404,7 +413,7 @@ pub fn deposit(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32
     }
     // 先从背包移除（与原版一致：物品进入交易栏后不再占用背包格）。
     if let Some(c) = character_mut(&mut guard, session_id) {
-        c.inventory.remove(from as usize);
+        bag_take(&mut c.inventory, from as usize);
     }
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         session.trade_items[to as usize] = Some(item);
@@ -441,17 +450,14 @@ pub fn retrieve(state: &SharedState, logs: &SharedLog, session_id: u64, from: i3
         fail(&guard, to);
         return;
     };
-    let full = character(&guard, session_id)
-        .map(|c| c.inventory.len() >= BAG_SLOTS as usize)
-        .unwrap_or(true);
-    if full {
-        chat(&guard, session_id, "背包已满");
+    // C# PlayerObject.RetrieveTradeItem：目标格必须在背包范围内且为空，否则整包失败。
+    let Some(c) = character_mut(&mut guard, session_id) else { fail(&guard, to); return };
+    if to < 0 || to as usize >= c.inventory.len() || c.inventory[to as usize].is_some() {
         fail(&guard, to);
         return;
     }
-    let Some(c) = character_mut(&mut guard, session_id) else { fail(&guard, to); return };
-    let pos = if to < 0 { 0 } else { (to as usize).min(c.inventory.len()) };
-    c.inventory.insert(pos, item);
+    let pos = to as usize;
+    c.inventory[pos] = Some(item);
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         if let Some(slot) = session.trade_items.get_mut(from as usize) {
             *slot = None;
@@ -545,12 +551,10 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
     let other_items_count = count_items(&guard, partner);
     let my_offer_gold = guard.sessions.get(&session_id).map(|s| s.trade_gold).unwrap_or(0);
     let other_offer_gold = guard.sessions.get(&partner).map(|s| s.trade_gold).unwrap_or(0);
-    let my_inv_len = character(&guard, session_id).map(|c| c.inventory.len()).unwrap_or(usize::MAX);
-    let other_inv_len = character(&guard, partner).map(|c| c.inventory.len()).unwrap_or(usize::MAX);
+    let my_free = character(&guard, session_id).map(|c| bag_free_slots(&c.inventory)).unwrap_or(0);
+    let other_free = character(&guard, partner).map(|c| bag_free_slots(&c.inventory)).unwrap_or(0);
     let my_gold = character(&guard, session_id).map(|c| c.gold).unwrap_or(u32::MAX);
     let other_gold = character(&guard, partner).map(|c| c.gold).unwrap_or(u32::MAX);
-    let my_free = (BAG_SLOTS as usize).saturating_sub(my_inv_len);
-    let other_free = (BAG_SLOTS as usize).saturating_sub(other_inv_len);
     if other_items_count > my_free {
         chat(&guard, session_id, "对方的物品过多，你的背包无法全部接受");
         chat(&guard, partner, "你的背包无法接受对方的全部物品");
@@ -596,7 +600,7 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
             .and_then(|a| a.characters.iter_mut().find(|c| c.index == me_index))
         else { return };
         for item in other_items.iter().flatten() {
-            c.inventory.push(item.clone());
+            bag_add_item(&mut c.inventory, item.clone(), 0, 0, 1);
         }
         c.gold = c.gold.saturating_add(other_gold_offer);
         c.gold
@@ -606,7 +610,7 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
             .and_then(|a| a.characters.iter_mut().find(|c| c.index == other_index))
         else { return };
         for item in my_items.iter().flatten() {
-            c.inventory.push(item.clone());
+            bag_add_item(&mut c.inventory, item.clone(), 0, 0, 1);
         }
         c.gold = c.gold.saturating_add(my_gold_offer);
         c.gold

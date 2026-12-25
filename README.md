@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 无警告通过，`cargo test --workspace` 共 126 项测试全部通过（client 67、common 30、server 29）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 142 项测试全部通过（client 70、common 33、server 33、tools 6）。
 
 ## 目录结构
 
@@ -12,7 +12,7 @@ rustcrystal/
 ├── common/               # 共享库：协议、数据加载、Lib 图库、怪物枚举、NPC 脚本
 │   └── src/{lib,data,library,monster,protocol,scripts,ui}.rs
 ├── server/               # 服务端：egui 管理窗口 + TCP 服务 + 世界逻辑
-│   └── src/{main,state,net,world,items,npc,social,mapinfo}.rs
+│   └── src/{main,state,net,world,items,inventory,trade,npc,social,rarity,mapinfo}.rs
 ├── client/               # SDL3 客户端：登录/选人/游戏画面 + 原版资源纹理
 │   ├── src/{main,ui,gfx}.rs
 │   └── native/           # Windows MSVC 链接用 SDL3.lib 与运行用 SDL3.dll
@@ -112,6 +112,7 @@ cargo run -p rustcrystal-client -- \
 | 18 | 巡逻路线与 TICKS 波次：读取 `Envir/Routes/<路线>.txt` 让带 `ROUTE[...]` 的守卫/巡逻怪按 8 方向逐格巡逻并在路线点停留延时；全局 `RespawnTimer` 按 `Envir/SpawnTick.txt`（BASERATE + 玩家数倍率）推进波次，`TICKS(n)` 刷怪点按波次计数器补刷；协议/客户端数据窗口显示波次与路线 |
 | 19 | 刷怪收尾：`SAVETIME` 跨重启保存 `TICKS` 刷怪进度（`Configs/RespawnSaves.txt`）；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步实体并移除视野外对象；读取 `MonsterRarity.ini` 掷稀有度（HP/防御/攻击/经验/掉落/金币倍率与名字颜色）；`Setup.ini` 的 `SpawnMultiplier` 作用于刷怪数量 |
 | 20 | 玩家交易：协议 `C.DepositTradeItem/RetrieveTradeItem/ChangeTrade/TradeRequest/TradeReply/TradeGold/TradeConfirm/TradeCancel` 与 `S.DepositTradeItem/RetrieveTradeItem/LoseGold/TradeRequest/TradeAccept/TradeGold/TradeItem/TradeConfirm/TradeCancel`；服务端按 C# `PlayerObject` 交易校验（相邻 1 格互相面对、2 秒发起冷却、允许交易开关、背包/交易栏 10 格、金币与背包容量校验、双方锁定后交换、取消/断线归还、背包满走系统邮件）；客户端 `TradeDialog`/`GuestTradeDialog` 原版窗口与交互 |
+| 21 | 服务端背包与交易栏格子操作（仅服务端）：背包改为定长 86 格槽位数组并保持存档向后兼容；按 C# `PlayerObject` 对齐 `C.MoveItem(14)`/`MergeItem(17)`/`SplitItem(21)`/`SortInventory(155)`/`RefreshInventory(158)` 与 `S.MoveItem(37)`/`MergeItem(39)`/`SplitItem(44)`/`SplitItem1(45)`/`InventoryRefresh(282)`，含快捷栏药品/护身符限制、堆叠上限与部分合并、拆分新唯一 ID 与找格顺序、`Type→Index→Name` 选择排序与逐次交换回包、交易栏变更同步对方 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -152,4 +153,5 @@ cargo run -p rustcrystal-client -- \
 - NPC 脚本未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。
 - 刷怪点按 C# `MapRespawn` 全量生成并逐点计时补刷；`ROUTE[...]` 巡逻路线行走（含路线点停留延时、8 方向逐格靠近）、`TICKS(n)` 全局波次补刷（`Envir/SpawnTick.txt` 玩家数倍率）与 `SAVETIME` 跨重启进度（`Configs/RespawnSaves.txt`）均已接入；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步怪物/NPC/掉落/其他玩家并移除视野外对象；怪物稀有度（`Configs/MonsterRarity.ini`）与 `SpawnMultiplier` 已生效。非实体事件包（移动/受击等）仍广播给同图全部玩家，客户端忽略未知 object_id；当前 MapInfo 数据未配置 `TICKS`/`SAVETIME` 刷怪点（功能由测试覆盖）。
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
-- 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；未实现交易栏内互换/合并格子的 `MoveItem/MergeItem` 协议（需先取回再重新放入）。
+- 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内互换/合并格子的 `MoveItem/MergeItem` 服务端已实现，客户端界面未接入（需先取回再重新放入）。
+- 背包与交易栏格子操作按 C# `PlayerObject` 在服务端完成（定长 86 格、交换、合并、拆分、整理、全量刷新）；客户端尚未接入拖拽交互，装备格 `MoveItem` 以及英雄/仓库/鱼竿/精炼网格未实现。玩家存档向后兼容旧紧凑背包格式。

@@ -1,0 +1,99 @@
+# 未完成功能清单（对照 C# Crystal）
+
+对照对象：`F:/code/Mir2/Crystal`（`Server/MirObjects/PlayerObject.cs`、`HumanObject.cs`、`NPC/*.cs`、`Shared/Enums.cs`、`Shared/*Packets.cs`、`Client/MirScenes/GameScene.cs`、`Client/MirScenes/Dialogs/*.cs`、`Client/MirControls/*.cs`）。
+
+状态列：`[x]` 本轮（阶段 29）已补齐；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口。
+
+## P0 本轮优先（人物装备 / 打怪 / 学习技能 / 释放技能 / NPC 对话 / 商品买卖）
+
+### 1. 人物装备
+- [x] 装备槽位按 `ItemInfo.kind` 决定（不再依赖中文名称匹配）：武器 0、衣服 1、头盔 2、火把 3、项链 4、手镯 5/6、戒指 7/8、护身符 9、腰带 10、靴子 11、宝石 12、坐骑 13。
+- [x] 手镯/戒指支持左右两个槽位（`EquipItem` 可放进 5/6、7/8，客户端优先空格）。
+- [x] 装备穿戴条件校验：职业、性别、等级、需要的防御/魔防/攻击/魔法/道术及上限（已有），补负重/腕力校验与提示。
+- [~] 纸娃娃外观/属性仅统计持久 > 0 的装备（已有）；装备持久耗尽提示与属性变化已接入 `DuraChanged`。
+- [x] 装备持久消耗：近战/远程攻击消耗武器持久、受击消耗防具持久；归零发送 `DuraChanged` 并刷新属性。
+- [x] 装备修理：NPC `@Repair` / `@SRepair`（普通修理/特殊修理，特殊修理上限回落 1/30）。
+- [~] 背包与交易栏格子操作（服务端已按 C# 严格实现 `MoveItem`/`MergeItem`/`SplitItem`/`SortInventory`/`RefreshInventory`→`InventoryRefresh`，背包改为定长 86 格）；客户端拖拽交互与装备格 `MoveItem` 未接入，装备锁定、诅咒/灵魂绑定未实现。
+- [ ] 时装/翅膀独立槽、英雄装备与英雄背包。
+
+### 2. 打怪
+- [x] 击杀经验升级：`LevelChanged`（等级/当前经验/升级所需经验）、`ObjectLeveled`、升级时回满 HP/MP 并刷新属性、聊天提示。
+- [x] 击杀经验改为按级扣除的 `Experience`（与 C# 一致），升级循环支持一次获得多级。
+- [x] 普攻带武器技能（`Attack.spell`）：刺杀/半月/烈火等剑气技能的伤害倍率与范围由技能等级决定。
+- [x] 攻击/受击消耗装备持久，归零后武器不再提供属性并广播 `DuraChanged`。
+- [ ] 攻击模式与 PK：`ChangeAMode`/`ChangePMode`（All/Peace/Group/Guild/Red）、玩家间伤害、红名/灰名、掉落惩罚；守卫攻击红名。
+- [ ] 怪物特殊 AI：`Server/MirObjects/Monsters/*.cs` 中 200+ 特殊怪（BOSS 阶段、召唤、远程、毒素、麻痹、冰冻、反伤、爆炸、分裂、遁地等），目前只实现通用近战/远程与中毒。
+- [ ] 死亡/复活流程：死亡界面、原地复活/回城复活选项、死亡爆装与背包保护、`Revived`/`ObjectRevived`。
+- [ ] 掉落归属、组队分配、金币/经验组队加成，掉落物超时清理。
+- [ ] 宠物/英雄战斗 AI、`ObjectHarvest` 采集。
+
+### 3. 学习技能
+- [x] NPC 脚本 `GIVESKILL <技能名/枚举名> <等级>`：未学会则新增并下发 `NewMagic`，已学会则提升等级并下发 `MagicLeveled`；支持中文技能名与英文枚举名（自动去掉空格/忽略大小写）。
+- [x] 技能书（`ItemType.Book = 20`）双击使用：按 `Item.Shape` 对应的技能编号学习，消耗 1 本，已学会提示不重复消耗。
+- [ ] 技能遗忘/重置（`RemoveMagic`）、转职/多职业技能规则、英雄技能书。
+- [ ] 技能书职业/等级前置校验（数据库字段 `Need1..3` 等）与学习失败提示。
+
+### 4. 释放技能
+- [x] 施法基本校验：已学会、技能数据存在、MP 消耗（`BaseCost + LevelCost * Level`）。
+- [x] 技能熟练度：每次成功施法增加技能经验，达到 `Need1/Need2/Need3` 升级（最高 3 级）并下发 `MagicLeveled`。
+- [x] 战士剑术通过 `Attack.spell` 在普攻中释放（见「打怪」）。
+- [~] 治疗/群疗/增益/减益/传送/召唤/单体与范围伤害已有纵切实现。
+- [ ] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物 `ObjectProjectile`/`Missile`、地面持续法术 `ObjectSpell`（火墙/毒云/火雨等）。
+- [ ] 完整 Buff 类型（C# `BuffType`：中毒/麻痹/冰冻/中毒恢复、攻击/魔法/道术/防御/魔防加成、攻速/移速、经验/掉落加成等）与图标/持续时间同步。
+- [ ] 技能施法延迟 `MagicDelay`、目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI。
+- [ ] 逐技能对齐 C# `PlayerObject.CheckMagic`/`BeginMagic`/`SpellObject`：具体伤害公式、范围形状、效果帧与音效表（目前按类别近似）。
+
+### 5. NPC 对话框
+- [x] 服务端脚本引擎扩展：`CHECKGENDER`、`CHECKCLASS` 支持英文/中文职业名、`CHECKITEM`/`CHECKEQUIP` 按真实背包数量、`GIVESKILL`、`[Types]` 商品类型限制；保留 `LEVEL/CHECKGOLD/CHECKPKPOINT/RANDOM/CHECKMAP/HASBAGSPACE`、`GIVEITEM/TAKEITEM/GIVEGOLD/TAKEGOLD/GIVEEXP/GIVEHP/GIVEMP/PLAYSOUND/LOCALMESSAGE/MOVE/GOTO`。
+- [x] 原版 `NPCDialog` 外观：`Prguse/384`（≤8 行）/`Prguse/385`（可滚动）、逐行 8 行分页、行距 18、关闭按钮 `Prguse2 360/361/362`、上/下翻页按钮 `Prguse2 197/198/199` 与 `207/208/209`、滚动条 `205/206`、鼠标滚轮/滚轮翻页。
+- [x] 文本格式：`<文字/@KEY>` 内联可点击文字、`{文字/颜色}` 着色、`<<文字/@KEY>>` 大按钮（`Title 841/842/843` 纵向列表）、`<$USERNAME>` 服务端替换。
+- [x] 点击 5 秒防连点（C# `GameScene.NPCTime`）、`@exit` 关闭并清理 NPC 状态。
+- [ ] `(文字/动作)` 链接、`[MONSTER:idx]`/`[NPC:idx]`/`[ITEM:idx]` 富链接与悬浮提示框、`NPCRequestInput` 输入框（`NPCConfirmInput`）。
+- [ ] 更多脚本指令：`CHECKQUEST`/`SET` 变量、`CHECKMON`/`CHECKHUM`、`GIVEBUFF`、`CHANGELEVEL`、`CHANGEHAIR`、`CLEARPETS`/`GIVEPET` 等（真实脚本中使用较多，见 `Envir/NPCs` 统计）。
+- [ ] 任务、行会攻城、仓库、合成、精炼、觉醒、寄售、宠物、坐骑、英雄、钓鱼、排行榜、转盘等特殊页动作（`@STORAGE`/`@CRAFT`/`@REFINE`/`@MARKET` 等目前无对应面板）。
+
+### 6. 商品显示与购买
+- [x] 协议：`C.BuyItem(51)` / `C.SellItem(52)` / `C.RepairItem(54)` / `C.SRepairItem(56)`；`S.NPCGoods(102)` / `S.NPCSell(103)` / `S.NPCRepair(104)` / `S.NPCSRepair(105)` / `S.SellItem(111)` / `S.RepairItem(113)` / `S.ItemRepaired(114)`。
+- [x] 服务端：`[Trade]` 商品列表带唯一编号/数量/价格与 `Rate`；`@BUY`/`@BUYSELL`/`@BUYNEW`/`@BUYSELLNEW` 下发 `NPCGoods`，`@SELL` 下发 `NPCSell`，`@REPAIR`/`@SREPAIR` 下发 `NPCRepair`/`NPCSRepair`；校验 NPC 页面、距离 `DataRange`、金币、背包格与负重；扣除金币发 `LoseGold`，给予物品发 `GainedItem`；堆叠商品支持购买数量。
+- [x] 出售：`SellItem` 校验 NPC 页面/距离/`[Types]` 限制/绑定，按 `Price/2` 加成金币（`GainGold`），部分数量从堆叠扣除，返回 `SellItem{success}`。
+- [x] 修理：普通修理按 `RepairPrice * Rate` 扣金币并把持久补满且上限下降 1/30，特殊修理费用 ×3；回 `ItemRepaired`。
+- [x] 客户端原版 `NPCGoodsDialog`：`Prguse/1000` 位于 `(0,224)`，8 行商品（`MirGoodsCell` 布局：图标 40×32、名称、数量、价格、页码滚动条 219/49..282、关闭 `Prguse2 360`、购买按钮 `Title 312/313/314` 位于 `(77,304)`），单击选中、双击/购买按钮购买，堆叠数量弹输入框。
+- [x] 客户端 `NPCDropDialog`：`Prguse/392` 位于 `(264,224)`，用于出售（`PanelType.Sell`）、普通修理（`Repair`）、特殊修理（`SpecialRepair`），从背包点选物品后确认，显示名称与费用。
+- [ ] 商品附加属性隐藏（`HideAddedStats`）、买回（`BuyItemBack`/`@BuyBack`）、珍珠/金币双货币商店（`NPCPearlGoods`）、合成/精炼/觉醒面板、商店限购/补货（`NPCScript.UsedGoods`、`Settings.GoodsOn`）。
+
+## P1 其余未完成（服务端 / 客户端）
+
+### 角色与成长
+- [ ] 属性点/等级属性上限完整复刻（C# `BaseStats`、`RefreshStats`、`RefreshLevelStats` 的全部字段与百分比规则）。
+- [ ] 转生（Reincarnation）、二级密码/安全锁、防沉迷、疲劳值。
+- [ ] 角色改名、删除确认密码、重新分配属性点。
+
+### 物品与装备系统
+- [~] 物品移动/合并/拆分、背包整理/排序/刷新（服务端已完成，见上 P0 第 1 项；客户端协议已定义但未接入界面，英雄/仓库/鱼竿/精炼网格未实现）。
+- [ ] 仓库（`UserStorage`/`UnlockStorage`/`SetStoragePassword` 等）与随身仓库。
+- [ ] 装备强化/升级/合成/精炼/觉醒/降级/重置、鉴定、封印、租赁（`ItemRent*`）。
+- [ ] 回收背包（自动回收 `RecycleSlot`/`AutoSell`）与任务背包。
+- [ ] 绑定/诅咒/灵魂绑定、邮寄附件、物品过期与限时装备。
+
+### 世界与战斗
+- [ ] 地图事件（门/机关 `Opendoor`、地震、天气、昼夜 `TimeOfDay`）、地图安全区/禁止复活/禁止瞬移等属性完全生效。
+- [ ]  monsters 全 AI：`Monsters/*.cs` 200+ 类的特殊技能：召唤、瞬移、隐身、反隐、盾、狂暴、分裂、死亡爆炸、毒雾、蛛网、陷阱、攻城怪物、攻城守卫/城墙/城门。
+- [ ] 怪物掉落表完整解析（`Envir/Drops` 已读取但部分字段如 `Quest`、`Group`、`Random`、`Bind` 未实现）与掉落归属。
+- [ ] 组队/行会/师徒/婚姻的完整战斗加成、经验分配、拾取分配。
+- [ ] 攻城（Conquest）完整系统：城墙/守卫/城池归属/税收/攻城时间。
+- [ ] 怪物围栏/刷怪点 `TICKS`/`SAVETIME` 边界与 `RespawnSaves` 过期清理已有基础，`RespawnTick` 细节待对照。
+
+### 社交与系统
+- [ ] 行会完整功能：行会仓库、行会 BUFF、行会战、联盟、领地、行会等级经验。
+- [ ] 邮件附件收取/发送附件/邮件锁定/过期与寄售市场（`ConsignItem`/`Market*`）。
+- [ ] 好友、黑名单、师徒、婚姻已有基础交互，缺离线消息/亲密度/排行榜等。
+- [ ] 排行榜、公告、在线奖励、签到、充值/商城（`Gameshop*`）、举报/客服（`ReportIssue`）。
+- [ ] 任务系统（`QuestDialogs`/`QuestInfo`/`AcceptQuest`/`FinishQuest`/`ShareQuest`）。
+- [ ] 英雄系统（`Hero*`）、宠物系统（`IntelligentCreature*`）、坐骑、钓鱼、宝石镶嵌、装备展示、变身。
+- [ ] 客户端设置：按键设置（`KeyboardLayoutDialog`）、画面/音量/技能栏已有基础，缺完整分页设置与保存。
+- [ ] 客户端 UI：窗口拖动、面板置顶层序完整对齐 C# `Sort=true`、自动寻路复杂地形、小地图标识完整、`NoticeDialog`/`CompassDialog`/`TimerDialog`/`RollDialog`/`SocketDialog`。
+
+## 说明
+
+- 本轮（阶段 29）优先处理 P0 的六项基础闭环，其余条目留待后续按上述顺序补齐。
+- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29 与 `DOC/PROTOCOL.md`。

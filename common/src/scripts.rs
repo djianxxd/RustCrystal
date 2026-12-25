@@ -37,6 +37,10 @@ pub enum ScriptCheck {
     Gold { op: CompareOp, value: i64 },
     PkPoint { op: CompareOp, value: i64 },
     Class { op: CompareOp, value: i64 },
+    /// `CHECKGENDER Male/Female`（0 男 / 1 女）。
+    Gender(u8),
+    /// `CHECKCLASS Wizard` 等具名职业（0 战士 / 1 法师 / 2 道士 / 3 刺客 / 4 弓手）。
+    ClassId(u8),
     Random { op: CompareOp, value: i64 },
     Map(String),
     Item { name: String, count: i64 },
@@ -57,6 +61,8 @@ pub enum ScriptAction {
     /// 播放音效（原版 NPC 脚本 `PLAYSOUND <编号>` / `PLAYMUSIC <编号>`）。
     PlaySound(i32),
     LocalMessage(String),
+    /// 学习技能（原版 `GIVESKILL <技能名> <等级>`）。
+    GiveSkill { name: String, level: u8 },
     Break,
 }
 
@@ -86,6 +92,8 @@ pub struct NpcScript {
     pub file: String,
     pub pages: HashMap<String, NpcPage>,
     pub goods: Vec<ShopGood>,
+    /// `[Types]` 段：允许在本 NPC 出售/修理的物品类型（C# `NPCScript.Types`）。
+    pub types: Vec<u8>,
 }
 
 impl NpcScript {
@@ -245,6 +253,14 @@ fn parse_script(file: &str, text: &str) -> NpcScript {
             parse_good(trimmed, &mut script.goods);
             continue;
         }
+        if section == "TYPES" {
+            if let Ok(kind) = trimmed.parse::<u8>() {
+                if !script.types.contains(&kind) {
+                    script.types.push(kind);
+                }
+            }
+            continue;
+        }
         if !section.is_empty() || current_page.is_none() {
             continue;
         }
@@ -339,6 +355,25 @@ fn parse_compare(rest: &str) -> Option<(CompareOp, i64)> {
     None
 }
 
+fn gender_from_name(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "MALE" | "MAN" | "男" => Some(0),
+        "FEMALE" | "WOMAN" | "女" => Some(1),
+        _ => None,
+    }
+}
+
+fn class_id_from_name(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "WARRIOR" | "战士" => Some(0),
+        "WIZARD" | "MAGE" | "法师" => Some(1),
+        "TAOIST" | "道士" => Some(2),
+        "ASSASSIN" | "刺客" => Some(3),
+        "ARCHER" | "弓手" => Some(4),
+        _ => None,
+    }
+}
+
 fn parse_check(line: &str) -> Option<ScriptCheck> {
     let mut parts = line.split_whitespace();
     let command = parts.next()?.to_ascii_uppercase();
@@ -357,9 +392,13 @@ fn parse_check(line: &str) -> Option<ScriptCheck> {
             Some(ScriptCheck::PkPoint { op, value })
         }
         "CHECKCLASS" => {
-            let (op, value) = parse_compare(rest)?;
-            Some(ScriptCheck::Class { op, value })
+            if let Some((op, value)) = parse_compare(rest) {
+                Some(ScriptCheck::Class { op, value })
+            } else {
+                class_id_from_name(rest).map(ScriptCheck::ClassId)
+            }
         }
+        "CHECKGENDER" => gender_from_name(rest).map(ScriptCheck::Gender),
         "RANDOM" => {
             let (op, value) = parse_compare(rest)?;
             Some(ScriptCheck::Random { op, value })
@@ -409,6 +448,21 @@ fn parse_action(line: &str) -> Option<ScriptAction> {
         "LOCALMESSAGE" | "GLOBALMESSAGE" => {
             let message = line[command.len()..].trim().to_string();
             if message.is_empty() { None } else { Some(ScriptAction::LocalMessage(message)) }
+        }
+        "GIVESKILL" => {
+            let rest = line[command.len()..].trim();
+            let mut words: Vec<&str> = rest.split_whitespace().collect();
+            if words.is_empty() { return None; }
+            // 末尾是数字时作为技能等级，技能名可含空格（如 Half Moon 3）。
+            let mut level = 1u8;
+            if words.len() >= 2 {
+                if let Ok(v) = words[words.len() - 1].parse::<u8>() {
+                    level = v.clamp(1, 3);
+                    words.pop();
+                }
+            }
+            let name = words.join(" ");
+            if name.is_empty() { None } else { Some(ScriptAction::GiveSkill { name, level }) }
         }
         "BREAK" => Some(ScriptAction::Break),
         _ => None,

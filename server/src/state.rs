@@ -59,7 +59,7 @@ pub struct Character {
     pub gold: u32,
     /// PK 值：C# `PlayerObject.PKPoints`，达到 200 为红名，守卫才会攻击。
     pub pk_points: i32,
-    pub inventory: Vec<CharacterItem>,
+    pub inventory: Bag,
     pub equipment: Vec<Option<CharacterItem>>,
     pub magics: Vec<CharacterMagic>,
     /// 临时 Buff 不写账号库，进图后由技能产生并在世界 tick 中过期。
@@ -74,6 +74,45 @@ pub struct Character {
     /// 是否允许求婚 / 拜师（对应 C# `AllowMarriage` / `AllowMentor`）。
     pub allow_marriage: bool,
     pub allow_mentor: bool,
+}
+
+/// 一次经验结算的结果（对应 C# `PlayerObject.GainExperience` 的升级循环）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpGain {
+    pub level: u16,
+    pub exp: i64,
+    pub max_experience: i64,
+    pub leveled: bool,
+}
+
+/// 指定等级升到下一级所需经验；等级表缺失时退回 100。
+pub fn max_experience_for(exp_table: &[i64], level: u16) -> i64 {
+    exp_table
+        .get((level.max(1) as usize).saturating_sub(1))
+        .copied()
+        .filter(|v| *v > 0)
+        .unwrap_or(100)
+}
+
+/// 给角色加经验并处理连续升级（C# `while (experience >= MaxExperience)`）。
+pub fn grant_experience(character: &mut Character, exp_table: &[i64], amount: u32) -> ExpGain {
+    let mut max_exp = max_experience_for(exp_table, character.level);
+    if amount > 0 {
+        character.exp = character.exp.saturating_add(amount as i64);
+    }
+    let mut leveled = false;
+    while character.exp >= max_exp && character.level < u16::MAX {
+        character.level = character.level.saturating_add(1);
+        character.exp -= max_exp;
+        leveled = true;
+        max_exp = max_experience_for(exp_table, character.level);
+    }
+    ExpGain {
+        level: character.level,
+        exp: character.exp,
+        max_experience: max_exp,
+        leveled,
+    }
 }
 
 impl Character {
@@ -541,6 +580,134 @@ pub struct CharacterDerived {
 pub const BAG_SLOTS: u16 = 86;
 /// 交易栏格子数（C# `UserItem[10]`，客户端 5×2 格）。
 pub const TRADE_SLOTS: usize = 10;
+/// C# `HumanObject.cs:178-182` 与 `PlayerObject.cs:8405`：快捷栏与背包整理范围。
+pub const BELT_SIZE: usize = 6;
+pub const POTION_BELT_MINIMUM: usize = 0;
+pub const POTION_BELT_MAXIMUM: usize = 4;
+pub const AMULET_BELT_MINIMUM: usize = 4;
+pub const AMULET_BELT_MAXIMUM: usize = 6;
+pub const VISIBLE_BAG_SLOTS: usize = 80;
+
+/// C# `Info.Inventory` 是含空位的定长 `UserItem[86]`，槽位下标即协议格号。
+pub type Bag = Vec<Option<CharacterItem>>;
+
+pub fn empty_bag() -> Bag {
+    vec![None; BAG_SLOTS as usize]
+}
+
+/// 旧存档里紧凑物品列表读入后按原顺序填入槽位，保持存档格式向后兼容。
+pub fn bag_from_compact(items: Vec<CharacterItem>) -> Bag {
+    let mut bag = empty_bag();
+    for (slot, item) in items.into_iter().take(BAG_SLOTS as usize).enumerate() {
+        bag[slot] = Some(item);
+    }
+    bag
+}
+
+pub fn bag_items(bag: &Bag) -> impl Iterator<Item = &CharacterItem> {
+    bag.iter().flatten()
+}
+
+pub fn bag_free_slots(bag: &Bag) -> usize {
+    bag.iter().filter(|slot| slot.is_none()).count()
+}
+
+/// 从 `start` 起环形查找第一个空格（C# `HumanObject` 找格顺序）。
+pub fn bag_first_free(bag: &Bag, start: usize) -> Option<usize> {
+    let len = bag.len();
+    if len == 0 { return None; }
+    let start = start % len;
+    (start..len).chain(0..start).find(|&i| bag[i].is_none())
+}
+
+pub fn bag_push(bag: &mut Bag, item: CharacterItem, start: usize) -> bool {
+    if let Some(slot) = bag_first_free(bag, start) {
+        bag[slot] = Some(item);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn bag_position_by_uid(bag: &Bag, unique_id: u64) -> Option<usize> {
+    bag.iter().position(|slot| slot.as_ref().map(|i| i.unique_id == unique_id).unwrap_or(false))
+}
+
+pub fn bag_take(bag: &mut Bag, pos: usize) -> Option<CharacterItem> {
+    if pos < bag.len() { bag[pos].take() } else { None }
+}
+
+/// 消耗堆叠中的一个；返回 false 表示槽位为空。
+pub fn bag_consume_one(bag: &mut Bag, pos: usize) -> bool {
+    match bag.get_mut(pos).and_then(|slot| slot.as_mut()) {
+        Some(item) if item.count > 1 => { item.count -= 1; true }
+        Some(_) => { bag[pos] = None; true }
+        None => false,
+    }
+}
+
+/// 严格对应 C# `HumanObject.AddItem`（`HumanObject.cs:1614`）：
+/// 可堆叠先按 `ItemInfo` 合并所有已有堆叠，再按物品类型选择快捷栏/背包区空格，
+/// 兜底只在背包区（BeltSize..86）查找，绝不再塞进快捷栏。
+pub fn bag_add_item(
+    bag: &mut Bag,
+    mut item: CharacterItem,
+    kind: u8,
+    effect: u16,
+    stack_size: u16,
+) -> bool {
+    const ITEM_TYPE_AMULET: u8 = 8;
+    const ITEM_TYPE_POTION: u8 = 13;
+    const ITEM_TYPE_SCROLL: u8 = 17;
+    const ITEM_TYPE_SCRIPT: u8 = 21;
+
+    if stack_size > 1 {
+        for slot in bag.iter_mut().flatten() {
+            if slot.item_index != item.item_index || slot.count >= stack_size {
+                continue;
+            }
+            if item.count + slot.count <= stack_size {
+                slot.count += item.count;
+                return true;
+            }
+            item.count -= stack_size - slot.count;
+            slot.count = stack_size;
+        }
+    }
+
+    let is_potion = kind == ITEM_TYPE_POTION
+        || kind == ITEM_TYPE_SCROLL
+        || (kind == ITEM_TYPE_SCRIPT && effect == 1);
+    let start = if is_potion {
+        Some(POTION_BELT_MINIMUM..POTION_BELT_MAXIMUM)
+    } else if kind == ITEM_TYPE_AMULET {
+        Some(AMULET_BELT_MINIMUM..AMULET_BELT_MAXIMUM)
+    } else {
+        None
+    };
+    if let Some(range) = start {
+        for i in range {
+            if bag.get(i).map(|s| s.is_none()).unwrap_or(false) {
+                bag[i] = Some(item);
+                return true;
+            }
+        }
+    } else {
+        for i in BELT_SIZE..bag.len() {
+            if bag[i].is_none() {
+                bag[i] = Some(item);
+                return true;
+            }
+        }
+    }
+    for i in BELT_SIZE..bag.len() {
+        if bag[i].is_none() {
+            bag[i] = Some(item);
+            return true;
+        }
+    }
+    false
+}
 
 fn calc_stat(level: i32, base: f32, gain: f32) -> i32 {
     if gain == 0.0 { return base as i32; }
@@ -751,12 +918,12 @@ impl RuntimeState {
     }
 
     /// 新角色的初始背包/装备/技能（对应 Crystal 的新人物品发放的纵切版本）。
-    pub fn starter_loadout(&mut self, class_id: u8, gender: u8) -> (Vec<CharacterItem>, Vec<Option<CharacterItem>>, Vec<CharacterMagic>, u32) {
-        let mut inventory = Vec::new();
-        // 通用消耗品：金创药(小) 658、魔法药(小) 659。
+    pub fn starter_loadout(&mut self, class_id: u8, gender: u8) -> (Bag, Vec<Option<CharacterItem>>, Vec<CharacterMagic>, u32) {
+        let mut inventory = empty_bag();
+        // 通用消耗品：金创药(小) 658、魔法药(小) 659，优先放快捷栏。
         for index in [658, 659] {
             if let Some(item) = self.make_item(index, 5) {
-                inventory.push(item);
+                bag_push(&mut inventory, item, POTION_BELT_MINIMUM);
             }
         }
         // 按职业给一件初始武器和对应技能（战法道 木剑 221，刺客 铁刀 281，弓手 木弓 298）。
@@ -846,7 +1013,7 @@ impl RuntimeState {
         let (mut hp_pct, mut mp_pct, mut ac_pct, mut mac_pct) = (0, 0, 0, 0);
         let (mut dc_pct, mut mc_pct, mut sc_pct, mut as_pct) = (0, 0, 0, 0);
 
-        for item in character.inventory.iter() {
+        for item in bag_items(&character.inventory) {
             if let Some(info) = self.entities.items.get(&item.item_index) {
                 let weight = if info.stack_size > 1 {
                     info.weight as i32 * item.count.max(1) as i32
@@ -946,7 +1113,7 @@ impl RuntimeState {
             .copied()
             .filter(|v| *v > 0)
             .unwrap_or(100);
-        let used = character.inventory.len().min(BAG_SLOTS as usize) as u16;
+        let used = (BAG_SLOTS as usize).saturating_sub(bag_free_slots(&character.inventory)) as u16;
         d.free_slots = BAG_SLOTS.saturating_sub(used);
         d
     }
@@ -1140,8 +1307,8 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     continue;
                 }
                 let inventory = parts.get(12).map(|raw| {
-                    raw.split('|').filter_map(|v| decode_item(v)).collect::<Vec<_>>()
-                }).unwrap_or_default();
+                    bag_from_compact(raw.split('|').filter_map(|v| decode_item(v)).collect())
+                }).unwrap_or_else(empty_bag);
                 let mut equipment = vec![None; 14];
                 for slot_raw in parts.get(13).unwrap_or(&"").split('|').filter(|s| !s.is_empty()) {
                     let mut sp = slot_raw.splitn(2, '@');
@@ -1202,7 +1369,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
 fn load_max_item_id(accounts: &HashMap<String, Account>) -> u64 {
     accounts.values()
         .flat_map(|a| a.characters.iter())
-        .flat_map(|c| c.inventory.iter()
+        .flat_map(|c| bag_items(&c.inventory)
             .chain(c.equipment.iter().filter_map(|v| v.as_ref())))
         .map(|item| item.unique_id)
         .max()
@@ -1274,7 +1441,7 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
     for name in names {
         let account = &accounts[name];
         let chars = account.characters.iter().map(|c| {
-            let inv = c.inventory.iter().map(encode_item).collect::<Vec<_>>().join("|");
+            let inv = bag_items(&c.inventory).map(encode_item).collect::<Vec<_>>().join("|");
             let equ = c.equipment.iter().enumerate()
                 .filter_map(|(slot, item)| item.as_ref().map(|it| format!("{}@{}", slot, encode_item(it))))
                 .collect::<Vec<_>>().join("|");

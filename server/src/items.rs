@@ -2,12 +2,197 @@
 //! 所有状态写入都在持有 RuntimeState 锁时完成，发包在放锁后统一发出。
 
 use crate::net::{push_log, SharedLog, SharedState};
-use crate::state::{Character, CharacterBuff, CharacterItem, RuntimeState, Stage};
+use crate::state::{
+    bag_consume_one, bag_items, bag_position_by_uid, bag_push, bag_take,
+    BELT_SIZE, Character, CharacterBuff, CharacterItem, CharacterMagic, RuntimeState, Stage,
+};
 use rustcrystal_common::data::{is_invulnerable_guard_ai, MagicEffect};
 use rustcrystal_common::protocol::{
     CharacterStatsView, ClientMagicView, ItemInfoView, ObjectItemPacket, ServerMessage, UserItemView,
 };
 use std::time::{Duration, Instant};
+
+/// 把角色技能实例转成客户端技能栏视图。
+pub fn magic_view(guard: &RuntimeState, m: &CharacterMagic) -> ClientMagicView {
+    let info = guard.entities.magics.get(&m.spell);
+    ClientMagicView {
+        spell: m.spell,
+        name: info.map(|i| i.name.clone()).unwrap_or_else(|| format!("技能#{}", m.spell)),
+        level: m.level,
+        experience: m.experience,
+        icon: info.map(|i| i.icon).unwrap_or(0),
+        base_cost: info.map(|i| i.base_cost).unwrap_or(0),
+        level_cost: info.map(|i| i.level_cost).unwrap_or(0),
+        range: info.map(|i| i.range).unwrap_or(0),
+        key: m.key,
+        need1: info.map(|i| i.need1).unwrap_or(0),
+        need2: info.map(|i| i.need2).unwrap_or(0),
+        need3: info.map(|i| i.need3).unwrap_or(0),
+        level1: info.map(|i| i.level1).unwrap_or(0),
+        level2: info.map(|i| i.level2).unwrap_or(0),
+        level3: info.map(|i| i.level3).unwrap_or(0),
+    }
+}
+
+/// 经验结算结果：需要发给本人的消息、需要广播的消息、是否升级。
+#[derive(Default)]
+pub struct ExpOutcome {
+    pub messages: Vec<ServerMessage>,
+    pub broadcast: Vec<ServerMessage>,
+    pub leveled: bool,
+}
+
+/// 给角色加经验并按经验表处理连续升级；升级时回满 HP/MP 并附带属性/等级变化包。
+pub fn grant_exp(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+    object_id: u32,
+    amount: u32,
+) -> ExpOutcome {
+    let mut out = ExpOutcome::default();
+    if amount == 0 {
+        return out;
+    }
+    let Some(mut snapshot) = guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
+        .cloned()
+    else { return out };
+    let table = guard.exp_table.clone();
+    let gain = crate::state::grant_experience(&mut snapshot, &table, amount);
+    out.messages.push(ServerMessage::GainExperience { amount });
+    if gain.leveled {
+        let d = guard.derived_stats(&snapshot);
+        snapshot.hp = d.max_hp;
+        snapshot.mp = d.max_mp;
+        out.messages.push(ServerMessage::LevelChanged {
+            level: gain.level,
+            experience: gain.exp,
+            max_experience: gain.max_experience,
+        });
+        out.messages.push(ServerMessage::HealthChanged { hp: snapshot.hp, mp: snapshot.mp });
+        out.messages.push(ServerMessage::CharacterStats(stats_message(guard, &snapshot)));
+        out.messages.push(ServerMessage::Chat {
+            message: format!("等级提升至 {} 级！", gain.level),
+            chat_type: 1,
+        });
+        out.broadcast.push(ServerMessage::ObjectLeveled { object_id });
+        out.leveled = true;
+    }
+    if let Some(character) = guard.accounts.get_mut(account)
+        .and_then(|a| a.characters.iter_mut().find(|c| c.index == char_index))
+    {
+        character.level = snapshot.level;
+        character.exp = snapshot.exp;
+        if gain.leveled {
+            character.hp = snapshot.hp;
+            character.mp = snapshot.mp;
+        }
+    }
+    out
+}
+
+/// 近战命中后按概率消耗武器持久；返回 (DuraChanged, 损坏时的 CharacterStats)。
+pub fn damage_weapon(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+) -> Option<(ServerMessage, Option<ServerMessage>)> {
+    if guard.rand() % 7 != 0 { return None; }
+    let item_index = guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
+        .and_then(|c| c.equipment.first().and_then(|e| e.as_ref()))
+        .map(|i| i.item_index)?;
+    let info_dura = guard.entities.items.get(&item_index).map(|i| i.durability).unwrap_or(0);
+    if info_dura == 0 { return None; }
+    let (uid, dura, snapshot) = {
+        let character = guard.accounts.get_mut(account)?
+            .characters.iter_mut().find(|c| c.index == char_index)?;
+        let item = character.equipment.first_mut()?.as_mut()?;
+        if item.current_dura == 0 { return None; }
+        item.current_dura -= 1;
+        let uid = item.unique_id;
+        let dura = item.current_dura;
+        let snap = if dura == 0 { Some(character.clone()) } else { None };
+        (uid, dura, snap)
+    };
+    Some((
+        ServerMessage::DuraChanged { unique_id: uid, current_dura: dura },
+        snapshot.map(|c| ServerMessage::CharacterStats(stats_message(guard, &c))),
+    ))
+}
+
+/// 玩家受击后按概率消耗一件防具持久；返回 (DuraChanged, 损坏时的 CharacterStats)。
+pub fn damage_armour(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+) -> Option<(ServerMessage, Option<ServerMessage>)> {
+    if guard.rand() % 8 != 0 { return None; }
+    let slots: Vec<usize> = {
+        let c = guard.accounts.get(account)?.characters.iter().find(|c| c.index == char_index)?;
+        c.equipment.iter().enumerate().filter_map(|(slot, e)| {
+            let item = e.as_ref()?;
+            if slot == 0 || item.current_dura == 0 { return None; }
+            let info = guard.entities.items.get(&item.item_index)?;
+            if info.durability == 0 { return None; }
+            Some(slot)
+        }).collect()
+    };
+    if slots.is_empty() { return None; }
+    let slot = slots[guard.rand() as usize % slots.len()];
+    let (uid, dura, snapshot) = {
+        let character = guard.accounts.get_mut(account)?
+            .characters.iter_mut().find(|c| c.index == char_index)?;
+        let item = character.equipment.get_mut(slot)?.as_mut()?;
+        if item.current_dura == 0 { return None; }
+        item.current_dura -= 1;
+        let uid = item.unique_id;
+        let dura = item.current_dura;
+        let snap = if dura == 0 { Some(character.clone()) } else { None };
+        (uid, dura, snap)
+    };
+    Some((
+        ServerMessage::DuraChanged { unique_id: uid, current_dura: dura },
+        snapshot.map(|c| ServerMessage::CharacterStats(stats_message(guard, &c))),
+    ))
+}
+
+/// 技能熟练度成长（C# `HumanObject.LevelMagic`）：每次施法 +1..3，达到阈值升级。
+pub fn level_magic(
+    magic: &mut CharacterMagic,
+    info: &rustcrystal_common::data::MagicInfo,
+    character_level: u16,
+    object_id: u32,
+    roll: u8,
+) -> ServerMessage {
+    let old_level = magic.level;
+    let mut exp = magic.experience.saturating_add(roll.clamp(1, 3) as u16);
+    match magic.level {
+        0 if character_level >= u16::from(info.level1).max(1) && info.need1 > 0 && exp >= info.need1 => {
+            magic.level = 1;
+            exp -= info.need1;
+        }
+        1 if character_level >= u16::from(info.level2).max(1) && info.need2 > 0 && exp >= info.need2 => {
+            magic.level = 2;
+            exp -= info.need2;
+        }
+        2 if character_level >= u16::from(info.level3).max(1) && info.need3 > 0 && exp >= info.need3 => {
+            magic.level = 3;
+            exp = 0;
+        }
+        3 => { exp = magic.experience; }
+        _ => {}
+    }
+    magic.experience = exp;
+    let _ = old_level;
+    ServerMessage::MagicLeveled {
+        object_id,
+        spell: magic.spell,
+        level: magic.level,
+        experience: magic.experience,
+    }
+}
 
 /// 操作角色物品/技能前，把该角色所在地图切为活动世界。
 fn activate_player_world(guard: &mut RuntimeState, session_id: u64) {
@@ -107,7 +292,7 @@ pub fn send_loadout(state: &SharedState, session_id: u64) {
         let mut out = Vec::new();
         // 先发本角色实际用到的物品模板信息，方便客户端展示图标。
         let mut sent_info = std::collections::HashSet::new();
-        for item in character.inventory.iter()
+        for item in bag_items(&character.inventory)
             .chain(character.equipment.iter().filter_map(|v| v.as_ref()))
         {
             if sent_info.insert(item.item_index) {
@@ -121,7 +306,7 @@ pub fn send_loadout(state: &SharedState, session_id: u64) {
                 }
             }
         }
-        for item in &character.inventory {
+        for item in bag_items(&character.inventory) {
             out.push(ServerMessage::GainedItem(item_view(&guard, item)));
         }
         for (slot, item) in character.equipment.iter().enumerate() {
@@ -321,37 +506,36 @@ pub fn pick_up(
                 log_line = Some(format!("[物品] 玩家拾取金币 {}", ground.gold_amount));
                 let _ = (name, picked);
             } else {
-            // 先算好 view 与堆叠属性（此时还没有对 guard.accounts 的可变借用）。
+            // 先算好 view 与模板属性（此时还没有对 guard.accounts 的可变借用）。
             let view = item_view(&guard, &picked);
-            let stackable = guard.entities.items.get(&picked.item_index)
-                .map(|i| i.stack_size > 1).unwrap_or(false);
-            if let (Some(account), Some(index)) = (account, index) {
-                if let Some(character) = guard.accounts.get_mut(&account)
-                    .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
-                {
-                    // 可堆叠物品先尝试合并已有堆叠。
-                    if stackable {
-                        if let Some(slot) = character.inventory.iter_mut()
-                            .find(|it| it.item_index == picked.item_index)
-                        {
-                            slot.count = slot.count.saturating_add(picked.count);
-                        } else {
-                            character.inventory.push(picked.clone());
-                        }
-                    } else {
-                        character.inventory.push(picked.clone());
-                    }
-                }
+            let (kind, effect, stack_size, item_kind) = guard.entities.items.get(&picked.item_index)
+                .map(|i| (i.kind, i.effect, i.stack_size.max(1), i.kind))
+                .unwrap_or((0, 0, 1, 0));
+            let added = account.as_ref().and_then(|name| {
+                guard.accounts.get_mut(name)
+                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                    .map(|character| {
+                        crate::state::bag_add_item(
+                            &mut character.inventory, picked.clone(), kind, effect, stack_size,
+                        )
+                    })
+            }).unwrap_or(false);
+            if !added {
+                guard.world.ground_items.insert(target_id, ground);
+                to_session.push(ServerMessage::Chat {
+                    message: "背包已满，无法拾取".into(), chat_type: 1,
+                });
+            } else {
+                to_session.push(ServerMessage::NewItemInfo(ItemInfoView {
+                    item_index: view.item_index,
+                    name: view.name.clone(),
+                    image: view.image,
+                    kind: item_kind,
+                }));
+                to_session.push(ServerMessage::GainedItem(view));
+                broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
+                log_line = Some(format!("[物品] 玩家拾取 {name}"));
             }
-            to_session.push(ServerMessage::NewItemInfo(ItemInfoView {
-                item_index: view.item_index,
-                name: view.name.clone(),
-                image: view.image,
-                kind: guard.entities.items.get(&picked.item_index).map(|i| i.kind).unwrap_or(0),
-            }));
-            to_session.push(ServerMessage::GainedItem(view));
-            broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
-            log_line = Some(format!("[物品] 玩家拾取 {name}"));
             }
             guard.save();
         } else {
@@ -390,10 +574,57 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
             else { return };
-            let Some(pos) = c.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
-            (pos, c.inventory[pos].clone())
+            let Some(pos) = bag_position_by_uid(&c.inventory, unique_id) else { return };
+            (pos, c.inventory[pos].clone().unwrap())
         };
         let Some(info) = guard.entities.items.get(&item.item_index).cloned() else { return };
+        // 技能书（C# `ItemType.Book`）：`Item.Shape` 为技能编号，双击学习并消耗一本。
+        if info.kind == 20 {
+            let spell = info.shape as u8;
+            let Some(magic_info) = guard.entities.magics.get(&spell).cloned() else {
+                to_session.push(ServerMessage::Chat { message: "技能书数据缺失".into(), chat_type: 1 });
+                drop(guard);
+                deliver(&state, session_id, to_session);
+                return;
+            };
+            enum BookResult { Learned(CharacterMagic, Character), Already }
+            let result = {
+                let Some(character) = account.as_ref()
+                    .and_then(|name| guard.accounts.get_mut(name))
+                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                else {
+                    drop(guard);
+                    return;
+                };
+                if character.magics.iter().any(|m| m.spell == spell) {
+                    BookResult::Already
+                } else {
+                    let magic = CharacterMagic { spell, level: 0, experience: 0, key: 0 };
+                    character.magics.push(magic.clone());
+                    bag_consume_one(&mut character.inventory, pos);
+                    BookResult::Learned(magic, character.clone())
+                }
+            };
+            match result {
+                BookResult::Already => {
+                    to_session.push(ServerMessage::Chat {
+                        message: format!("已经学会 {}，无需重复学习", magic_info.name), chat_type: 1,
+                    });
+                }
+                BookResult::Learned(magic, snapshot) => {
+                    to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
+                    to_session.push(ServerMessage::NewMagic(magic_view(&guard, &magic)));
+                    to_session.push(ServerMessage::Chat {
+                        message: format!("学会了技能：{}", magic_info.name), chat_type: 1,
+                    });
+                    to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
+                    guard.save();
+                }
+            }
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        }
         let (max_hp, max_mp) = {
             let Some(c) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
@@ -413,14 +644,9 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             let mana = if is_mp { info.mp.max(1) } else { 0 };
             character.hp = (character.hp + heal).min(max_hp);
             character.mp = (character.mp + mana).min(max_mp);
-            // 消耗一个（堆叠则数量 -1，否则移除整件）。
-            if item.count > 1 {
-                character.inventory[pos].count -= 1;
-                to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            } else {
-                character.inventory.remove(pos);
-                to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            }
+            // 消耗一个（堆叠则数量 -1，否则清空槽位）。
+            bag_consume_one(&mut character.inventory, pos);
+            to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
             to_session.push(ServerMessage::HealthChanged { hp: character.hp, mp: character.mp });
             to_session.push(ServerMessage::Chat {
                 message: format!("使用 {}，HP+{} MP+{}", info.name, heal, mana), chat_type: 1,
@@ -457,16 +683,16 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
             .and_then(|n| guard.accounts.get_mut(n))
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         else { return };
-        let Some(pos) = character.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
-        let mut item = character.inventory[pos].clone();
+        let Some(pos) = bag_position_by_uid(&character.inventory, unique_id) else { return };
+        let mut item = character.inventory[pos].clone().unwrap();
         let drop_count = count.max(1).min(item.count);
         if item.count > drop_count {
-            character.inventory[pos].count -= drop_count;
+            character.inventory[pos].as_mut().unwrap().count -= drop_count;
             // 分离出一个新唯一 ID 的堆叠。
             item.count = drop_count;
             item.unique_id = guard.next_item_id();
         } else {
-            character.inventory.remove(pos);
+            bag_take(&mut character.inventory, pos);
         }
         let view = item_view(&guard, &item);
         let object_id = guard.world.next_object_id;
@@ -503,8 +729,8 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
             let Some(character) = guard.accounts.get(&account_name)
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
             else { return };
-            let Some(pos) = character.inventory.iter().position(|i| i.unique_id == unique_id) else { return };
-            (pos, character.inventory[pos].item_index)
+            let Some(pos) = bag_position_by_uid(&character.inventory, unique_id) else { return };
+            (pos, character.inventory[pos].as_ref().unwrap().item_index)
         };
         let Some(info) = guard.entities.items.get(&item_index).cloned() else {
             to_session.push(ServerMessage::Chat { message: "物品数据缺失".into(), chat_type: 1 });
@@ -517,31 +743,42 @@ pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8
             else { return };
             if slot as usize >= character.equipment.len() {
                 Some("无效装备槽".to_string())
-            } else if let Some(expected) = info.equip_slot() {
-                if expected != slot {
-                    Some("装备位置不匹配".to_string())
-                } else {
-                    guard.equip_block_reason(character, &info)
-                }
+            } else if info.equip_slots().contains(&slot) {
+                guard.equip_block_reason(character, &info)
+            } else if info.equip_slot().is_some() {
+                Some("装备位置不匹配".to_string())
             } else {
                 Some(format!("{} 不能穿戴", info.name))
             }
         };
         let mut changed = false;
+        let mut swapped_view: Option<UserItemView> = None;
         if let Some(reason) = block {
             to_session.push(ServerMessage::Chat { message: reason, chat_type: 1 });
         } else {
-            let Some(character) = guard.accounts.get_mut(&account_name)
-                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-            else { return };
-            changed = true;
-            let item = character.inventory.remove(pos);
-            if let Some(old) = character.equipment[slot as usize].take() {
-                character.inventory.push(old);
+            let old_item = {
+                let Some(character) = guard.accounts.get_mut(&account_name)
+                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                else { return };
+                changed = true;
+                let item = bag_take(&mut character.inventory, pos).unwrap();
+                let old = character.equipment[slot as usize].replace(item);
+                if let Some(old) = old {
+                    let old_view_item = old.clone();
+                    bag_push(&mut character.inventory, old, BELT_SIZE);
+                    Some(old_view_item)
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = old_item.as_ref() {
+                swapped_view = Some(item_view(&guard, old));
             }
-            character.equipment[slot as usize] = Some(item);
             to_session.push(ServerMessage::EquipResult { unique_id, slot, success: true });
             to_session.push(ServerMessage::Chat { message: "装备成功".into(), chat_type: 1 });
+        }
+        if let Some(old_view) = swapped_view {
+            to_session.push(ServerMessage::GainedItem(old_view));
         }
         guard.save();
         let looks = if changed {
@@ -580,7 +817,7 @@ pub fn remove_item(state: &SharedState, session_id: u64, slot: u8) {
         } else {
             changed = true;
             let item = character.equipment[slot as usize].take().unwrap();
-            character.inventory.push(item);
+            bag_push(&mut character.inventory, item, BELT_SIZE);
             to_session.push(ServerMessage::EquipResult { unique_id: 0, slot, success: false });
             to_session.push(ServerMessage::Chat { message: "已卸下装备".into(), chat_type: 1 });
         }
@@ -776,6 +1013,20 @@ pub fn cast_magic(
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         {
             character.mp = mp_after_cast;
+        }
+        // 技能熟练度成长：每次施法 +1..3，达到阈值升级并下发 MagicLeveled。
+        if let Some(magic_info) = guard.entities.magics.get(&spell).cloned() {
+            let roll = 1 + (guard.rand() % 3) as u8;
+            if let Some(character) = account.as_ref()
+                .and_then(|n| guard.accounts.get_mut(n))
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+            {
+                let char_level = character.level;
+                if let Some(magic) = character.magics.iter_mut().find(|m| m.spell == spell) {
+                    let message = level_magic(magic, &magic_info, char_level, object_id, roll);
+                    to_session.push(message);
+                }
+            }
         }
 
         match effect {
@@ -1037,13 +1288,11 @@ pub fn cast_magic(
         }
 
         if total_exp > 0 {
-            if let Some(character) = account.as_ref()
-                .and_then(|n| guard.accounts.get_mut(n))
-                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-            {
-                character.exp = character.exp.saturating_add(total_exp as i64);
+            if let Some(acc) = account.as_deref() {
+                let outcome = grant_exp(&mut guard, acc, index.unwrap_or(0), object_id, total_exp);
+                to_session.extend(outcome.messages);
+                broadcast.extend(outcome.broadcast);
             }
-            to_session.push(ServerMessage::GainExperience { amount: total_exp });
         }
         guard.save();
     }

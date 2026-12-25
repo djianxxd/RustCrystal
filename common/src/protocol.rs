@@ -82,6 +82,60 @@ pub mod ids {
         pub const TRADE_GOLD: i16 = 98;
         pub const TRADE_CONFIRM: i16 = 99;
         pub const TRADE_CANCEL: i16 = 100;
+        /// 商店 / 修理 / 整理（C# `ClientPacketIds` 51..57，17 / 21）。
+        pub const BUY_ITEM: i16 = 51;
+        pub const SELL_ITEM: i16 = 52;
+        pub const CRAFT_ITEM: i16 = 53;
+        pub const REPAIR_ITEM: i16 = 54;
+        pub const BUY_ITEM_BACK: i16 = 55;
+        pub const S_REPAIR_ITEM: i16 = 56;
+        pub const MAGIC_KEY: i16 = 57;
+        pub const MERGE_ITEM: i16 = 17;
+        pub const SPLIT_ITEM: i16 = 21;
+        /// C# `ClientPacketIds.SortInventory` / `RefreshInventory`。
+        pub const SORT_INVENTORY: i16 = 155;
+        pub const REFRESH_INVENTORY: i16 = 158;
+    }
+
+    /// C# `MirGridType`（`Shared/Enums.cs:925`）。
+    pub mod grid_type {
+        pub const NONE: u8 = 0;
+        pub const INVENTORY: u8 = 1;
+        pub const EQUIPMENT: u8 = 2;
+        pub const TRADE: u8 = 3;
+        pub const STORAGE: u8 = 4;
+        pub const BUY_BACK: u8 = 5;
+        pub const DROP_PANEL: u8 = 6;
+        pub const INSPECT: u8 = 7;
+        pub const TRUST_MERCHANT: u8 = 8;
+        pub const GUILD_STORAGE: u8 = 9;
+        pub const GUEST_TRADE: u8 = 10;
+        pub const MOUNT: u8 = 11;
+        pub const FISHING: u8 = 12;
+        pub const QUEST_INVENTORY: u8 = 13;
+        pub const AWAKEN_ITEM: u8 = 14;
+        pub const MAIL: u8 = 15;
+        pub const REFINE: u8 = 16;
+        pub const RENTING: u8 = 17;
+        pub const GUEST_RENTING: u8 = 18;
+    }
+
+    /// C# `PanelType`（`S.NPCGoods.Type` / `C.BuyItem.Type`）。
+    pub mod panel_type {
+        pub const BUY: u8 = 0;
+        pub const BUY_SUB: u8 = 1;
+        pub const CRAFT: u8 = 2;
+        pub const SELL: u8 = 3;
+        pub const REPAIR: u8 = 4;
+        pub const SPECIAL_REPAIR: u8 = 5;
+        pub const CONSIGN: u8 = 6;
+        pub const REFINE: u8 = 7;
+        pub const CHECK_REFINE: u8 = 8;
+        pub const DISASSEMBLE: u8 = 9;
+        pub const DOWNGRADE: u8 = 10;
+        pub const RESET: u8 = 11;
+        pub const COLLECT_REFINE: u8 = 12;
+        pub const REPLACE_WED_RING: u8 = 13;
     }
 
     pub mod s {
@@ -137,6 +191,12 @@ pub mod ids {
         pub const STATUS_EFFECT: i16 = 127;
         pub const MAP_CHANGED: i16 = 98;
         pub const EQUIP_ITEM: i16 = 38;
+        /// 物品格操作（C# `ServerPacketIds` 37 / 39 / 44 / 45 / 282）。
+        pub const MOVE_ITEM: i16 = 37;
+        pub const MERGE_ITEM: i16 = 39;
+        pub const SPLIT_ITEM: i16 = 44;
+        pub const SPLIT_ITEM1: i16 = 45;
+        pub const INVENTORY_REFRESH: i16 = 282;
         /// S.PlayerUpdate（C# 包号 56）：其他玩家外观（衣服/武器/特效）变化。
         pub const PLAYER_UPDATE: i16 = 56;
         /// 进图同步装备槽物品（C# 包号 199）：直接带完整 `UserItemView`。
@@ -182,6 +242,27 @@ pub mod ids {
         pub const TRADE_ITEM: i16 = 195;
         pub const TRADE_CONFIRM: i16 = 196;
         pub const TRADE_CANCEL: i16 = 197;
+        /// 金币增加（C# `ServerPacketIds.GainedGold`，包号 67）。
+        pub const GAINED_GOLD: i16 = 67;
+        /// 装备持久变化（C# 包号 76）。
+        pub const DURA_CHANGED: i16 = 76;
+        /// 升级（C# 包号 87 / 89）。
+        pub const LEVEL_CHANGED: i16 = 87;
+        pub const OBJECT_LEVELED: i16 = 89;
+        /// NPC 商店 / 出售 / 修理（C# 包号 102..105）。
+        pub const NPC_GOODS: i16 = 102;
+        pub const NPC_SELL: i16 = 103;
+        pub const NPC_REPAIR: i16 = 104;
+        pub const NPC_S_REPAIR: i16 = 105;
+        /// 出售 / 合成 / 修理结果（C# 包号 111..114）。
+        pub const SELL_ITEM: i16 = 111;
+        pub const CRAFT_ITEM: i16 = 112;
+        pub const REPAIR_ITEM: i16 = 113;
+        pub const ITEM_REPAIRED: i16 = 114;
+        /// 技能移除 / 升级 / 延迟（C# 包号 118 / 119 / 121）。
+        pub const REMOVE_MAGIC: i16 = 118;
+        pub const MAGIC_LEVELED: i16 = 119;
+        pub const MAGIC_DELAY: i16 = 121;
     }
 }
 
@@ -376,6 +457,90 @@ impl UserItemView {
             effect: r.u16()?,
         })
     }
+}
+
+/// 按 C# `Shared/Data/ItemData.cs:480` `UserItem.Save(BinaryWriter)` 的精确字节布局编码一个物品实例。
+///
+/// 用于与 C# 客户端互通的包（`S.SplitItem` / `S.InventoryRefresh`）。本服务端暂未实现
+/// 鉴定/附加属性/宝石/觉醒/过期/租赁/封印/GM 标记，故这些字段按 C# 新建 `UserItem` 的默认值写入。
+/// `slots_len` 对应 `UserItem.Slots.Length`（由 `ItemInfo.Slots` 决定；待物品表补充该列后填入）。
+pub fn encode_csharp_user_item(item: &UserItemView, slots_len: usize) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.u64(item.unique_id);
+    w.i32(item.item_index);
+    w.u16(item.current_dura);
+    w.u16(item.max_dura);
+    w.u16(item.count);
+    w.i32(-1); // SoulBoundId
+    w.u8(0); // Bools: Identified / Cursed
+    w.i32(slots_len as i32);
+    for _ in 0..slots_len {
+        w.bool(true); // Slots[i] == null
+    }
+    w.u16(0); // GemCount
+    w.i32(0); // Stats.Count
+    w.u8(0); // Awake.Type
+    w.i32(0); // Awake.listAwake.Count
+    w.u8(0); // RefinedValue
+    w.u8(0); // RefineAdded
+    w.i32(0); // RefineSuccessChance
+    w.i32(-1); // WeddingRing
+    w.bool(false); // ExpireInfo
+    w.bool(false); // RentalInformation
+    w.bool(false); // IsShopItem
+    w.bool(false); // SealedInfo
+    w.bool(false); // GMMade
+    w.into_inner()
+}
+
+/// 解析 `encode_csharp_user_item` 生成的字节（与 C# `UserItem(BinaryReader)` 空附加状态对应）。
+pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, String> {
+    let unique_id = r.u64()?;
+    let item_index = r.i32()?;
+    let current_dura = r.u16()?;
+    let max_dura = r.u16()?;
+    let count = r.u16()?;
+    let _soul_bound_id = r.i32()?;
+    let _bools = r.u8()?;
+    let slots_len = r.i32()?;
+    if !(0..=32).contains(&slots_len) {
+        return Err("UserItem.Slots 数量非法".into());
+    }
+    for _ in 0..slots_len {
+        let is_null = r.bool()?;
+        if !is_null {
+            return Err("暂不支持嵌套镶嵌物品".into());
+        }
+    }
+    let _gem_count = r.u16()?;
+    let stats_count = r.i32()?;
+    if stats_count != 0 {
+        return Err("暂不支持附加属性".into());
+    }
+    let _awake_type = r.u8()?;
+    let awake_len = r.i32()?;
+    if awake_len != 0 {
+        return Err("暂不支持觉醒条目".into());
+    }
+    let _refined_value = r.u8()?;
+    let _refine_added = r.u8()?;
+    let _refine_success_chance = r.i32()?;
+    let _wedding_ring = r.i32()?;
+    if r.bool()? || r.bool()? || r.bool()? || r.bool()? || r.bool()? {
+        return Err("暂不支持限时/租赁/封印/GM 物品".into());
+    }
+    Ok(UserItemView {
+        unique_id,
+        item_index,
+        name: String::new(),
+        image: 0,
+        count,
+        current_dura,
+        max_dura,
+        grade: 0,
+        shape: 0,
+        effect: 0,
+    })
 }
 
 /// 物品模板说明（S.NewItemInfo）：把物品索引对应的名称/图标/分类下发，供客户端展示。
@@ -1197,6 +1362,12 @@ pub enum ClientMessage {
         unique_id: u64,
         count: u16,
     },
+    // ---- 物品格操作（字段与 C# 同名包一致）----
+    MoveItem { grid: u8, from: i32, to: i32 },
+    MergeItem { grid_from: u8, grid_to: u8, id_from: u64, id_to: u64 },
+    SplitItem { grid: u8, unique_id: u64, count: u16 },
+    SortInventory,
+    RefreshInventory,
     EquipItem {
         unique_id: u64,
         slot: u8,
@@ -1256,6 +1427,12 @@ pub enum ClientMessage {
     MailCost { gold: u32, items_idx: Vec<u64>, stamped: bool },
     /// 纵切扩展：请求服务端下发它读取的怪物/物品定义与指定地图刷怪点。
     RequestGameData { map_file: String },
+    // ---- NPC 商店 / 出售 / 修理（字段与 C# 同名包一致）----
+    BuyItem { item_index: u64, count: u16, panel_type: u8 },
+    SellItem { unique_id: u64, count: u16 },
+    RepairItem { unique_id: u64 },
+    SRepairItem { unique_id: u64 },
+    BuyItemBack { unique_id: u64, count: u16 },
 }
 
 /// 服务端 -> 客户端。
@@ -1333,6 +1510,12 @@ pub enum ServerMessage {
     },
     GainedItem(UserItemView),
     DeleteItem { unique_id: u64, count: u16 },
+    // ---- 物品格操作（字段与 C# 同名包一致）----
+    MoveItem { grid: u8, from: i32, to: i32, success: bool },
+    MergeItem { grid_from: u8, grid_to: u8, id_from: u64, id_to: u64, success: bool },
+    SplitItem { item: Option<UserItemView>, grid: u8 },
+    SplitItem1 { grid: u8, unique_id: u64, count: u16, success: bool },
+    InventoryRefresh { items: Vec<Option<UserItemView>> },
     NewMagic(ClientMagicView),
     EquipResult { unique_id: u64, slot: u8, success: bool },
     MagicCast { object_id: u32, spell: u8, target_id: u32 },
@@ -1380,6 +1563,25 @@ pub enum ServerMessage {
     TradeItem { trade_items: Vec<Option<UserItemView>> },
     TradeConfirm,
     TradeCancel { unlock: bool },
+    // ---- 商店 / 出售 / 修理 / 成长 / 耐久 ----
+    /// C# `S.NPCGoods`：{列表, 价格系数, 面板类型, 是否隐藏附加属性}。
+    NpcGoods {
+        items: Vec<UserItemView>,
+        rate: f32,
+        panel_type: u8,
+        hide_added_stats: bool,
+    },
+    NpcSell,
+    NpcRepair { rate: f32 },
+    NpcSRepair { rate: f32 },
+    SellItem { unique_id: u64, count: u16, success: bool },
+    RepairItem { unique_id: u64 },
+    ItemRepaired { unique_id: u64, max_dura: u16, current_dura: u16 },
+    MagicLeveled { object_id: u32, spell: u8, level: u8, experience: u16 },
+    LevelChanged { level: u16, experience: i64, max_experience: i64 },
+    ObjectLeveled { object_id: u32 },
+    DuraChanged { unique_id: u64, current_dura: u16 },
+    GainedGold { gold: u32 },
 }
 
 pub struct PacketWriter {
@@ -1420,6 +1622,10 @@ impl PacketWriter {
     }
 
     pub fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn f32(&mut self, v: f32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -1501,6 +1707,11 @@ impl<'a> PacketReader<'a> {
     pub fn u64(&mut self) -> Result<u64, String> {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    pub fn f32(&mut self) -> Result<f32, String> {
+        let b = self.take(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     pub fn bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
@@ -1716,6 +1927,39 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::TRADE_GOLD => ClientMessage::TradeGold { amount: r.u32()? },
         ids::c::TRADE_CONFIRM => ClientMessage::TradeConfirm { locked: r.bool()? },
         ids::c::TRADE_CANCEL => ClientMessage::TradeCancel,
+        ids::c::BUY_ITEM => ClientMessage::BuyItem {
+            item_index: r.u64()?,
+            count: r.u16()?,
+            panel_type: r.u8()?,
+        },
+        ids::c::SELL_ITEM => ClientMessage::SellItem {
+            unique_id: r.u64()?,
+            count: r.u16()?,
+        },
+        ids::c::REPAIR_ITEM => ClientMessage::RepairItem { unique_id: r.u64()? },
+        ids::c::S_REPAIR_ITEM => ClientMessage::SRepairItem { unique_id: r.u64()? },
+        ids::c::BUY_ITEM_BACK => ClientMessage::BuyItemBack {
+            unique_id: r.u64()?,
+            count: r.u16()?,
+        },
+        ids::c::MOVE_ITEM => ClientMessage::MoveItem {
+            grid: r.u8()?,
+            from: r.i32()?,
+            to: r.i32()?,
+        },
+        ids::c::MERGE_ITEM => ClientMessage::MergeItem {
+            grid_from: r.u8()?,
+            grid_to: r.u8()?,
+            id_from: r.u64()?,
+            id_to: r.u64()?,
+        },
+        ids::c::SPLIT_ITEM => ClientMessage::SplitItem {
+            grid: r.u8()?,
+            unique_id: r.u64()?,
+            count: r.u16()?,
+        },
+        ids::c::SORT_INVENTORY => ClientMessage::SortInventory,
+        ids::c::REFRESH_INVENTORY => ClientMessage::RefreshInventory,
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2205,6 +2449,87 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         }
         ids::s::TRADE_CONFIRM => ServerMessage::TradeConfirm,
         ids::s::TRADE_CANCEL => ServerMessage::TradeCancel { unlock: r.bool()? },
+        ids::s::GAINED_GOLD => ServerMessage::GainedGold { gold: r.u32()? },
+        ids::s::DURA_CHANGED => ServerMessage::DuraChanged {
+            unique_id: r.u64()?,
+            current_dura: r.u16()?,
+        },
+        ids::s::LEVEL_CHANGED => ServerMessage::LevelChanged {
+            level: r.u16()?,
+            experience: r.i64()?,
+            max_experience: r.i64()?,
+        },
+        ids::s::OBJECT_LEVELED => ServerMessage::ObjectLeveled { object_id: r.u32()? },
+        ids::s::NPC_GOODS => {
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("NPC 商品数量非法".into());
+            }
+            let mut items = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                items.push(UserItemView::decode(&mut r)?);
+            }
+            ServerMessage::NpcGoods {
+                items,
+                rate: r.f32()?,
+                panel_type: r.u8()?,
+                hide_added_stats: r.bool()?,
+            }
+        }
+        ids::s::NPC_SELL => ServerMessage::NpcSell,
+        ids::s::NPC_REPAIR => ServerMessage::NpcRepair { rate: r.f32()? },
+        ids::s::NPC_S_REPAIR => ServerMessage::NpcSRepair { rate: r.f32()? },
+        ids::s::SELL_ITEM => ServerMessage::SellItem {
+            unique_id: r.u64()?,
+            count: r.u16()?,
+            success: r.bool()?,
+        },
+        ids::s::REPAIR_ITEM => ServerMessage::RepairItem { unique_id: r.u64()? },
+        ids::s::ITEM_REPAIRED => ServerMessage::ItemRepaired {
+            unique_id: r.u64()?,
+            max_dura: r.u16()?,
+            current_dura: r.u16()?,
+        },
+        ids::s::MAGIC_LEVELED => ServerMessage::MagicLeveled {
+            object_id: r.u32()?,
+            spell: r.u8()?,
+            level: r.u8()?,
+            experience: r.u16()?,
+        },
+        ids::s::MOVE_ITEM => ServerMessage::MoveItem {
+            grid: r.u8()?,
+            from: r.i32()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
+        ids::s::MERGE_ITEM => ServerMessage::MergeItem {
+            grid_from: r.u8()?,
+            grid_to: r.u8()?,
+            id_from: r.u64()?,
+            id_to: r.u64()?,
+            success: r.bool()?,
+        },
+        ids::s::SPLIT_ITEM => ServerMessage::SplitItem {
+            item: if r.bool()? { Some(decode_csharp_user_item(&mut r)?) } else { None },
+            grid: r.u8()?,
+        },
+        ids::s::SPLIT_ITEM1 => ServerMessage::SplitItem1 {
+            grid: r.u8()?,
+            unique_id: r.u64()?,
+            count: r.u16()?,
+            success: r.bool()?,
+        },
+        ids::s::INVENTORY_REFRESH => {
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("InventoryRefresh 物品数量非法".into());
+            }
+            let mut items = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                items.push(if r.bool()? { Some(decode_csharp_user_item(&mut r)?) } else { None });
+            }
+            ServerMessage::InventoryRefresh { items }
+        }
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2814,6 +3139,123 @@ impl ServerMessage {
                 w.bool(*unlock);
                 framed(ids::s::TRADE_CANCEL, w.into_inner())
             }
+            ServerMessage::GainedGold { gold } => {
+                let mut w = PacketWriter::new();
+                w.u32(*gold);
+                framed(ids::s::GAINED_GOLD, w.into_inner())
+            }
+            ServerMessage::DuraChanged { unique_id, current_dura } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*current_dura);
+                framed(ids::s::DURA_CHANGED, w.into_inner())
+            }
+            ServerMessage::LevelChanged { level, experience, max_experience } => {
+                let mut w = PacketWriter::new();
+                w.u16(*level);
+                w.i64(*experience);
+                w.i64(*max_experience);
+                framed(ids::s::LEVEL_CHANGED, w.into_inner())
+            }
+            ServerMessage::ObjectLeveled { object_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                framed(ids::s::OBJECT_LEVELED, w.into_inner())
+            }
+            ServerMessage::NpcGoods { items, rate, panel_type, hide_added_stats } => {
+                let mut w = PacketWriter::new();
+                w.i32(items.len() as i32);
+                for item in items {
+                    w.bytes(&item.encode());
+                }
+                w.f32(*rate);
+                w.u8(*panel_type);
+                w.bool(*hide_added_stats);
+                framed(ids::s::NPC_GOODS, w.into_inner())
+            }
+            ServerMessage::NpcSell => framed(ids::s::NPC_SELL, Vec::new()),
+            ServerMessage::NpcRepair { rate } => {
+                let mut w = PacketWriter::new();
+                w.f32(*rate);
+                framed(ids::s::NPC_REPAIR, w.into_inner())
+            }
+            ServerMessage::NpcSRepair { rate } => {
+                let mut w = PacketWriter::new();
+                w.f32(*rate);
+                framed(ids::s::NPC_S_REPAIR, w.into_inner())
+            }
+            ServerMessage::SellItem { unique_id, count, success } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*count);
+                w.bool(*success);
+                framed(ids::s::SELL_ITEM, w.into_inner())
+            }
+            ServerMessage::RepairItem { unique_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                framed(ids::s::REPAIR_ITEM, w.into_inner())
+            }
+            ServerMessage::ItemRepaired { unique_id, max_dura, current_dura } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*max_dura);
+                w.u16(*current_dura);
+                framed(ids::s::ITEM_REPAIRED, w.into_inner())
+            }
+            ServerMessage::MagicLeveled { object_id, spell, level, experience } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u8(*spell);
+                w.u8(*level);
+                w.u16(*experience);
+                framed(ids::s::MAGIC_LEVELED, w.into_inner())
+            }
+            ServerMessage::MoveItem { grid, from, to, success } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid);
+                w.i32(*from);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::MOVE_ITEM, w.into_inner())
+            }
+            ServerMessage::MergeItem { grid_from, grid_to, id_from, id_to, success } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid_from);
+                w.u8(*grid_to);
+                w.u64(*id_from);
+                w.u64(*id_to);
+                w.bool(*success);
+                framed(ids::s::MERGE_ITEM, w.into_inner())
+            }
+            ServerMessage::SplitItem { item, grid } => {
+                let mut w = PacketWriter::new();
+                w.bool(item.is_some());
+                if let Some(item) = item {
+                    w.bytes(&encode_csharp_user_item(item, 0));
+                }
+                w.u8(*grid);
+                framed(ids::s::SPLIT_ITEM, w.into_inner())
+            }
+            ServerMessage::SplitItem1 { grid, unique_id, count, success } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid);
+                w.u64(*unique_id);
+                w.u16(*count);
+                w.bool(*success);
+                framed(ids::s::SPLIT_ITEM1, w.into_inner())
+            }
+            ServerMessage::InventoryRefresh { items } => {
+                let mut w = PacketWriter::new();
+                w.i32(items.len() as i32);
+                for item in items {
+                    w.bool(item.is_some());
+                    if let Some(item) = item {
+                        w.bytes(&encode_csharp_user_item(item, 0));
+                    }
+                }
+                framed(ids::s::INVENTORY_REFRESH, w.into_inner())
+            }
         }
     }
 }
@@ -3116,6 +3558,59 @@ impl ClientMessage {
                 framed(ids::c::TRADE_CONFIRM, w.into_inner())
             }
             ClientMessage::TradeCancel => framed(ids::c::TRADE_CANCEL, Vec::new()),
+            ClientMessage::BuyItem { item_index, count, panel_type } => {
+                let mut w = PacketWriter::new();
+                w.u64(*item_index);
+                w.u16(*count);
+                w.u8(*panel_type);
+                framed(ids::c::BUY_ITEM, w.into_inner())
+            }
+            ClientMessage::SellItem { unique_id, count } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*count);
+                framed(ids::c::SELL_ITEM, w.into_inner())
+            }
+            ClientMessage::RepairItem { unique_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                framed(ids::c::REPAIR_ITEM, w.into_inner())
+            }
+            ClientMessage::SRepairItem { unique_id } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                framed(ids::c::S_REPAIR_ITEM, w.into_inner())
+            }
+            ClientMessage::BuyItemBack { unique_id, count } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.u16(*count);
+                framed(ids::c::BUY_ITEM_BACK, w.into_inner())
+            }
+            ClientMessage::MoveItem { grid, from, to } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid);
+                w.i32(*from);
+                w.i32(*to);
+                framed(ids::c::MOVE_ITEM, w.into_inner())
+            }
+            ClientMessage::MergeItem { grid_from, grid_to, id_from, id_to } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid_from);
+                w.u8(*grid_to);
+                w.u64(*id_from);
+                w.u64(*id_to);
+                framed(ids::c::MERGE_ITEM, w.into_inner())
+            }
+            ClientMessage::SplitItem { grid, unique_id, count } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid);
+                w.u64(*unique_id);
+                w.u16(*count);
+                framed(ids::c::SPLIT_ITEM, w.into_inner())
+            }
+            ClientMessage::SortInventory => framed(ids::c::SORT_INVENTORY, Vec::new()),
+            ClientMessage::RefreshInventory => framed(ids::c::REFRESH_INVENTORY, Vec::new()),
         }
     }
 }
@@ -3799,6 +4294,172 @@ mod tests {
                 assert_eq!((x, y, direction), (330, 330, 4));
             }
             other => panic!("换图包解析错误：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn shop_magic_level_roundtrip() {
+        let item = UserItemView {
+            unique_id: 9,
+            item_index: 658,
+            name: "金创药(小)".into(),
+            image: 10,
+            count: 3,
+            current_dura: 0,
+            max_dura: 0,
+            grade: 1,
+            shape: 2,
+            effect: 3,
+        };
+        let mut sbuf = Vec::new();
+        sbuf.extend(ServerMessage::NpcGoods {
+            items: vec![item],
+            rate: 1.25,
+            panel_type: 0,
+            hide_added_stats: false,
+        }.encode());
+        sbuf.extend(ServerMessage::NpcSell.encode());
+        sbuf.extend(ServerMessage::NpcRepair { rate: 1.5 }.encode());
+        sbuf.extend(ServerMessage::NpcSRepair { rate: 2.0 }.encode());
+        sbuf.extend(ServerMessage::SellItem { unique_id: 7, count: 2, success: true }.encode());
+        sbuf.extend(ServerMessage::RepairItem { unique_id: 8 }.encode());
+        sbuf.extend(ServerMessage::ItemRepaired { unique_id: 8, max_dura: 100, current_dura: 100 }.encode());
+        sbuf.extend(ServerMessage::MagicLeveled { object_id: 5, spell: 12, level: 2, experience: 30 }.encode());
+        sbuf.extend(ServerMessage::LevelChanged { level: 3, experience: 10, max_experience: 200 }.encode());
+        sbuf.extend(ServerMessage::ObjectLeveled { object_id: 5 }.encode());
+        sbuf.extend(ServerMessage::DuraChanged { unique_id: 8, current_dura: 80 }.encode());
+        sbuf.extend(ServerMessage::GainedGold { gold: 120 }.encode());
+        let frames = take_frames(&mut sbuf).unwrap();
+        assert_eq!(frames.len(), 12);
+        let ids: Vec<i16> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(ids, vec![102, 103, 104, 105, 111, 113, 114, 119, 87, 89, 76, 67]);
+        let decoded: Vec<ServerMessage> = frames.iter()
+            .map(|(id, body)| decode_server(*id, body).unwrap().unwrap()).collect();
+        match &decoded[0] {
+            ServerMessage::NpcGoods { items, rate, panel_type, hide_added_stats } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].name, "金创药(小)");
+                assert_eq!(items[0].count, 3);
+                assert!((*rate - 1.25).abs() < 1e-6);
+                assert_eq!(*panel_type, 0);
+                assert!(!*hide_added_stats);
+            }
+            other => panic!("NpcGoods 解析错误：{other:?}"),
+        }
+        assert!(matches!(decoded[1], ServerMessage::NpcSell));
+        assert!(matches!(decoded[2], ServerMessage::NpcRepair { rate } if (rate - 1.5).abs() < 1e-6));
+        assert!(matches!(decoded[3], ServerMessage::NpcSRepair { rate } if (rate - 2.0).abs() < 1e-6));
+        assert!(matches!(decoded[4], ServerMessage::SellItem { unique_id: 7, count: 2, success: true }));
+        assert!(matches!(decoded[5], ServerMessage::RepairItem { unique_id: 8 }));
+        assert!(matches!(decoded[6], ServerMessage::ItemRepaired { unique_id: 8, max_dura: 100, current_dura: 100 }));
+        assert!(matches!(decoded[7], ServerMessage::MagicLeveled { object_id: 5, spell: 12, level: 2, experience: 30 }));
+        assert!(matches!(decoded[8], ServerMessage::LevelChanged { level: 3, experience: 10, max_experience: 200 }));
+        assert!(matches!(decoded[9], ServerMessage::ObjectLeveled { object_id: 5 }));
+        assert!(matches!(decoded[10], ServerMessage::DuraChanged { unique_id: 8, current_dura: 80 }));
+        assert!(matches!(decoded[11], ServerMessage::GainedGold { gold: 120 }));
+
+        let mut cbuf = Vec::new();
+        cbuf.extend(ClientMessage::BuyItem { item_index: 3, count: 5, panel_type: 0 }.encode());
+        cbuf.extend(ClientMessage::SellItem { unique_id: 7, count: 2 }.encode());
+        cbuf.extend(ClientMessage::RepairItem { unique_id: 8 }.encode());
+        cbuf.extend(ClientMessage::SRepairItem { unique_id: 9 }.encode());
+        cbuf.extend(ClientMessage::BuyItemBack { unique_id: 10, count: 1 }.encode());
+        let cframes = take_frames(&mut cbuf).unwrap();
+        assert_eq!(cframes.iter().map(|f| f.0).collect::<Vec<_>>(), vec![51, 52, 54, 56, 55]);
+        let cdec: Vec<ClientMessage> = cframes.iter()
+            .map(|(id, body)| decode_client(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(cdec[0], ClientMessage::BuyItem { item_index: 3, count: 5, panel_type: 0 }));
+        assert!(matches!(cdec[1], ClientMessage::SellItem { unique_id: 7, count: 2 }));
+        assert!(matches!(cdec[2], ClientMessage::RepairItem { unique_id: 8 }));
+        assert!(matches!(cdec[3], ClientMessage::SRepairItem { unique_id: 9 }));
+        assert!(matches!(cdec[4], ClientMessage::BuyItemBack { unique_id: 10, count: 1 }));
+    }
+
+    #[test]
+    fn inventory_grid_packets_match_csharp_layout() {
+        // C# Shared/Enums.cs: ClientPacketIds 14/17/21/155, ServerPacketIds 37/39/44/45/282
+        let mut cbuf = Vec::new();
+        cbuf.extend(ClientMessage::MoveItem { grid: ids::grid_type::INVENTORY, from: 6, to: 7 }.encode());
+        cbuf.extend(ClientMessage::MergeItem {
+            grid_from: ids::grid_type::INVENTORY,
+            grid_to: ids::grid_type::INVENTORY,
+            id_from: 11,
+            id_to: 12,
+        }.encode());
+        cbuf.extend(ClientMessage::SplitItem { grid: ids::grid_type::INVENTORY, unique_id: 13, count: 5 }.encode());
+        cbuf.extend(ClientMessage::SortInventory.encode());
+        let frames = take_frames(&mut cbuf).unwrap();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), vec![14, 17, 21, 155]);
+        assert_eq!(frames[0].1, vec![1, 6, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(frames[1].1, vec![1, 1, 11, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(frames[2].1, vec![1, 13, 0, 0, 0, 0, 0, 0, 0, 5, 0]);
+        assert!(frames[3].1.is_empty());
+        let cdec: Vec<ClientMessage> = frames.iter()
+            .map(|(id, body)| decode_client(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(cdec[0], ClientMessage::MoveItem { grid: 1, from: 6, to: 7 }));
+        assert!(matches!(cdec[1], ClientMessage::MergeItem { grid_from: 1, grid_to: 1, id_from: 11, id_to: 12 }));
+        assert!(matches!(cdec[2], ClientMessage::SplitItem { grid: 1, unique_id: 13, count: 5 }));
+        assert!(matches!(cdec[3], ClientMessage::SortInventory));
+
+        let split_item = UserItemView {
+            unique_id: 99,
+            item_index: 317,
+            count: 3,
+            current_dura: 20,
+            max_dura: 20,
+            ..Default::default()
+        };
+        // 按 C# UserItem.Save 逐字段核对字节布局（Shared/Data/ItemData.cs:480）
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&99u64.to_le_bytes());
+        expected.extend_from_slice(&317i32.to_le_bytes());
+        expected.extend_from_slice(&20u16.to_le_bytes());
+        expected.extend_from_slice(&20u16.to_le_bytes());
+        expected.extend_from_slice(&3u16.to_le_bytes());
+        expected.extend_from_slice(&(-1i32).to_le_bytes());
+        expected.push(0); // Bools
+        expected.extend_from_slice(&0i32.to_le_bytes()); // Slots.Length
+        expected.extend_from_slice(&0u16.to_le_bytes()); // GemCount
+        expected.extend_from_slice(&0i32.to_le_bytes()); // Stats.Count
+        expected.push(0); // Awake.Type
+        expected.extend_from_slice(&0i32.to_le_bytes()); // Awake.listAwake.Count
+        expected.push(0); // RefinedValue
+        expected.push(0); // RefineAdded
+        expected.extend_from_slice(&0i32.to_le_bytes()); // RefineSuccessChance
+        expected.extend_from_slice(&(-1i32).to_le_bytes()); // WeddingRing
+        expected.extend_from_slice(&[0, 0, 0, 0, 0]); // Expire/Rental/IsShopItem/Sealed/GMMade
+        assert_eq!(encode_csharp_user_item(&split_item, 0), expected);
+
+        let mut sbuf = Vec::new();
+        sbuf.extend(ServerMessage::MoveItem { grid: 1, from: 6, to: 7, success: true }.encode());
+        sbuf.extend(ServerMessage::MergeItem {
+            grid_from: 1, grid_to: 1, id_from: 11, id_to: 12, success: false,
+        }.encode());
+        sbuf.extend(ServerMessage::SplitItem { item: Some(split_item.clone()), grid: 1 }.encode());
+        sbuf.extend(ServerMessage::SplitItem1 { grid: 1, unique_id: 13, count: 5, success: true }.encode());
+        sbuf.extend(ServerMessage::InventoryRefresh { items: vec![None, Some(split_item)] }.encode());
+        let sframes = take_frames(&mut sbuf).unwrap();
+        assert_eq!(sframes.iter().map(|f| f.0).collect::<Vec<_>>(), vec![37, 39, 44, 45, 282]);
+        let sdec: Vec<ServerMessage> = sframes.iter()
+            .map(|(id, body)| decode_server(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(sdec[0], ServerMessage::MoveItem { grid: 1, from: 6, to: 7, success: true }));
+        assert!(matches!(sdec[1], ServerMessage::MergeItem { success: false, .. }));
+        match &sdec[2] {
+            ServerMessage::SplitItem { item: Some(item), grid: 1 } => {
+                assert_eq!(item.unique_id, 99);
+                assert_eq!(item.item_index, 317);
+                assert_eq!(item.count, 3);
+            }
+            other => panic!("S.SplitItem 解析错误：{other:?}"),
+        }
+        assert!(matches!(sdec[3], ServerMessage::SplitItem1 { grid: 1, unique_id: 13, count: 5, success: true }));
+        match &sdec[4] {
+            ServerMessage::InventoryRefresh { items } => {
+                assert_eq!(items.len(), 2);
+                assert!(items[0].is_none());
+                assert_eq!(items[1].as_ref().unwrap().unique_id, 99);
+            }
+            other => panic!("S.InventoryRefresh 解析错误：{other:?}"),
         }
     }
 }

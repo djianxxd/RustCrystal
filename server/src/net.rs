@@ -530,6 +530,34 @@ fn handle(
         ClientMessage::Magic { spell, target_id, .. } => {
             crate::items::cast_magic(state, logs, session_id, spell, target_id);
         }
+        ClientMessage::BuyItem { item_index, count, panel_type } => {
+            crate::npc::buy(state, session_id, item_index, count, panel_type);
+        }
+        ClientMessage::SellItem { unique_id, count } => {
+            crate::npc::sell(state, session_id, unique_id, count);
+        }
+        ClientMessage::RepairItem { unique_id } => {
+            crate::npc::repair(state, session_id, unique_id, false);
+        }
+        ClientMessage::SRepairItem { unique_id } => {
+            crate::npc::repair(state, session_id, unique_id, true);
+        }
+        ClientMessage::BuyItemBack { .. } => {}
+        ClientMessage::MoveItem { grid, from, to } => {
+            crate::inventory::move_item(state, logs, session_id, grid, from, to);
+        }
+        ClientMessage::MergeItem { grid_from, grid_to, id_from, id_to } => {
+            crate::inventory::merge_item(state, logs, session_id, grid_from, grid_to, id_from, id_to);
+        }
+        ClientMessage::SplitItem { grid, unique_id, count } => {
+            crate::inventory::split_item(state, logs, session_id, grid, unique_id, count);
+        }
+        ClientMessage::SortInventory => {
+            crate::inventory::sort_inventory(state, logs, session_id);
+        }
+        ClientMessage::RefreshInventory => {
+            crate::inventory::send_inventory_refresh(state, session_id);
+        }
         ClientMessage::DepositTradeItem { from, to } => {
             crate::trade::deposit(state, logs, session_id, from, to);
         }
@@ -1044,7 +1072,7 @@ mod tests {
     use rustcrystal_common::protocol::decode_server;
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use crate::state::BAG_SLOTS;
+    use crate::state::{bag_from_compact, bag_items, BAG_SLOTS};
 
     struct Peer {
         stream: TcpStream,
@@ -1402,6 +1430,8 @@ mod tests {
                 | ServerMessage::GainExperience { .. }
                 | ServerMessage::DamageIndicator { .. }
                 | ServerMessage::HealthChanged { .. }
+                | ServerMessage::DuraChanged { .. }
+                | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::Chat { .. } => {}
                 other => panic!("期望移动包，收到 {other:?}"),
             }
@@ -1641,6 +1671,8 @@ mod tests {
                 | ServerMessage::StatusEffect { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::MagicCast { .. }
                 | ServerMessage::HealthChanged { .. }
+                | ServerMessage::DuraChanged { .. }
+                | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::NewItemInfo(_) => {}
                 other => panic!("期望拾取包，收到 {other:?}"),
             }
@@ -1650,7 +1682,8 @@ mod tests {
         let bag_len = {
             let guard = state.lock().unwrap();
             guard.accounts.get("itemuser").unwrap()
-                .characters.iter().find(|c| c.index == index).unwrap().inventory.len()
+                .characters.iter().find(|c| c.index == index).unwrap().inventory
+                .iter().filter(|s| s.is_some()).count()
         };
         assert!(bag_len >= 3, "拾取后背包应至少 3 件，实际 {bag_len}");
 
@@ -1802,6 +1835,7 @@ mod tests {
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
                 | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望治疗包，收到 {other:?}"),
             }
@@ -1826,6 +1860,7 @@ mod tests {
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
                 | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望中毒包，收到 {other:?}"),
             }
@@ -1852,7 +1887,8 @@ mod tests {
                 | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
-                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
+                | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. } => {}
                 other => panic!("期望召唤包，收到 {other:?}"),
             }
             if summoned { break; }
@@ -2421,11 +2457,10 @@ mod tests {
             let cb = get("tradeb", b_index);
             (ca.inventory, cb.inventory, ca.gold, cb.gold)
         };
-        assert!(a_inv.len() >= 2 && b_inv.len() >= 2, "初始背包应有至少两件物品");
-        let a_item0 = a_inv[0].unique_id;
-        let b_item1 = b_inv[1].unique_id;
-        let a_offer = a_inv[1].unique_id;
-
+        assert!(bag_items(&a_inv).count() >= 2 && bag_items(&b_inv).count() >= 2, "初始背包应有至少两件物品");
+        let a_item0 = bag_items(&a_inv).next().unwrap().unique_id;
+        let b_item1 = bag_items(&b_inv).nth(1).unwrap().unique_id;
+        let a_offer = bag_items(&a_inv).nth(1).unwrap().unique_id;
         // 1. 甲发起交易、乙接受。
         a.send(ClientMessage::TradeRequest);
         let invite = b.recv_where(|m| matches!(m, ServerMessage::TradeRequest { .. }));
@@ -2435,7 +2470,6 @@ mod tests {
         assert!(matches!(accepted_a, ServerMessage::TradeAccept { ref name } if name == "交易乙"));
         let accepted_b = b.recv_where(|m| matches!(m, ServerMessage::TradeAccept { .. }));
         assert!(matches!(accepted_b, ServerMessage::TradeAccept { ref name } if name == "交易甲"));
-
         // 2. 甲放入第 1 件物品再取回：双方收到对应回包/同步。
         a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
         let dep = a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
@@ -2448,16 +2482,16 @@ mod tests {
             }
             other => panic!("期望 TradeItem，收到 {other:?}"),
         }
-        a.send(ClientMessage::RetrieveTradeItem { from: 0, to: 1 });
+        // C# PlayerObject.RetrieveTradeItem：目标背包格必须为空，原 slot 0 刚移空，故放回 0。
+        a.send(ClientMessage::RetrieveTradeItem { from: 0, to: 0 });
         let ret = a.recv_where(|m| matches!(m, ServerMessage::RetrieveTradeItem { .. }));
-        assert!(matches!(ret, ServerMessage::RetrieveTradeItem { from: 0, to: 1, success: true }));
+        assert!(matches!(ret, ServerMessage::RetrieveTradeItem { from: 0, to: 0, success: true }));
         let synced = b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
         assert!(matches!(synced, ServerMessage::TradeItem { ref trade_items } if trade_items[0].is_none()));
-
         // 3. 双方放入正式交易物品与金币。
-        a.send(ClientMessage::DepositTradeItem { from: 0, to: 2 });
+        a.send(ClientMessage::DepositTradeItem { from: 1, to: 2 });
         let dep = a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
-        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 0, to: 2, success: true }));
+        assert!(matches!(dep, ServerMessage::DepositTradeItem { from: 1, to: 2, success: true }));
         b.recv_where(|m| matches!(m, ServerMessage::TradeItem { .. }));
         b.send(ClientMessage::DepositTradeItem { from: 1, to: 1 });
         let dep = b.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
@@ -2474,7 +2508,6 @@ mod tests {
         assert!(matches!(lose, ServerMessage::LoseGold { gold: 500 }));
         let offer = a.recv_where(|m| matches!(m, ServerMessage::TradeGold { .. }));
         assert!(matches!(offer, ServerMessage::TradeGold { amount: 500 }));
-
         // 4. 甲锁定后，乙收到催确认提示；乙锁定后双方交换物品与金币。
         a.send(ClientMessage::TradeConfirm { locked: true });
         let wait = b.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
@@ -2500,13 +2533,12 @@ mod tests {
                 .cloned().expect("角色应存在");
             let ca = get("tradea", a_index);
             let cb = get("tradeb", b_index);
-            assert!(ca.inventory.iter().any(|i| i.unique_id == b_item1), "甲应收到乙的物品");
-            assert!(!ca.inventory.iter().any(|i| i.unique_id == a_offer), "甲的物品应已交出");
-            assert!(cb.inventory.iter().any(|i| i.unique_id == a_offer), "乙应收到甲的物品");
+            assert!(bag_items(&ca.inventory).any(|i| i.unique_id == b_item1), "甲应收到乙的物品");
+            assert!(!bag_items(&ca.inventory).any(|i| i.unique_id == a_offer), "甲的物品应已交出");
+            assert!(bag_items(&cb.inventory).any(|i| i.unique_id == a_offer), "乙应收到甲的物品");
             assert_eq!(ca.gold, a_gold - 1000 + 500);
             assert_eq!(cb.gold, b_gold - 500 + 1000);
         }
-
         // 清冷却后再次交易并取消：放入的物品应退回、双方收到 TradeCancel。
         let reset_cooldown = || {
             let mut guard = state.lock().unwrap();
@@ -2521,7 +2553,7 @@ mod tests {
         let returned_uid = {
             let guard = state.lock().unwrap();
             guard.accounts.get("tradea").unwrap().characters.iter()
-                .find(|c| c.index == a_index).unwrap().inventory[0].unique_id
+                .find(|c| c.index == a_index).unwrap().inventory[0].as_ref().unwrap().unique_id
         };
         a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
         a.recv_where(|m| matches!(m, ServerMessage::DepositTradeItem { .. }));
@@ -2537,10 +2569,9 @@ mod tests {
             let guard = state.lock().unwrap();
             let ca = guard.accounts.get("tradea").unwrap().characters.iter()
                 .find(|c| c.index == a_index).unwrap();
-            assert!(ca.inventory.iter().any(|i| i.unique_id == returned_uid), "取消后应退回物品");
+            assert!(bag_items(&ca.inventory).any(|i| i.unique_id == returned_uid), "取消后应退回物品");
             assert!(guard.sessions.values().all(|s| s.trade_partner.is_none()));
         }
-
         // 5. 未面对对方时发起交易被拒。
         reset_cooldown();
         {
@@ -2563,7 +2594,6 @@ mod tests {
                 c.direction = 2;
             }
         }
-
         // 6. @allowtrade 切换后拒绝邀请方的交易；恢复后乙拒绝邀请也通知甲。
         b.send(ClientMessage::Chat { message: "@allowtrade".into() });
         let deny = b.recv_where(|m| matches!(m, ServerMessage::Chat { ref message, .. }
@@ -2602,7 +2632,7 @@ mod tests {
             let character = guard.accounts.get_mut("tradea")
                 .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
                 .expect("角色应存在");
-            character.inventory = items;
+            character.inventory = bag_from_compact(items);
             first
         };
         a.send(ClientMessage::DepositTradeItem { from: 0, to: 0 });
@@ -2615,8 +2645,9 @@ mod tests {
             let character = guard.accounts.get_mut("tradea")
                 .and_then(|ac| ac.characters.iter_mut().find(|c| c.index == a_index))
                 .expect("角色应存在");
-            character.inventory.push(extra);
-            assert_eq!(character.inventory.len(), BAG_SLOTS as usize);
+            // 补回刚放入交易栏而空出的 slot 0，使背包处于全满状态（定长槽位数组）。
+            character.inventory[0] = Some(extra);
+            assert_eq!(bag_items(&character.inventory).count(), BAG_SLOTS as usize);
         }
         a.send(ClientMessage::TradeCancel);
         let ret = a.recv_where(|m| matches!(m, ServerMessage::RetrieveTradeItem { .. }));
@@ -2637,6 +2668,191 @@ mod tests {
         }
 
         runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    /// P0-1 服务端对齐验证：MoveItem / MergeItem / SplitItem / SortInventory / RefreshInventory
+    /// 全部使用真实 Crystal 数据与真实 TCP 包序列（C# PlayerObject.cs:5932/7169/7297/8402/9126）。
+    #[test]
+    fn inventory_grid_operations_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-inventory-grid-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut peer, index) = login_and_enter(port, "invgrid", "格子测试", 1);
+        peer.discard_world_monsters();
+
+        // 用真实 GameData.db 模板构造确定的初始背包（含快捷栏、护身符、装备与堆叠药品）。
+        let (pot_id, amulet_id, weapon_id) = {
+            let mut guard = state.lock().unwrap();
+            let amulet = guard.entities.items.values()
+                .find(|i| i.kind == 8).map(|i| i.id)
+                .expect("真实物品表应含护身符");
+            let mut bag = crate::state::empty_bag();
+            let pot = guard.make_item(658, 5).expect("金创药 658 应在真实物品表");
+            let pot_id = pot.unique_id;
+            bag[0] = Some(pot);
+            bag[1] = Some(guard.make_item(659, 5).expect("魔法药 659 应在真实物品表"));
+            bag[2] = Some(guard.make_item(amulet, 1).unwrap());
+            bag[3] = Some(guard.make_item(221, 1).expect("木剑 221 应在真实物品表"));
+            let character = guard.accounts.get_mut("invgrid").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            character.inventory = bag;
+            (pot_id, amulet, 221)
+        };
+        let _ = (amulet_id, weapon_id);
+
+        // 1. MoveItem：装备从背包区 3 → 10 成功；再拖入快捷栏 0 被拒绝（C# CanPutInBeltSlot）。
+        peer.send(ClientMessage::MoveItem { grid: 1, from: 3, to: 10 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MoveItem { .. })),
+            ServerMessage::MoveItem { grid: 1, from: 3, to: 10, success: true }));
+        peer.send(ClientMessage::MoveItem { grid: 1, from: 10, to: 0 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MoveItem { .. })),
+            ServerMessage::MoveItem { grid: 1, from: 10, to: 0, success: false }));
+        // 护身符可进 4..6，但不可进 0..4 药品位。
+        peer.send(ClientMessage::MoveItem { grid: 1, from: 2, to: 4 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MoveItem { .. })),
+            ServerMessage::MoveItem { grid: 1, from: 2, to: 4, success: true }));
+        peer.send(ClientMessage::MoveItem { grid: 1, from: 4, to: 0 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MoveItem { .. })),
+            ServerMessage::MoveItem { grid: 1, from: 4, to: 0, success: false }));
+
+        // 2. MergeItem：同模板可堆叠合并；不可堆叠装备合并失败。
+        let extra_pot_id = {
+            let mut guard = state.lock().unwrap();
+            let item = guard.make_item(658, 3).expect("金创药 658 应存在");
+            let uid = item.unique_id;
+            let c = guard.accounts.get_mut("invgrid").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            c.inventory[5] = Some(item);
+            uid
+        };
+        peer.send(ClientMessage::MergeItem {
+            grid_from: 1, grid_to: 1, id_from: extra_pot_id, id_to: pot_id,
+        });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MergeItem { .. })),
+            ServerMessage::MergeItem { grid_from: 1, grid_to: 1, success: true, .. }));
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("invgrid").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert_eq!(c.inventory[0].as_ref().unwrap().count, 8, "合并后堆叠应为 5+3=8");
+            assert!(c.inventory[5].is_none(), "合并后源格应清空");
+        }
+        let extra_weapon_id = {
+            let mut guard = state.lock().unwrap();
+            let item = guard.make_item(221, 1).unwrap();
+            let uid = item.unique_id;
+            let c = guard.accounts.get_mut("invgrid").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            c.inventory[6] = Some(item);
+            uid
+        };
+        let weapon_uid = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("invgrid").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap().inventory[10]
+                .as_ref().unwrap().unique_id
+        };
+        peer.send(ClientMessage::MergeItem {
+            grid_from: 1, grid_to: 1, id_from: extra_weapon_id, id_to: weapon_uid,
+        });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::MergeItem { .. })),
+            ServerMessage::MergeItem { success: false, .. }));
+
+        // 3. SplitItem：拆分 8 → 5+3，S.SplitItem1 与 S.SplitItem 按 C# 顺序下发新物品；
+        //    数量 >= 堆叠数时失败。
+        peer.send(ClientMessage::SplitItem { grid: 1, unique_id: pot_id, count: 3 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::SplitItem1 { .. })),
+            ServerMessage::SplitItem1 { grid: 1, unique_id, count: 3, success: true } if unique_id == pot_id));
+        let split_view = match peer.recv_where(|m| matches!(m, ServerMessage::SplitItem { .. })) {
+            ServerMessage::SplitItem { item: Some(view), grid: 1 } => view,
+            other => panic!("期望 S.SplitItem，收到 {other:?}"),
+        };
+        assert_eq!(split_view.item_index, 658);
+        assert_eq!(split_view.count, 3);
+        assert_ne!(split_view.unique_id, pot_id);
+        peer.send(ClientMessage::SplitItem { grid: 1, unique_id: pot_id, count: 99 });
+        assert!(matches!(peer.recv_where(|m| matches!(m, ServerMessage::SplitItem1 { .. })),
+            ServerMessage::SplitItem1 { success: false, .. }));
+
+        // 4. SortInventory：C# PlayerObject.SortInventory 只整理背包区 6..86，
+        //    快捷栏 0..5 不动；按 Type → Index → Name 排序，空格排末尾，每次交换发一个 S.MoveItem。
+        let belt_before: Vec<Option<u64>> = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("invgrid").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap().inventory[..6]
+                .iter().map(|s| s.as_ref().map(|i| i.unique_id)).collect()
+        };
+        peer.send(ClientMessage::SortInventory);
+        peer.send(ClientMessage::RefreshInventory);
+        let mut swap_packets = 0;
+        let refresh: Vec<Option<rustcrystal_common::protocol::UserItemView>> = loop {
+            match peer.recv_raw() {
+                ServerMessage::MoveItem { success: true, .. } => swap_packets += 1,
+                ServerMessage::InventoryRefresh { items } => break items,
+                _ => {}
+            }
+        };
+        assert!(swap_packets > 0, "背包整理应产生至少一个 S.MoveItem 交换包");
+        assert_eq!(refresh.len(), BAG_SLOTS as usize, "S.InventoryRefresh 应下发 86 格");
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("invgrid").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            let belt_after: Vec<Option<u64>> = c.inventory[..6]
+                .iter().map(|s| s.as_ref().map(|i| i.unique_id)).collect();
+            assert_eq!(belt_after, belt_before, "快捷栏 0..5 不应受 SortInventory 影响");
+            let mut keys: Vec<(u8, i32, String)> = Vec::new();
+            let mut bag_seen_empty = false;
+            for (slot, entry) in c.inventory.iter().enumerate() {
+                match (&refresh[slot], entry) {
+                    (None, None) => {
+                        if slot >= 6 { bag_seen_empty = true; }
+                    }
+                    (Some(view), Some(item)) => {
+                        assert_eq!(view.unique_id, item.unique_id);
+                        assert_eq!(view.count, item.count);
+                        if slot >= 6 {
+                            assert!(!bag_seen_empty, "整理后背包区空格应集中在末尾");
+                            let info = guard.entities.items.get(&item.item_index).unwrap();
+                            keys.push((info.kind, info.id, info.name.clone()));
+                        }
+                    }
+                    other => panic!("第 {slot} 格与服务端不一致：{other:?}"),
+                }
+            }
+            let sorted = {
+                let mut k = keys.clone();
+                k.sort();
+                k
+            };
+            assert_eq!(keys, sorted, "整理后背包区应按 Type→Index→Name 升序，空格在末尾");
+        }
+
+        runtime.stop();
+        // 账号存档使用紧凑顺序化格式，重载后仍还原到相同的定长槽位。
+        let reloaded = RuntimeState::new(&root, accounts.clone(), true);
+        let c = reloaded.accounts.get("invgrid").unwrap()
+            .characters.iter().find(|c| c.index == index).unwrap();
+        assert_eq!(c.inventory.len(), BAG_SLOTS as usize, "重载后背包应仍为 86 格定长数组");
+        assert_eq!(c.inventory.iter().filter(|s| s.is_some()).count(), 6,
+            "重载后物品数量应与整理前一致（金创药2 + 魔法药1 + 护身符1 + 木剑2）");
         let _ = std::fs::remove_file(&accounts);
     }
 

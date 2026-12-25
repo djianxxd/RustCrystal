@@ -1,0 +1,535 @@
+//! 背包与交易栏的格子操作，严格对照 C# `PlayerObject.cs`：
+//! - `MoveItem`：`PlayerObject.cs:5932`（含 `CanPutInBeltSlot` `PlayerObject.cs:5909`）
+//! - `SplitItem`：`PlayerObject.cs:7169`
+//! - `MergeItem`：`PlayerObject.cs:7297`
+//! - `SortInventory` / `CompareBagItems`：`PlayerObject.cs:8402` / `8445`
+//! - `SendInventoryRefresh`：`PlayerObject.cs:9126`
+//!
+//! 当前未对齐范围（C# 支持而本服务端尚无对应系统）：`Storage`（仓库）、
+//! `HeroInventory` / `HeroEquipment`（英雄）、`Fishing`（鱼竿宝石槽）、`Refine`（精炼）。
+
+use crate::items;
+use crate::net::{push_log, send, SharedLog, SharedState};
+use crate::state::{
+    bag_free_slots, bag_position_by_uid, CharacterItem, RuntimeState, Stage,
+    AMULET_BELT_MAXIMUM, AMULET_BELT_MINIMUM, BAG_SLOTS, BELT_SIZE, POTION_BELT_MAXIMUM,
+    POTION_BELT_MINIMUM, VISIBLE_BAG_SLOTS,
+};
+use rustcrystal_common::protocol::ids::grid_type;
+use rustcrystal_common::protocol::{ServerMessage, UserItemView};
+
+const ITEM_TYPE_AMULET: u8 = 8;
+const ITEM_TYPE_POTION: u8 = 13;
+const ITEM_TYPE_SCROLL: u8 = 17;
+const ITEM_TYPE_SCRIPT: u8 = 21;
+
+type Slots = Vec<Option<CharacterItem>>;
+
+enum GridRef<'a> {
+    Bag(&'a mut Slots),
+    Trade(&'a mut Slots),
+}
+
+impl<'a> GridRef<'a> {
+    fn slots(&mut self) -> &mut Slots {
+        match self {
+            GridRef::Bag(s) | GridRef::Trade(s) => s,
+        }
+    }
+}
+
+fn character_key(guard: &RuntimeState, session_id: u64) -> Option<(String, i32)> {
+    let session = guard.sessions.get(&session_id)?;
+    if session.stage != Stage::Game { return None; }
+    Some((session.account.clone()?, session.char_index?))
+}
+
+fn character_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut crate::state::Character> {
+    let (account, index) = character_key(guard, session_id)?;
+    guard.accounts.get_mut(&account)?
+        .characters.iter_mut().find(|c| c.index == index)
+}
+
+fn character_clone(guard: &RuntimeState, session_id: u64) -> Option<crate::state::Character> {
+    character_key(guard, session_id).and_then(|(account, index)| {
+        guard.accounts.get(&account)?
+            .characters.iter().find(|c| c.index == index).cloned()
+    })
+}
+
+fn trade_partner(guard: &RuntimeState, session_id: u64) -> Option<u64> {
+    guard.sessions.get(&session_id).and_then(|s| s.trade_partner)
+}
+
+fn resolve_grid<'a>(guard: &'a mut RuntimeState, session_id: u64, grid: u8) -> Option<GridRef<'a>> {
+    match grid {
+        grid_type::INVENTORY => {
+            let (account, index) = character_key(guard, session_id)?;
+            Some(GridRef::Bag(
+                &mut guard.accounts.get_mut(&account)?
+                    .characters.iter_mut().find(|c| c.index == index)?.inventory,
+            ))
+        }
+        grid_type::TRADE => {
+            if !guard.sessions.contains_key(&session_id) { return None; }
+            Some(GridRef::Trade(&mut guard.sessions.get_mut(&session_id)?.trade_items))
+        }
+        _ => None,
+    }
+}
+
+/// C# `PlayerObject.CanPutInBeltSlot`（`PlayerObject.cs:5909`）：
+/// 背包前 6 格快捷栏中，0..4 仅药品/卷轴/瞬移卷轴，4..6 仅护身符。
+fn can_put_in_belt_slot(
+    guard: &RuntimeState,
+    grid: u8,
+    item: &CharacterItem,
+    slot: usize,
+) -> bool {
+    if grid != grid_type::INVENTORY || slot >= BELT_SIZE {
+        return true;
+    }
+    let Some(info) = guard.entities.items.get(&item.item_index) else {
+        return true;
+    };
+    if slot >= AMULET_BELT_MINIMUM && slot < AMULET_BELT_MAXIMUM {
+        return info.kind == ITEM_TYPE_AMULET;
+    }
+    if slot < POTION_BELT_MAXIMUM {
+        return info.kind == ITEM_TYPE_POTION
+            || info.kind == ITEM_TYPE_SCROLL
+            || (info.kind == ITEM_TYPE_SCRIPT && info.effect == 1);
+    }
+    false
+}
+
+fn position_uid(slots: &Slots, unique_id: u64) -> Option<usize> {
+    slots.iter().position(|slot| slot.as_ref().map(|i| i.unique_id == unique_id).unwrap_or(false))
+}
+
+fn system_chat(message: impl Into<String>) -> ServerMessage {
+    ServerMessage::Chat { message: message.into(), chat_type: 1 }
+}
+
+fn stats_of(guard: &RuntimeState, session_id: u64) -> Option<ServerMessage> {
+    character_clone(guard, session_id)
+        .map(|c| ServerMessage::CharacterStats(items::stats_message(guard, &c)))
+}
+
+/// `C.MoveItem(14)` → `S.MoveItem(37)`（C# `PlayerObject.MoveItem`）。
+pub fn move_item(
+    state: &SharedState,
+    logs: &SharedLog,
+    session_id: u64,
+    grid: u8,
+    from: i32,
+    to: i32,
+) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    let mut partner_out: Option<(u64, ServerMessage)> = None;
+    {
+        let mut guard = state.lock().unwrap();
+        if character_key(&guard, session_id).is_none() { return; }
+        let mut success = false;
+        // C#：Trade 分支在 switch 内调用 TradeItem() 同步交易栏。
+        let partner_sync = grid == grid_type::TRADE;
+        if grid == grid_type::INVENTORY || grid == grid_type::TRADE {
+            let belt_check = if grid == grid_type::INVENTORY && from >= 0 && from < BAG_SLOTS as i32 {
+                character_clone(&guard, session_id).and_then(|c| {
+                    c.inventory[from as usize].clone().map(|item| (item, to))
+                })
+            } else { None };
+            if let Some((item, target)) = belt_check {
+                if target >= 0 && (target as usize) < BELT_SIZE
+                    && !can_put_in_belt_slot(&guard, grid, &item, target as usize)
+                {
+                    out.push(system_chat("快捷栏只能放置药品、卷轴等消耗品。"));
+                    push_log(logs, "[物品] 快捷栏放置被拒绝");
+                    out.push(ServerMessage::MoveItem { grid, from, to, success: false });
+                } else {
+                    let array = resolve_grid(&mut guard, session_id, grid).map(|mut g| g.slots().len());
+                    let len = array.unwrap_or(0);
+                    if from >= 0 && to >= 0 && (from as usize) < len && (to as usize) < len {
+                        let mut g = resolve_grid(&mut guard, session_id, grid).unwrap();
+                        let slots = g.slots();
+                        if slots[from as usize].is_none() {
+                            out.push(system_chat("物品移动错误，请重新操作。"));
+                            out.push(ServerMessage::MoveItem { grid, from, to, success: false });
+                        } else {
+                            let tmp = slots[to as usize].take();
+                            slots[to as usize] = slots[from as usize].take();
+                            slots[from as usize] = tmp;
+                            success = true;
+                            out.push(ServerMessage::MoveItem { grid, from, to, success: true });
+                        }
+                    } else {
+                        out.push(ServerMessage::MoveItem { grid, from, to, success: false });
+                    }
+                }
+            } else {
+                out.push(ServerMessage::MoveItem { grid, from, to, success: false });
+            }
+        } else {
+            out.push(ServerMessage::MoveItem { grid, from, to, success: false });
+        }
+        if success {
+            guard.save();
+        }
+        if partner_sync && trade_partner(&guard, session_id).is_some() {
+            partner_out = crate::trade::partner_items_message(&guard, session_id);
+        }
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+    if let Some((partner, message)) = partner_out {
+        send(state, partner, message);
+    }
+}
+
+/// `C.MergeItem(17)` → `S.MergeItem(39)`（C# `PlayerObject.MergeItem`）。
+pub fn merge_item(
+    state: &SharedState,
+    _logs: &SharedLog,
+    session_id: u64,
+    grid_from: u8,
+    grid_to: u8,
+    id_from: u64,
+    id_to: u64,
+) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    let mut partner_out: Option<(u64, ServerMessage)> = None;
+    {
+        let mut guard = state.lock().unwrap();
+        if character_key(&guard, session_id).is_none() { return; }
+        let mut success = false;
+        let allowed = |g: u8| matches!(g, grid_type::INVENTORY | grid_type::EQUIPMENT | grid_type::TRADE);
+        if allowed(grid_from) && allowed(grid_to) {
+            // 先按物品 ID 定位源与目标，再计算合并（与 C# 查找顺序一致）。
+            let from_info = find_in_grid(&guard, session_id, grid_from, id_from);
+            let to_info = find_in_grid(&guard, session_id, grid_to, id_to);
+            if let (Some((from_pos, from_item, from_stack_size)), Some((to_pos, to_item, to_stack_size))) = (from_info, to_info) {
+                if from_stack_size > 1
+                    && from_item.item_index == to_item.item_index
+                    && to_item.count < to_stack_size
+                {
+                    // C#：若涉及 Equipment 格，目标物品必须是 Amulet 才可合并。
+                    let to_kind = guard.entities.items.get(&to_item.item_index).map(|i| i.kind).unwrap_or(0);
+                    let equip_ok = !(grid_from == grid_type::EQUIPMENT || grid_to == grid_type::EQUIPMENT)
+                        || to_kind == ITEM_TYPE_AMULET;
+                    if equip_ok {
+                        let space = to_stack_size - to_item.count;
+                        let consumed_all = from_item.count <= space;
+                        {
+                            let mut gf = resolve_grid(&mut guard, session_id, grid_from).unwrap();
+                            let sf = gf.slots();
+                            if consumed_all {
+                                sf[from_pos] = None;
+                            } else {
+                                sf[from_pos].as_mut().unwrap().count -= space;
+                            }
+                        }
+                        {
+                            let mut gt = resolve_grid(&mut guard, session_id, grid_to).unwrap();
+                            let st = gt.slots();
+                            if consumed_all {
+                                st[to_pos].as_mut().unwrap().count += from_item.count;
+                            } else {
+                                st[to_pos].as_mut().unwrap().count = to_stack_size;
+                            }
+                        }
+                        success = true;
+                        out.push(ServerMessage::MergeItem {
+                            grid_from, grid_to, id_from, id_to, success: true,
+                        });
+                        // C#：成功后 TradeUnlock() + RefreshStats()
+                        crate::trade::unlock_both(&mut guard, session_id);
+                        if let Some(stats) = stats_of(&guard, session_id) {
+                            out.push(stats);
+                        }
+                        guard.save();
+                    }
+                }
+            }
+        }
+        if !success {
+            out.push(ServerMessage::MergeItem {
+                grid_from, grid_to, id_from, id_to, success: false,
+            });
+        }
+        if trade_partner(&guard, session_id).is_some()
+            && (grid_from == grid_type::TRADE || grid_to == grid_type::TRADE)
+        {
+            partner_out = crate::trade::partner_items_message(&guard, session_id);
+        }
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+    if let Some((partner, message)) = partner_out {
+        send(state, partner, message);
+    }
+}
+
+/// 在指定网格中按 `unique_id` 定位物品，返回 `(槽位, 物品, 模板 StackSize)`。
+fn find_in_grid(guard: &RuntimeState, session_id: u64, grid: u8, unique_id: u64) -> Option<(usize, CharacterItem, u16)> {
+    let (pos, item) = match grid {
+        grid_type::INVENTORY => {
+            let c = character_clone(guard, session_id)?;
+            let pos = bag_position_by_uid(&c.inventory, unique_id)?;
+            (pos, c.inventory[pos].clone()?)
+        }
+        grid_type::TRADE => {
+            let s = guard.sessions.get(&session_id)?;
+            let pos = position_uid(&s.trade_items, unique_id)?;
+            (pos, s.trade_items[pos].clone()?)
+        }
+        grid_type::EQUIPMENT => {
+            let c = character_clone(guard, session_id)?;
+            let pos = position_uid(&c.equipment, unique_id)?;
+            (pos, c.equipment[pos].clone()?)
+        }
+        _ => return None,
+    };
+    let stack_size = guard.entities.items.get(&item.item_index)
+        .map(|i| i.stack_size.max(1)).unwrap_or(1);
+    Some((pos, item, stack_size))
+}
+
+/// `C.SplitItem(21)` → `S.SplitItem1(45)` + `S.SplitItem(44)`（C# `PlayerObject.SplitItem`）。
+pub fn split_item(
+    state: &SharedState,
+    _logs: &SharedLog,
+    session_id: u64,
+    grid: u8,
+    unique_id: u64,
+    count: u16,
+) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    {
+        let mut guard = state.lock().unwrap();
+        if character_key(&guard, session_id).is_none() { return; }
+        let mut success = false;
+        if grid == grid_type::INVENTORY {
+            let located = character_clone(&guard, session_id).and_then(|c| {
+                bag_position_by_uid(&c.inventory, unique_id)
+                    .map(|pos| (pos, c.inventory[pos].clone().unwrap()))
+            });
+            if let Some((pos, item)) = located {
+                if count >= 1 && count < item.count && bag_free_slots(&character_clone(&guard, session_id).unwrap().inventory) > 0 {
+                    if let Some(mut fresh) = guard.make_item(item.item_index, count) {
+                        fresh.current_dura = fresh.max_dura;
+                        let view: UserItemView = items::item_view(&guard, &fresh);
+                        let (kind, effect) = guard.entities.items.get(&fresh.item_index)
+                            .map(|i| (i.kind, i.effect)).unwrap_or((0, 0));
+                        {
+                            let c = character_mut(&mut guard, session_id).unwrap();
+                            c.inventory[pos].as_mut().unwrap().count -= count;
+                            place_split_item(&mut c.inventory, fresh, kind, effect);
+                        }
+                        success = true;
+                        out.push(ServerMessage::SplitItem1 { grid, unique_id, count, success: true });
+                        out.push(ServerMessage::SplitItem { item: Some(view), grid });
+                        if let Some(stats) = stats_of(&guard, session_id) {
+                            out.push(stats);
+                        }
+                        guard.save();
+                    }
+                }
+            }
+        }
+        if !success {
+            out.push(ServerMessage::SplitItem1 { grid, unique_id, count, success: false });
+        }
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+}
+
+/// C# `PlayerObject.SplitItem` 尾部的新物品找格顺序（`PlayerObject.cs:7256`）。
+fn place_split_item(bag: &mut Slots, fresh: CharacterItem, kind: u8, effect: u16) {
+    let is_potion = kind == ITEM_TYPE_POTION
+        || kind == ITEM_TYPE_SCROLL
+        || (kind == ITEM_TYPE_SCRIPT && effect == 1);
+
+    if is_potion {
+        for i in POTION_BELT_MINIMUM..POTION_BELT_MAXIMUM {
+            if bag[i].is_none() { bag[i] = Some(fresh); return; }
+        }
+    } else if kind == ITEM_TYPE_AMULET {
+        for i in AMULET_BELT_MINIMUM..AMULET_BELT_MAXIMUM {
+            if bag[i].is_none() { bag[i] = Some(fresh); return; }
+        }
+    }
+    for i in BELT_SIZE..bag.len().min(BAG_SLOTS as usize) {
+        if bag[i].is_none() { bag[i] = Some(fresh); return; }
+    }
+    for i in 0..BELT_SIZE.min(bag.len()) {
+        if bag[i].is_none() { bag[i] = Some(fresh); return; }
+    }
+}
+
+/// `C.SortInventory(155)` → 多次 `S.MoveItem(37)`（C# `PlayerObject.SortInventory`）。
+pub fn sort_inventory(state: &SharedState, _logs: &SharedLog, session_id: u64) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    {
+        let mut guard = state.lock().unwrap();
+        let Some(mut c) = character_clone(&guard, session_id) else { return };
+        let start = BELT_SIZE;
+        let end = c.inventory.len().min(BELT_SIZE + VISIBLE_BAG_SLOTS);
+        let mut swaps = Vec::new();
+        if start < end {
+            for i in start..end {
+                let mut best = i;
+                for j in (i + 1)..end {
+                    if compare_bag_items(&guard, &c.inventory[j], &c.inventory[best]) == std::cmp::Ordering::Less {
+                        best = j;
+                    }
+                }
+                if best == i { continue; }
+                c.inventory.swap(i, best);
+                swaps.push((i, best));
+            }
+        }
+        if !swaps.is_empty() {
+            if let Some(target) = character_mut(&mut guard, session_id) {
+                for (i, best) in &swaps {
+                    target.inventory.swap(*i, *best);
+                }
+            }
+            // C#：每交换一次发一个 S.MoveItem（From=i, To=best），客户端顺序镜像。
+            for (i, best) in swaps {
+                out.push(ServerMessage::MoveItem {
+                    grid: grid_type::INVENTORY,
+                    from: i as i32,
+                    to: best as i32,
+                    success: true,
+                });
+            }
+        }
+        if let Some(stats) = stats_of(&guard, session_id) {
+            out.push(stats);
+        }
+        guard.save();
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+}
+
+/// C# `CompareBagItems`（`PlayerObject.cs:8445`）：空格排最后，按 Type → Index → Name(Ordinal)。
+fn compare_bag_items(
+    guard: &RuntimeState,
+    a: &Option<CharacterItem>,
+    b: &Option<CharacterItem>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let ia = guard.entities.items.get(&a.item_index);
+            let ib = guard.entities.items.get(&b.item_index);
+            match (ia, ib) {
+                (None, None) => a.item_index.cmp(&b.item_index),
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(ia), Some(ib)) => {
+                    (ia.kind, ia.id, ia.name.as_str()).cmp(&(ib.kind, ib.id, ib.name.as_str()))
+                }
+            }
+        }
+    }
+}
+
+/// `S.InventoryRefresh(282)`（C# `PlayerObject.SendInventoryRefresh`）。
+pub fn send_inventory_refresh(state: &SharedState, session_id: u64) {
+    let message = {
+        let guard = state.lock().unwrap();
+        let Some(c) = character_clone(&guard, session_id) else { return };
+        let items: Vec<Option<UserItemView>> = c.inventory.iter()
+            .map(|slot| slot.as_ref().map(|item| items::item_view(&guard, item)))
+            .collect();
+        ServerMessage::InventoryRefresh { items }
+    };
+    send(state, session_id, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustcrystal_common::data::ItemInfo;
+    use std::path::PathBuf;
+
+    fn test_state() -> RuntimeState {
+        RuntimeState::new(
+            std::path::Path::new("target"),
+            PathBuf::from("target/rustcrystal-inventory-unit-accounts.txt"),
+            false,
+        )
+    }
+
+    fn info(id: i32, kind: u8, effect: u16, name: &str) -> ItemInfo {
+        ItemInfo {
+            id,
+            kind,
+            effect,
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn item(unique_id: u64, item_index: i32) -> CharacterItem {
+        CharacterItem { unique_id, item_index, count: 1, current_dura: 10, max_dura: 10 }
+    }
+
+    #[test]
+    fn belt_slot_rules_follow_csharp_player_object() {
+        let mut guard = test_state();
+        let entities = std::sync::Arc::make_mut(&mut guard.entities);
+        entities.items.insert(1, info(1, ITEM_TYPE_POTION, 0, "金创药"));
+        entities.items.insert(2, info(2, ITEM_TYPE_SCROLL, 0, "卷轴"));
+        entities.items.insert(3, info(3, ITEM_TYPE_SCRIPT, 1, "瞬移卷轴"));
+        entities.items.insert(4, info(4, ITEM_TYPE_AMULET, 0, "护身符"));
+        entities.items.insert(5, info(5, 1, 0, "木剑"));
+
+        for slot in 0..4 {
+            assert!(can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(1, 1), slot));
+            assert!(can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(2, 2), slot));
+            assert!(can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(3, 3), slot));
+            assert!(!can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(4, 4), slot));
+            assert!(!can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(5, 5), slot));
+        }
+        for slot in 4..6 {
+            assert!(can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(4, 4), slot));
+            assert!(!can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(1, 1), slot));
+            assert!(!can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(5, 5), slot));
+        }
+        assert!(can_put_in_belt_slot(&guard, grid_type::INVENTORY, &item(5, 5), 6));
+        assert!(can_put_in_belt_slot(&guard, grid_type::TRADE, &item(5, 5), 0));
+    }
+
+    #[test]
+    fn sort_comparison_follows_csharp_type_index_name_and_empty_last() {
+        let mut guard = test_state();
+        let entities = std::sync::Arc::make_mut(&mut guard.entities);
+        entities.items.insert(10, info(10, 2, 0, "布衣"));
+        entities.items.insert(11, info(11, 1, 0, "木剑"));
+        entities.items.insert(12, info(12, 1, 0, "铁剑"));
+        entities.items.insert(13, info(13, 1, 0, "铁剑"));
+
+        let a = Some(item(1, 10));
+        let b = Some(item(2, 11));
+        let c = Some(item(3, 12));
+        let d = Some(item(4, 13));
+        assert_eq!(compare_bag_items(&guard, &b, &a), std::cmp::Ordering::Less);
+        assert_eq!(compare_bag_items(&guard, &c, &b), std::cmp::Ordering::Greater);
+        assert_eq!(compare_bag_items(&guard, &d, &c), std::cmp::Ordering::Greater);
+        assert_eq!(compare_bag_items(&guard, &Some(item(5, 12)), &c), std::cmp::Ordering::Equal);
+        assert_eq!(compare_bag_items(&guard, &None, &a), std::cmp::Ordering::Greater);
+        assert_eq!(compare_bag_items(&guard, &a, &None), std::cmp::Ordering::Less);
+        assert_eq!(compare_bag_items(&guard, &None, &None), std::cmp::Ordering::Equal);
+    }
+}
