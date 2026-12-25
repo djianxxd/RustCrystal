@@ -368,9 +368,13 @@ impl App {
             });
         if let Some(magic) = magic {
             self.send(ClientMessage::Magic {
+                object_id: self.game.object_id,
                 spell: magic.spell,
                 direction: self.game.direction,
                 target_id: self.game.target.unwrap_or(0),
+                x: 0,
+                y: 0,
+                spell_target_lock: false,
             });
         }
     }

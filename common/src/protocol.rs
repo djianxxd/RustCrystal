@@ -1432,10 +1432,22 @@ pub enum ClientMessage {
         unique_id: u64,
         to: i32,
     },
+    /// C# `C.MagicKey`（包号 57）：Spell(u8) + Key(u8) + OldKey(u8)。
+    MagicKey {
+        spell: u8,
+        key: u8,
+        old_key: u8,
+    },
+    /// C# `C.Magic`（包号 58）：ObjectID(u32) + Spell(u8) + Direction(u8) + TargetID(u32)
+    /// + Location(i32, i32) + SpellTargetLock(bool)。
     Magic {
+        object_id: u32,
         spell: u8,
         direction: u8,
         target_id: u32,
+        x: i32,
+        y: i32,
+        spell_target_lock: bool,
     },
     // ---- 玩家交易（字段与 C# 同名包一致）----
     DepositTradeItem { from: i32, to: i32 },
@@ -1591,8 +1603,38 @@ pub enum ServerMessage {
     /// C# `S.RefreshItem`（包号 148）：单个物品实例刷新（鉴定/绑定/诅咒状态变化）。
     /// `slots_len` 仅用于编码时按 `ItemInfo.Slots` 填写 `UserItem.Save` 的 `Slots.Length`，不额外占字节。
     RefreshItem { item: UserItemView, slots_len: usize },
-    MagicCast { object_id: u32, spell: u8, target_id: u32 },
-    ObjectMagic { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, target_id: u32 },
+    /// C# `S.Magic`（包号 120）：Spell(u8) + TargetID(u32) + Target(i32,i32) + Cast(bool)
+    /// + Level(u8) + SecondaryTargetIDs(i32 数量 + u32 列表)。施法者本人回包。
+    Magic {
+        spell: u8,
+        target_id: u32,
+        x: i32,
+        y: i32,
+        cast: bool,
+        level: u8,
+        secondary_target_ids: Vec<u32>,
+    },
+    /// C# `S.MagicDelay`（包号 121）：ObjectID(u32) + Spell(u8) + Delay(i64)。
+    MagicDelay { object_id: u32, spell: u8, delay: i64 },
+    /// C# `S.MagicCast`（包号 122）：仅 Spell(u8)。
+    MagicCast { spell: u8 },
+    /// C# `S.ObjectMagic`（包号 123）：ObjectID(u32) + Location(i32,i32) + Direction(u8) + Spell(u8)
+    /// + TargetID(u32) + Target(i32,i32) + Cast(bool) + Level(u8) + SelfBroadcast(bool)
+    /// + SecondaryTargetIDs(i32 数量 + u32 列表)。
+    ObjectMagic {
+        object_id: u32,
+        x: i32,
+        y: i32,
+        direction: u8,
+        spell: u8,
+        target_id: u32,
+        target_x: i32,
+        target_y: i32,
+        cast: bool,
+        level: u8,
+        self_broadcast: bool,
+        secondary_target_ids: Vec<u32>,
+    },
     CharacterStats(CharacterStatsView),
     GainGold { amount: u32, total: u32 },
     /// C# `S.LoseGold`（包号 68）：交易放入金币时从玩家身上扣除。
@@ -1934,10 +1976,19 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             unique_id: r.u64()?,
             to: r.i32()?,
         },
+        ids::c::MAGIC_KEY => ClientMessage::MagicKey {
+            spell: r.u8()?,
+            key: r.u8()?,
+            old_key: r.u8()?,
+        },
         ids::c::MAGIC => ClientMessage::Magic {
+            object_id: r.u32()?,
             spell: r.u8()?,
             direction: r.u8()?,
             target_id: r.u32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            spell_target_lock: r.bool()?,
         },
         ids::c::SWITCH_GROUP => ClientMessage::SwitchGroup { allow: r.bool()? },
         ids::c::ADD_MEMBER => ClientMessage::AddMember { name: r.string()? },
@@ -2414,19 +2465,54 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             item: decode_csharp_user_item(&mut r)?,
             slots_len: 0,
         },
-        ids::s::MAGIC_CAST => ServerMessage::MagicCast {
+        ids::s::MAGIC => {
+            let spell = r.u8()?;
+            let target_id = r.u32()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let cast = r.bool()?;
+            let level = r.u8()?;
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("技能副目标数量非法".into());
+            }
+            let mut secondary_target_ids = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                secondary_target_ids.push(r.u32()?);
+            }
+            ServerMessage::Magic { spell, target_id, x, y, cast, level, secondary_target_ids }
+        }
+        ids::s::MAGIC_DELAY => ServerMessage::MagicDelay {
             object_id: r.u32()?,
             spell: r.u8()?,
-            target_id: r.u32()?,
+            delay: r.i64()?,
         },
-        ids::s::OBJECT_MAGIC => ServerMessage::ObjectMagic {
-            object_id: r.u32()?,
-            x: r.i32()?,
-            y: r.i32()?,
-            direction: r.u8()?,
-            spell: r.u8()?,
-            target_id: r.u32()?,
-        },
+        ids::s::MAGIC_CAST => ServerMessage::MagicCast { spell: r.u8()? },
+        ids::s::OBJECT_MAGIC => {
+            let object_id = r.u32()?;
+            let x = r.i32()?;
+            let y = r.i32()?;
+            let direction = r.u8()?;
+            let spell = r.u8()?;
+            let target_id = r.u32()?;
+            let target_x = r.i32()?;
+            let target_y = r.i32()?;
+            let cast = r.bool()?;
+            let level = r.u8()?;
+            let self_broadcast = r.bool()?;
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("技能副目标数量非法".into());
+            }
+            let mut secondary_target_ids = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                secondary_target_ids.push(r.u32()?);
+            }
+            ServerMessage::ObjectMagic {
+                object_id, x, y, direction, spell, target_id, target_x, target_y,
+                cast, level, self_broadcast, secondary_target_ids,
+            }
+        }
         ids::s::CHARACTER_STATS => ServerMessage::CharacterStats(CharacterStatsView::decode(&mut r)?),
         ids::s::GAIN_GOLD => ServerMessage::GainGold {
             amount: r.u32()?, total: r.u32()?,
@@ -3083,14 +3169,38 @@ impl ServerMessage {
             ServerMessage::RefreshItem { item, slots_len } => {
                 framed(ids::s::REFRESH_ITEM, encode_csharp_user_item(item, *slots_len))
             }
-            ServerMessage::MagicCast { object_id, spell, target_id } => {
+            ServerMessage::Magic {
+                spell, target_id, x, y, cast, level, secondary_target_ids,
+            } => {
+                let mut w = PacketWriter::new();
+                w.u8(*spell);
+                w.u32(*target_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.bool(*cast);
+                w.u8(*level);
+                w.i32(secondary_target_ids.len() as i32);
+                for id in secondary_target_ids {
+                    w.u32(*id);
+                }
+                framed(ids::s::MAGIC, w.into_inner())
+            }
+            ServerMessage::MagicDelay { object_id, spell, delay } => {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id);
                 w.u8(*spell);
-                w.u32(*target_id);
+                w.i64(*delay);
+                framed(ids::s::MAGIC_DELAY, w.into_inner())
+            }
+            ServerMessage::MagicCast { spell } => {
+                let mut w = PacketWriter::new();
+                w.u8(*spell);
                 framed(ids::s::MAGIC_CAST, w.into_inner())
             }
-            ServerMessage::ObjectMagic { object_id, x, y, direction, spell, target_id } => {
+            ServerMessage::ObjectMagic {
+                object_id, x, y, direction, spell, target_id, target_x, target_y,
+                cast, level, self_broadcast, secondary_target_ids,
+            } => {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id);
                 w.i32(*x);
@@ -3098,6 +3208,15 @@ impl ServerMessage {
                 w.u8(*direction);
                 w.u8(*spell);
                 w.u32(*target_id);
+                w.i32(*target_x);
+                w.i32(*target_y);
+                w.bool(*cast);
+                w.u8(*level);
+                w.bool(*self_broadcast);
+                w.i32(secondary_target_ids.len() as i32);
+                for id in secondary_target_ids {
+                    w.u32(*id);
+                }
                 framed(ids::s::OBJECT_MAGIC, w.into_inner())
             }
             ServerMessage::CharacterStats(stats) => {
@@ -3552,11 +3671,24 @@ impl ClientMessage {
                 w.i32(*to);
                 framed(ids::c::REMOVE_ITEM, w.into_inner())
             }
-            ClientMessage::Magic { spell, direction, target_id } => {
+            ClientMessage::MagicKey { spell, key, old_key } => {
                 let mut w = PacketWriter::new();
+                w.u8(*spell);
+                w.u8(*key);
+                w.u8(*old_key);
+                framed(ids::c::MAGIC_KEY, w.into_inner())
+            }
+            ClientMessage::Magic {
+                object_id, spell, direction, target_id, x, y, spell_target_lock,
+            } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
                 w.u8(*spell);
                 w.u8(*direction);
                 w.u32(*target_id);
+                w.i32(*x);
+                w.i32(*y);
+                w.bool(*spell_target_lock);
                 framed(ids::c::MAGIC, w.into_inner())
             }
             ClientMessage::SwitchGroup { allow } => {
@@ -4095,7 +4227,11 @@ mod tests {
         buffer.extend(ClientMessage::DropItem { unique_id: 9001, count: 3 }.encode());
         buffer.extend(ClientMessage::EquipItem { grid: 0, unique_id: 9001, to: 0 }.encode());
         buffer.extend(ClientMessage::RemoveItem { grid: 0, unique_id: 9001, to: 3 }.encode());
-        buffer.extend(ClientMessage::Magic { spell: 31, direction: 2, target_id: 8 }.encode());
+        buffer.extend(ClientMessage::MagicKey { spell: 31, key: 5, old_key: 2 }.encode());
+        buffer.extend(ClientMessage::Magic {
+            object_id: 5, spell: 31, direction: 2, target_id: 8,
+            x: 300, y: 620, spell_target_lock: true,
+        }.encode());
         buffer.extend(ServerMessage::GainedItem(UserItemView {
             unique_id: 9001, item_index: 658, name: "金创药(小)".into(),
             image: 12, count: 3, current_dura: 20, max_dura: 20, grade: 2,
@@ -4121,22 +4257,36 @@ mod tests {
             icon: 81, base_cost: 5, level_cost: 2, range: 9,
             key: 1, need1: 100, need2: 200, need3: 300, level1: 1, level2: 2, level3: 3,
         }).encode());
-        buffer.extend(ServerMessage::MagicCast {
-            object_id: 5, spell: 31, target_id: 8,
+        buffer.extend(ServerMessage::Magic {
+            spell: 31, target_id: 8, x: 300, y: 620, cast: true, level: 3,
+            secondary_target_ids: vec![9, 10],
+        }.encode());
+        buffer.extend(ServerMessage::MagicDelay { object_id: 5, spell: 31, delay: 1800 }.encode());
+        buffer.extend(ServerMessage::ObjectMagic {
+            object_id: 5, x: 300, y: 620, direction: 2, spell: 31, target_id: 8,
+            target_x: 301, target_y: 621, cast: true, level: 2, self_broadcast: true,
+            secondary_target_ids: vec![11],
         }.encode());
         buffer.extend(ServerMessage::DeleteItem { unique_id: 9001, count: 3 }.encode());
 
         let frames = take_frames(&mut buffer).unwrap();
-        assert_eq!(frames.len(), 13);
+        assert_eq!(frames.len(), 16);
         assert!(matches!(
             decode_client(frames[0].0, &frames[0].1).unwrap().unwrap(),
             ClientMessage::PickUp { object_id: 77 }
         ));
         assert!(matches!(
             decode_client(frames[5].0, &frames[5].1).unwrap().unwrap(),
-            ClientMessage::Magic { spell: 31, direction: 2, target_id: 8 }
+            ClientMessage::MagicKey { spell: 31, key: 5, old_key: 2 }
         ));
-        match decode_server(frames[6].0, &frames[6].1).unwrap().unwrap() {
+        assert!(matches!(
+            decode_client(frames[6].0, &frames[6].1).unwrap().unwrap(),
+            ClientMessage::Magic {
+                object_id: 5, spell: 31, direction: 2, target_id: 8,
+                x: 300, y: 620, spell_target_lock: true,
+            }
+        ));
+        match decode_server(frames[7].0, &frames[7].1).unwrap().unwrap() {
             ServerMessage::GainedItem(item) => {
                 assert_eq!(item.unique_id, 9001);
                 assert_eq!(item.name, "金创药(小)");
@@ -4145,7 +4295,7 @@ mod tests {
             }
             other => panic!("GainedItem 解析错误：{other:?}"),
         }
-        match decode_server(frames[7].0, &frames[7].1).unwrap().unwrap() {
+        match decode_server(frames[8].0, &frames[8].1).unwrap().unwrap() {
             ServerMessage::EquippedItem { slot, item } => {
                 assert_eq!(slot, 1);
                 assert_eq!(item.name, "天龙不死圣铠");
@@ -4153,14 +4303,14 @@ mod tests {
             }
             other => panic!("EquippedItem 解析错误：{other:?}"),
         }
-        match decode_server(frames[8].0, &frames[8].1).unwrap().unwrap() {
+        match decode_server(frames[9].0, &frames[9].1).unwrap().unwrap() {
             ServerMessage::PlayerUpdate { object_id, weapon, weapon_effect, armour, wing_effect } => {
                 assert_eq!((object_id, weapon, weapon_effect, armour, wing_effect),
                     (5, 13, 0, 10, 2));
             }
             other => panic!("PlayerUpdate 解析错误：{other:?}"),
         }
-        match decode_server(frames[9].0, &frames[9].1).unwrap().unwrap() {
+        match decode_server(frames[10].0, &frames[10].1).unwrap().unwrap() {
             ServerMessage::ObjectItem(item) => {
                 assert_eq!(item.object_id, 77);
                 assert_eq!((item.x, item.y), (300, 620));
@@ -4168,7 +4318,7 @@ mod tests {
             }
             other => panic!("ObjectItem 解析错误：{other:?}"),
         }
-        match decode_server(frames[10].0, &frames[10].1).unwrap().unwrap() {
+        match decode_server(frames[11].0, &frames[11].1).unwrap().unwrap() {
             ServerMessage::NewMagic(magic) => {
                 assert_eq!(magic.spell, 31);
                 assert_eq!(magic.name, "火球术");
@@ -4178,11 +4328,25 @@ mod tests {
             other => panic!("NewMagic 解析错误：{other:?}"),
         }
         assert!(matches!(
-            decode_server(frames[11].0, &frames[11].1).unwrap().unwrap(),
-            ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 8 }
+            decode_server(frames[12].0, &frames[12].1).unwrap().unwrap(),
+            ServerMessage::Magic {
+                spell: 31, target_id: 8, x: 300, y: 620, cast: true, level: 3, ref secondary_target_ids,
+            } if secondary_target_ids == &vec![9, 10]
         ));
         assert!(matches!(
-            decode_server(frames[12].0, &frames[12].1).unwrap().unwrap(),
+            decode_server(frames[13].0, &frames[13].1).unwrap().unwrap(),
+            ServerMessage::MagicDelay { object_id: 5, spell: 31, delay: 1800 }
+        ));
+        assert!(matches!(
+            decode_server(frames[14].0, &frames[14].1).unwrap().unwrap(),
+            ServerMessage::ObjectMagic {
+                object_id: 5, x: 300, y: 620, direction: 2, spell: 31, target_id: 8,
+                target_x: 301, target_y: 621, cast: true, level: 2, self_broadcast: true,
+                ref secondary_target_ids,
+            } if secondary_target_ids == &vec![11]
+        ));
+        assert!(matches!(
+            decode_server(frames[15].0, &frames[15].1).unwrap().unwrap(),
             ServerMessage::DeleteItem { unique_id: 9001, count: 3 }
         ));
     }

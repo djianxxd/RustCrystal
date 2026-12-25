@@ -57,6 +57,9 @@ pub struct CharacterMagic {
     pub experience: u16,
     /// 快捷栏绑定键：0 未绑定，1..8 F1..F8，9..16 Ctrl+F1..F8，17..24 Shift+F1..F8。
     pub key: u8,
+    /// C# `UserMagic.CastTime`（成功施法时刻的 `Envir.Time` 毫秒）：
+    /// 下次施法要求 `now >= CastTime + GetDelay()`（`MagicInfo.DelayBase - Level * DelayReduction`）。
+    pub cast_time_ms: i64,
 }
 
 /// 角色身上临时增益：1 护盾、2 攻击、3 魔法、4 迅捷。
@@ -65,6 +68,51 @@ pub struct CharacterBuff {
     pub kind: u8,
     pub until: Instant,
     pub value: i32,
+}
+
+/// 延时动作 `DelayedAction(DelayedType.Magic)` 的目标引用（C# 按对象引用，这里按对象 ID/会话）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagicTargetRef {
+    Monster(u32),
+    Player(u64),
+}
+
+/// 延时魔法结算类型（对应 C# `CompleteMagic` 中本轮已对齐的分支）。
+#[derive(Clone, Debug)]
+pub enum PendingMagicKind {
+    /// FireBall/GreatFireBall/ThunderBolt/SoulFireBall 等单体直接伤害：
+    /// 目标在 `target(TargetLocation)` 两格内才结算 `Attacked(this, damage, DefenceType.MAC, false)`。
+    SingleDamage { target: MagicTargetRef, target_x: i32, target_y: i32, damage: i32 },
+    /// Healing：目标为友方，未满血时累加 `HealAmount`。
+    Heal { target: MagicTargetRef, amount: i32 },
+}
+
+/// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
+#[derive(Clone, Debug)]
+pub struct PendingMagic {
+    pub due_ms: u64,
+    pub caster_session: u64,
+    pub caster_account: String,
+    pub caster_index: i32,
+    pub caster_object_id: u32,
+    pub spell: u8,
+    /// 施法时的 `UserMagic.Level`（C# `CompleteMagic` 各分支共用，当前已对齐分支未直接读取）。
+    #[allow(dead_code)]
+    pub level: u8,
+    pub kind: PendingMagicKind,
+}
+
+/// 动作/施法锁定期间的施法请求排队（C# `MirConnection._retryList`）：
+/// 收到 `C.Magic` 时若 `now < ActionTime` 或 `now < SpellTime` 则入队，世界 tick 解锁后重试。
+#[derive(Clone, Debug)]
+pub struct RetryCast {
+    pub session_id: u64,
+    pub spell: u8,
+    pub direction: u8,
+    pub target_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub spell_target_lock: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,6 +165,14 @@ pub struct Character {
     /// 是否允许求婚 / 拜师（对应 C# `AllowMarriage` / `AllowMentor`）。
     pub allow_marriage: bool,
     pub allow_mentor: bool,
+    /// C# `HumanObject.HealAmount` / `HealTime`：延时治疗累计量与下次结算时刻（毫秒）。
+    pub heal_amount: u16,
+    pub heal_time_ms: u64,
+    /// C# `HumanObject.ActionTime` / `SpellTime`：动作与施法锁定截止时刻（毫秒）。
+    pub action_time_ms: u64,
+    pub spell_time_ms: u64,
+    /// C# `HumanObject.AttackTime`：普攻锁定截止时刻（毫秒）。
+    pub attack_time_ms: u64,
 }
 
 /// 一次经验结算的结果（对应 C# `PlayerObject.GainExperience` 的升级循环）。
@@ -319,8 +375,14 @@ pub struct Monster {
     pub exp: u32,
     pub min_ac: i32,
     pub max_ac: i32,
+    pub min_mac: i32,
+    pub max_mac: i32,
     pub min_dc: i32,
     pub max_dc: i32,
+    /// C# `MonsterObject.Undead`（来自 `MonsterInfo.Undead`，雷电术 1.5 倍伤害）。
+    pub undead: bool,
+    /// C# `MonsterObject.Stats[Stat.MagicResist]`（来自 `MonsterInfo` 属性_魔法躲避）。
+    pub magic_resist: i32,
     pub x: i32,
     pub y: i32,
     pub direction: u8,
@@ -609,6 +671,10 @@ pub struct CharacterDerived {
     pub holy: i32,
     pub freezing: i32,
     pub poison_attack: i32,
+    /// C# `Stat.TeleportManaPenaltyPercent`：传送类技能（Teleport/Blink/StormEscape）额外蓝耗百分比。
+    pub teleport_mana_penalty_percent: i32,
+    /// C# `Stat.ManaPenaltyPercent`：全部技能额外蓝耗百分比（如魔法盾/魔力源泉类 Buff）。
+    pub mana_penalty_percent: i32,
     pub bag_weight: i32,
     pub wear_weight: i32,
     pub hand_weight: i32,
@@ -833,6 +899,15 @@ pub struct RuntimeState {
     pub pk_config: PkConfig,
     /// 服务端提示文案（`Localization/<Language>.json` 的 `Text`，对应 C# `GameLanguage.ServerTextMap`）。
     pub localization: HashMap<String, String>,
+    /// 延时魔法结算队列（C# 各角色 `ActionList` 中的 `DelayedType.Magic`）。
+    pub pending_magic: Vec<PendingMagic>,
+    /// 行动/施法锁定期间排队的施法请求（C# `MirConnection._retryList`）。
+    pub retry_casts: Vec<RetryCast>,
+    /// `Setup.ini [Items]` 的判定权重（C# `Settings.*`）。
+    pub magic_resist_weight: i32,
+    pub critical_rate_weight: i32,
+    pub critical_damage_weight: i32,
+    pub max_luck: i32,
 }
 
 impl RuntimeState {
@@ -850,6 +925,9 @@ impl RuntimeState {
         let exp_table = Self::exp_table_from_ini(&root.join("Configs").join("ExpList.ini"));
         let respawn_saves_path = root.join("Configs").join("RespawnSaves.txt");
         let respawn_saves = load_respawn_saves(&respawn_saves_path);
+        let item_settings = rustcrystal_common::data::IniConfig::load(
+            &root.join("Configs").join("Setup.ini"),
+        ).unwrap_or_default();
         Self {
             accounts,
             sessions: HashMap::new(),
@@ -883,6 +961,12 @@ impl RuntimeState {
             time_ms: 0,
             pk_config: PkConfig::load(root),
             localization: rustcrystal_common::data::load_localization(root),
+            pending_magic: Vec::new(),
+            retry_casts: Vec::new(),
+            magic_resist_weight: item_settings.i32("Items", "MagicResistWeight", 10).max(1),
+            critical_rate_weight: item_settings.i32("Items", "CriticalRateWeight", 5).max(0),
+            critical_damage_weight: item_settings.i32("Items", "CriticalDamageWeight", 50).max(1),
+            max_luck: item_settings.i32("Items", "MaxLuck", 10).max(1),
         }
     }
 
@@ -1009,7 +1093,7 @@ impl RuntimeState {
             equipment[1] = Some(item);
         }
         let magics = spells.iter().enumerate().map(|(i, &spell)| CharacterMagic {
-            spell, level: 1, experience: 0, key: (i + 1) as u8,
+            spell, level: 1, experience: 0, key: (i + 1) as u8, cast_time_ms: 0,
         }).collect();
         (inventory, equipment, magics, 5000)
     }
@@ -1070,6 +1154,7 @@ impl RuntimeState {
             magic_resist: 0, poison_resist: 0,
             health_recovery: 0, spell_recovery: 0, poison_recovery: 0,
             holy: 0, freezing: 0, poison_attack: 0,
+            teleport_mana_penalty_percent: 0, mana_penalty_percent: 0,
             bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
             cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
             max_experience: 0, exp: character.exp,
@@ -1468,6 +1553,8 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                             level: p[1].parse().ok()?,
                             experience: p[2].parse().ok()?,
                             key: p.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+                            // 兼容旧档：无第 5 列时 CastTime 视为 0（可立即施法）。
+                            cast_time_ms: p.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
                         })
                     }).collect::<Vec<_>>()
                 }).unwrap_or_default();
@@ -1506,6 +1593,11 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     pk_point_at_ms: 0,
                     last_hitter: 0,
                     last_hit_at_ms: 0,
+                    heal_amount: 0,
+                    heal_time_ms: 0,
+                    action_time_ms: 0,
+                    spell_time_ms: 0,
+                    attack_time_ms: 0,
                 });
             }
         }
@@ -1594,7 +1686,7 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
                 .filter_map(|(slot, item)| item.as_ref().map(|it| format!("{}@{}", slot, encode_item(it))))
                 .collect::<Vec<_>>().join("|");
             let mag = c.magics.iter()
-                .map(|m| format!("{}:{}:{}:{}", m.spell, m.level, m.experience, m.key))
+                .map(|m| format!("{}:{}:{}:{}:{}", m.spell, m.level, m.experience, m.key, m.cast_time_ms))
                 .collect::<Vec<_>>().join("|");
             format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 c.index, c.name,

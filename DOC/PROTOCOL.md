@@ -26,7 +26,8 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 35 | `PickUp` | Rust 扩展为带 `object_id`，拾取地面物或金币 |
 | 47 | `Attack` | 普通攻击（方向 + 法术位） |
 | 50 | `CallNpc` | 触发 NPC 脚本页，`key` 为 `@KEY` |
-| 58 | `Magic` | 释放技能（spell / direction / target_id） |
+| 57 | `MagicKey` | 技能快捷栏绑定（spell / key / old_key；`key>16` 或 `old_key>16` 视为英雄技能键忽略） |
+| 58 | `Magic` | 释放技能（object_id / spell / direction / target_id / x / y / spell_target_lock） |
 | 30 / 31 | `DepositTradeItem` / `RetrieveTradeItem` | 交易：把背包 `from` 槽物品放入交易栏 `to` 格 / 把交易栏 `from` 格取回背包（`to` 为目标插入位置） |
 | 46 | `ChangeTrade` | 设置是否允许他人向自己发起交易（`allow`） |
 | 96 / 97 / 98 / 99 / 100 | `TradeRequest` / `TradeReply` / `TradeGold` / `TradeConfirm` / `TradeCancel` | 发起交易 / 回复邀请（`accept`）/ 放入金币（`amount`）/ 锁定或解锁（`locked`）/ 取消交易 |
@@ -50,7 +51,8 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 77 / 80 / 81 / 85 | `HealthChanged` / `Death` / `ObjectDied` / `GainExperience` | 血量、死亡、经验 |
 | 93 | `NPCResponse` | Rust 扩展为 `lines: Vec<String>`，承载脚本文本与按钮 |
 | 117 / 118 | `NewMagic` / `RemoveMagic` | 学会技能（完整 `ClientMagic`）/ 按技能栏下标移除技能（PlaceId，改职业与 `REMOVESKILL` 清理时补发） |
-| 122 / 123 | `MagicCast` / `ObjectMagic` | 技能释放特效 |
+| 119 / 120 / 121 | `MagicLeveled` / `Magic` / `MagicDelay` | 技能升级（object_id/spell/level/experience）/ 本人施法结果（spell/target_id/x/y/cast/level/secondary_target_ids）/ 升级后施法延迟减免通知（object_id/spell/delay） |
+| 122 / 123 | `MagicCast` / `ObjectMagic` | 技能释放特效（`ObjectMagic` 广播给同图 DataRange 内其他玩家：object_id/x/y/direction/spell/target_id/target_x/target_y/cast/level/self_broadcast/secondary_target_ids） |
 | 124 | `CharacterStats` | Rust 扩展：装备汇总属性、幸运、暴击、吸血、金币 |
 | 125 / 126 | `GainGold` / `ObjectGold` | Rust 扩展：金币变动与地面金币堆 |
 | 127 | `StatusEffect` | Rust 扩展：Buff / Debuff 图标与持续时间 |
@@ -69,4 +71,4 @@ NPC 脚本文本中的 `<文字/@KEY>` 由客户端解析为按钮，点击后�
 
 ## 测试覆盖
 
-`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`use_item_and_remove_magic_packets_match_csharp_layout`、`trade_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，`trade_flow_end_to_end` 用两个真实 TCP 连接验证交易全链路（邀请/接受/放入取出/金币/双锁交换/取消归还/灭对拒绝/`@allowtrade`/背包满邮件退回），客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。
+`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`use_item_and_remove_magic_packets_match_csharp_layout`、`trade_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，`trade_flow_end_to_end` 用两个真实 TCP 连接验证交易全链路（邀请/接受/放入取出/金币/双锁交换/取消归还/灭对拒绝/`@allowtrade`/背包满邮件退回），`cast_magic_flow_end_to_end` 用两个真实 TCP 连接验证施法全链路（火球术 `S.Magic`/`S.UserLocation`/`S.HealthChanged`/他人 `S.ObjectMagic`、延时 `DamageIndicator`/`ObjectStruck`、未学习技能回 `S.UserLocation`、`LevelMagic` 的 `S.MagicDelay`+`S.MagicLeveled`、灵魂火符 `S.DeleteItem` 扣装备栏护身符与无符 `cast=false`），客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。

@@ -252,8 +252,12 @@ fn build_monster(
         exp,
         min_ac,
         max_ac,
+        min_mac: info.min_mac,
+        max_mac: info.max_mac,
         min_dc,
         max_dc,
+        undead: info.undead,
+        magic_resist: info.magic_resist,
         x,
         y,
         direction,
@@ -1307,6 +1311,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
         let Some(grid) = guard.grid.clone() else { return logs };
         // 只取当前活动地图上的玩家：怪物不能把别的地图同坐标的玩家当成目标。
         let current_map = guard.current_map.clone();
+        // 技能：重试队列、延时魔法到期结算、`HealAmount` 延时治疗（C# HumanObject.Process / ActionList）。
+        crate::magic::process_world_tick(&mut guard, &mut direct, &mut broadcast, &mut logs);
         let players: Vec<(u64, u32, i32, i32, i32)> = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready)
             .filter(|s| guard.character_map(s.id).as_deref() == Some(current_map.as_str()))

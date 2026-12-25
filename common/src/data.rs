@@ -388,6 +388,13 @@ pub struct MonsterInfo {
     /// 数据库 `Monsters."攻击速度"` / `"移动速度"`（毫秒，C# `MonsterInfo` 默认 2500 / 1800）。
     pub attack_speed: i32,
     pub move_speed: i32,
+    /// 数据库 `Monsters."不死系"`（C# `MonsterInfo.Undead`：雷电术等对不死系 1.5 倍伤害）。
+    pub undead: bool,
+    /// 数据库 `Monsters."属性_最小魔防"` / `"属性_最大魔防"`（C# `MonsterInfo.Stats[MinMAC/MaxMAC]`）。
+    pub min_mac: i32,
+    pub max_mac: i32,
+    /// 数据库 `Monsters."属性_魔法躲避"`（C# `MonsterInfo.Stats[MagicResist]`：MAC 受击判定 miss）。
+    pub magic_resist: i32,
 }
 
 /// GameData.db 中 NPC 表的展示相关字段。
@@ -611,6 +618,8 @@ pub struct MagicInfo {
     pub need3: u16,
     pub level3: u8,
     pub delay: i32,
+    /// 每级施法延迟减免（C# `MagicInfo.DelayReduction`，`UserMagic.GetDelay = DelayBase - Level * DelayReduction`）。
+    pub delay_reduction: i32,
     pub power_min: i32,
     pub power_add: i32,
     pub magic_min: i32,
@@ -896,7 +905,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     let mut stmt = conn.prepare(
         "SELECT \"怪物编号\",\"怪物名称\",\"外观\",\"AI\",\"效果\",\"等级\",\"光照\",\"视野\",\"经验\", \
          \"属性_最小防御\",\"属性_最大防御\",\"属性_最小攻击\",\"属性_最大攻击\",\"属性_生命上限\", \
-         \"攻击速度\",\"移动速度\" FROM \"Monsters\""
+         \"攻击速度\",\"移动速度\",\"不死系\",\"属性_最小魔防\",\"属性_最大魔防\",\"属性_魔法躲避\" FROM \"Monsters\""
     ).map_err(|e| format!("查询 Monsters 失败：{e}"))?;
     let rows = stmt.query_map([], |row| Ok(MonsterInfo {
         id: db_i64(row, 0) as i32,
@@ -915,6 +924,10 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         max_hp: db_i64(row, 13).max(1) as i32,
         attack_speed: db_i64(row, 14) as i32,
         move_speed: db_i64(row, 15) as i32,
+        undead: db_i64(row, 16) != 0,
+        min_mac: db_i64(row, 17) as i32,
+        max_mac: db_i64(row, 18) as i32,
+        magic_resist: db_i64(row, 19) as i32,
     })).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;
@@ -1044,13 +1057,13 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     // 技能表：英文名映射为协议 Spell 值，倍率列是浮点。
     let mut stmt = conn.prepare(
         "SELECT \"名称\",\"技能\",\"基础消耗\",\"每级消耗\",\"图标\",\"1级需求\",\"1级等级\", \
-         \"2级需求\",\"2级等级\",\"3级需求\",\"3级等级\",\"基础延迟\",\"威力下限\",\"威力追加\", \
+         \"2级需求\",\"2级等级\",\"3级需求\",\"3级等级\",\"基础延迟\",\"延迟减免\",\"威力下限\",\"威力追加\", \
          \"魔威下限\",\"魔威追加\",\"倍率基础\",\"倍率追加\",\"射程\" FROM \"Magics\""
     ).map_err(|e| format!("查询 Magics 失败：{e}"))?;
     let rows = stmt.query_map([], |row| {
         let english: String = row.get::<_, String>(1).unwrap_or_default();
-        let mult_base: f64 = db_f64(row, 16);
-        let mult_add: f64 = db_f64(row, 17);
+        let mult_base: f64 = db_f64(row, 17);
+        let mult_add: f64 = db_f64(row, 18);
         Ok(MagicInfo {
             spell: spell_value(english.trim()),
             name: db_str(row, 0),
@@ -1061,10 +1074,11 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
             need2: db_i64(row, 7) as u16, level2: db_i64(row, 8) as u8,
             need3: db_i64(row, 9) as u16, level3: db_i64(row, 10) as u8,
             delay: db_i64(row, 11) as i32,
-            power_min: db_i64(row, 12) as i32, power_add: db_i64(row, 13) as i32,
-            magic_min: db_i64(row, 14) as i32, magic_add: db_i64(row, 15) as i32,
+            delay_reduction: db_i64(row, 12) as i32,
+            power_min: db_i64(row, 13) as i32, power_add: db_i64(row, 14) as i32,
+            magic_min: db_i64(row, 15) as i32, magic_add: db_i64(row, 16) as i32,
             mult_base: mult_base as f32, mult_add: mult_add as f32,
-            range: db_i64(row, 18) as u8,
+            range: db_i64(row, 19) as u8,
         })
     }).map_err(|e| e.to_string())?;
     for row in rows {

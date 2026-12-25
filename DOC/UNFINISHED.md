@@ -35,14 +35,15 @@
 - [~] 其他物品使用（药品/卷轴/神水等）：药品仍为旧纵切（`DeleteItem` + 自造提示，未统一走 `S.UseItem` 回包与 `CanUseItem` 全量校验，卷轴各 `Shape` 效果未实现）；仅技能书与神秘水已按 C# 对齐提示文案。
 
 ### 4. 释放技能
-- [x] 施法基本校验：已学会、技能数据存在、MP 消耗（`BaseCost + LevelCost * Level`）。
-- [x] 技能熟练度：每次成功施法增加技能经验，达到 `Need1/Need2/Need3` 升级（最高 3 级）并下发 `MagicLeveled`。
+- [x] 施法基本校验：已按 C# `MirConnection.Magic`/`HumanObject.Magic`/`CanCast`/`MagicCost` 对齐——死亡丢弃、`ActionTime`/`SpellTime` 锁定进入重试队列（世界 tick 解锁后重放）、未学会/技能数据缺失回 `S.UserLocation`、射程校验（`X/Y!=0 && Range!=0 && !InRange` 静默返回）、`AttackTime/SpellTime/ActionTime` 写入、冷却 `CastTime + (DelayBase - Level*DelayReduction)`、MP 消耗 `BaseCost + LevelCost*Level` 叠加 `TeleportManaPenaltyPercent`/`ManaPenaltyPercent` 及 `Plague=MaxSC+MinSC`；回包 `S.Magic` + 同图 DataRange 他人 `S.ObjectMagic` + `S.UserLocation` + `S.HealthChanged`。
+- [x] 技能熟练度：命中/治疗成功后按 `LevelMagic`（`HumanObject.cs:7035`）掷 `Random.Next(3)+1`，`Level < Level1/2/3` 直接返回不发包，达到 `Need1/Need2/Need3` 升级（最高 3 级），升级时先发 `S.MagicDelay` 再发 `S.MagicLeveled`，3 级不再涨经验。
 - [x] 战士剑术通过 `Attack.spell` 在普攻中释放（见「打怪」）。
-- [~] 治疗/群疗/增益/减益/传送/召唤/单体与范围伤害已有纵切实现。
-- [ ] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物 `ObjectProjectile`/`Missile`、地面持续法术 `ObjectSpell`（火墙/毒云/火雨等）。
-- [ ] 完整 Buff 类型（C# `BuffType`：中毒/麻痹/冰冻/中毒恢复、攻击/魔法/道术/防御/魔防加成、攻速/移速、经验/掉落加成等）与图标/持续时间同步。
-- [ ] 技能施法延迟 `MagicDelay`、目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI。
-- [ ] 逐技能对齐 C# `PlayerObject.CheckMagic`/`BeginMagic`/`SpellObject`：具体伤害公式、范围形状、效果帧与音效表（目前按类别近似）。
+- [~] 治疗/群疗/增益/减益/传送/召唤/单体与范围伤害：FireBall(31)/GreatFireBall(34)/ThunderBolt(36)/FlameDisruptor(47)/Healing(61)/SoulFireBall(64) 已逐条对齐（真实 `MagicInfo` 威力/倍率/银行家舍入、`CanFly`、`Undead` ±1.5、`GetAmulet` 读装备栏 14 槽并扣符 `S.DeleteItem`、`Healing` 延时累加 `HealAmount` 后按 `5+Level/10+HealAmount/10` 回血、延时单体 `MAC` 魔法躲避/防御/暴击与死亡掉落）；群疗(75/86)/增益/减益/其他单体与范围伤害仍走 `legacy_effect` 纵切近似，待逐技能替换。
+- [~] 施法表现与音效：客户端按 `S.Magic{Cast:true}`/`S.ObjectMagic` 播放原版施法动作/特效/音效；服务端已广播 `S.ObjectMagic`（含 `Cast`/`Level`/`TargetID`/`SecondaryTargetIDs`），但 `S.ObjectEffect{Critical}` 未广播、治疗飘字未广播（避免与客户端 `DamageIndicator` 扣血逻辑冲突）。
+- [ ] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物（按 C# 真实包定义补回，已删除与 `GainGold(125)` 冲突的误加 `ObjectProjectile(125)`）、地面持续法术 `ObjectSpell`（火墙/毒云/火雨等）。
+- [ ] 完整 Buff 类型（C# `BuffType`：中毒/麻痹/冰冻/中毒恢复、攻击/魔法/道术/防御/魔防加成、攻速/移速、经验/掉落加成等）与图标/持续时间同步；`Teleport/Blink/StormEscape` 仅有蓝耗惩罚，传送落点未对齐。
+- [~] 目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI：`MagicKey` 快捷键绑定已对齐并落盘；麻痹/冰冻/眩晕无法施法状态未建模，`SkillGainMultiplier`（师徒/组队技能经验加成）恒 1，`spell_target_lock` 仅透传未参与判定，英雄技能键（`Key>16`/`OldKey>16`）仅忽略。
+- [ ] 逐技能对齐 C# `PlayerObject.CheckMagic`/`BeginMagic`/`SpellObject` 剩余技能：具体伤害公式、范围形状、效果帧与音效表。
 
 ### 5. NPC 对话框
 - [x] 服务端脚本引擎扩展：`CHECKGENDER`、`CHECKCLASS` 支持英文/中文职业名、`CHECKITEM`/`CHECKEQUIP` 按真实背包数量、`GIVESKILL`、`[Types]` 商品类型限制；保留 `LEVEL/CHECKGOLD/CHECKPKPOINT/RANDOM/CHECKMAP/HASBAGSPACE`、`GIVEITEM/TAKEITEM/GIVEGOLD/TAKEGOLD/GIVEEXP/GIVEHP/GIVEMP/PLAYSOUND/LOCALMESSAGE/MOVE/GOTO`。

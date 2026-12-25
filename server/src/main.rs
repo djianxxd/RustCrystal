@@ -1,6 +1,7 @@
 mod gamedata;
 mod inventory;
 mod items;
+mod magic;
 mod mapinfo;
 mod net;
 mod npc;

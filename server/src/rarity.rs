@@ -255,6 +255,7 @@ mod tests {
         let info = MonsterInfo {
             id: 1, name: "测试".into(), image: 1, ai: 0, effect: 0, level: 1, light: 0,
             view: 5, exp: 100, min_ac: 4, max_ac: 6, min_dc: 5, max_dc: 8,
+            min_mac: 0, max_mac: 0, undead: false, magic_resist: 0,
             max_hp: 100, attack_speed: 2000, move_speed: 1800,
         };
         let (hp, min_ac, max_ac, min_dc, max_dc, exp) = rarity.scaled_monster(&info, RARITY_ELITE);

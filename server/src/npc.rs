@@ -395,6 +395,7 @@ fn apply_actions(
                     level: (*level).min(3),
                     experience: 0,
                     key: 0,
+                    cast_time_ms: 0,
                 };
                 let Some(character) = character_mut(guard, session_id) else { continue };
                 character.magics.push(magic.clone());
@@ -742,6 +743,8 @@ mod tests {
                 inventory: crate::state::empty_bag(), equipment: vec![None; 14],
                 magics, buffs: vec![], lover_index: 0, lover_date: 0,
                 mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+                heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
+                attack_time_ms: 0,
             }],
             friends: vec![], mails: vec![],
         });
@@ -810,7 +813,7 @@ mod tests {
 
     #[test]
     fn removeskill_removes_all_matches_back_to_front_with_place_ids() {
-        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key };
+        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key, cast_time_ms: 0 };
         let state = state_with_character(0, vec![magic(1, 1), magic(31, 2), magic(1, 3)]);
         // C# NPCSegment.cs:3994：从后往前删掉所有匹配项，逐个按删除前下标下发 S.RemoveMagic。
         let msgs = run_actions(&state, &[ScriptAction::RemoveSkill { name: "Fencing".into() }]);
@@ -829,7 +832,7 @@ mod tests {
 
     #[test]
     fn changeclass_removes_invalid_magics_recalculates_and_clamps_hp_mp() {
-        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key };
+        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key, cast_time_ms: 0 };
         // 战士：基本剑术(1，战士书) + 火球术(31，法师书)。
         let state = state_with_character(0, vec![magic(1, 1), magic(31, 2)]);
         let msgs = run_actions(&state, &[ScriptAction::ChangeClass { class_name: "Wizard".into() }]);

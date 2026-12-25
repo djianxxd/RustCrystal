@@ -178,6 +178,27 @@ pub fn is_attack_target(guard: &RuntimeState, attacker_sid: u64, victim_sid: u64
     }
 }
 
+/// C# `PlayerObject.IsFriendlyTarget(HumanObject ally)`（`PlayerObject.cs:5329`）：
+/// 目标（治疗/增益的承受者）与施法者 `ally` 是否友方。行会敌对关系表未接入，
+/// `EnemyGuild` 分支按 `MyGuild != null`（当前无行会系统）恒为 false。
+pub fn is_friendly_target(guard: &RuntimeState, target_sid: u64, ally_sid: u64) -> bool {
+    if target_sid == ally_sid {
+        return true;
+    }
+    let (Some(target), Some(ally)) = (character_of(guard, target_sid), character_of(guard, ally_sid)) else {
+        return false;
+    };
+    match ally.a_mode {
+        attack_mode::GROUP => same_group(guard, target_sid, ally_sid),
+        attack_mode::RED_BROWN => target.pk_points < 200 && guard.time_ms > target.brown_until_ms,
+        attack_mode::GUILD => same_guild(guard, target_sid, ally_sid),
+        attack_mode::ENEMY_GUILD => false,
+        attack_mode::ALL => false,
+        attack_mode::PEACE => true,
+        _ => true,
+    }
+}
+
 /// 若名字颜色变化，则给自己 `S.ColourChanged` 并广播 `S.ObjectColourChanged`（C# `UpdateNameColour`）。
 pub fn sync_name_colour(
     guard: &mut RuntimeState,
@@ -670,6 +691,8 @@ mod tests {
             inventory: crate::state::empty_bag(), equipment: vec![None; 14],
             magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
             mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+            heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
+            attack_time_ms: 0,
         };
         assert_eq!(name_colour(&state, &c), name_colour::WHITE);
         c.pk_points = 100;
@@ -717,6 +740,8 @@ mod tests {
                 inventory: crate::state::empty_bag(), equipment: vec![None; 14],
                 magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
                 mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+                heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
+                attack_time_ms: 0,
             }],
             friends: vec![], mails: vec![],
         });
@@ -762,6 +787,8 @@ mod tests {
             inventory: crate::state::empty_bag(), equipment: vec![None; 14],
             magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
             mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+            heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
+            attack_time_ms: 0,
         };
         state.accounts.insert("a".into(), crate::state::Account {
             password_hash: 0, characters: vec![mk(1, "甲", attack_mode::ALL, false)],

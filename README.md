@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 164 项测试全部通过（client 70、common 40、server 48、tools 6）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 177 项测试全部通过（client 70、common 40、server 61、tools 6）。
 
 ## 目录结构
 
@@ -116,6 +116,7 @@ cargo run -p rustcrystal-client -- \
 | 22 | 服务端攻击模式、PK 与死亡复活（仅服务端）：`C.ChangeAMode(44)`/`ChangePMode(45)`/`TownRevive(68)` 与 `S.ChangeAMode(62)`/`ChangePMode(63)`/`ColourChanged(82)`/`ObjectColourChanged(83)`/`Revived(136)`/`ObjectRevived(137)`，修正 `S.Death(80)` 坐标与朝向；按 C# 对齐六分支 `IsAttackTarget`、`ACAgility` 玩家近战伤害、击杀 +100 PK、棕/黄/红名与 12 秒衰减、`SAFEZONE`/`NOFIGHT`/`NODROPPLAYER`、`DeathDrop`/`RedDeathDrop` 概率掉落、守卫攻击红名与红名 PK 监狱复活 |
 | 23 | 服务端装备穿戴/卸下与绑定保护（仅服务端）：按 C# 修正 `C.EquipItem(18)`/`C.RemoveItem(19)` 与 `S.EquipItem(38)`，新增 `S.RemoveItem(40)`/`S.RefreshItem(148)`；`UserItem` 的鉴定/装备绑定/诅咒/婚戒字段与 `SoulBoundId`/`Bools`/`WeddingRing` 字节布局对齐；从真实 `GameData.db` 读取 `需要鉴定`、`镶嵌孔数` 与全部 `绑定_*` 列；穿戴/卸下按 `CanEquipItem` 校验槽位（右手镯可放护身符）、性别/职业/条件与腕力/负重，支持 `NeedIdentify`/`BindOnEquip` 的 `S.RefreshItem`、诅咒装备与神水解锁、他人灵魂绑定拒绝、目标格必须为空，并在死亡掉落/出售/交易/丢弃中应用 `BindMode` 保护；定长背包存档用 `-` 占位保留空格并兼容旧紧凑档 |
 | 24 | 服务端学习技能与物品使用前置校验（仅服务端）：新增 `S.UseItem(52)` 与 `S.RemoveMagic(118)`；按 C# `HumanObject.CanUseItem` 校验性别/职业/`RequiredType` 并从真实 `Localization/Chinese.json` 取提示；技能书先拦英雄专用书（`IsHeroBook`）、成功加入技能表（不查重）发 `S.NewMagic` 并消耗一本回 `S.UseItem{true}`；`GIVESKILL` 改为已学会跳过且 `Key=0`；新增 NPC 脚本 `REMOVESKILL`/`CHANGECLASS` 与 `MagicClassRules`（按 `Envir.GetBook` 技能书需要职业与 `SpellClasses` 判定，逐个补发 `S.RemoveMagic`） |
+| 25 | 服务端释放技能（仅服务端，阶段 33）：按 C# `MirConnection.Magic`/`HumanObject.Magic`/`CanCast`/`MagicCost`/`CompleteMagic`/`LevelMagic` 对齐施法全链路——死亡丢弃、`ActionTime`/`SpellTime` 锁定进入重试队列并在世界 tick 解锁重放、射程与冷却 `CastTime+GetDelay`、蓝耗惩罚与 `Plague`、延迟伤害（`GetPower` 银行家舍入/`CanFly`/`Undead` ±1.5）与 `MAC` 魔法躲避/防御/暴击、`Healing` 延时累加 `HealAmount` 并回血、`LevelMagic` 升级 `S.MagicDelay`+`S.MagicLeveled`、`S.Magic`+DataRange 内 `S.ObjectMagic`、`C.MagicKey` 快捷栏绑定；FireBall/GreatFireBall/ThunderBolt/FlameDisruptor/SoulFireBall（`GetAmulet` 读装备栏并 `DeleteItem` 扣符）/Healing 逐条对齐，其余技能暂保留纵切近似 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 

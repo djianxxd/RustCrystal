@@ -1417,9 +1417,18 @@ impl App {
                     text: label, at: Instant::now(),
                 });
             }
-            ServerMessage::MagicCast { object_id, spell, .. } => {
-                // 自己的施法回包只带 spell（方向取本地当前朝向）；随后同批的 `ObjectMagic`
-                // 会命中 `pending_cast_dedupe` 而不再重复播放特效。
+            ServerMessage::Magic { spell, cast, .. } => {
+                // C# `S.Magic`：施法者本人的施法结果（方向取本地当前朝向）。
+                if cast {
+                    let object_id = self.game.object_id;
+                    let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
+                    self.game.pending_cast_dedupe = Some((object_id, spell));
+                    self.apply_spell_cast(object_id, x, y, direction, spell);
+                }
+            }
+            ServerMessage::MagicCast { spell } => {
+                // C# `S.MagicCast` 仅带 Spell；按本人对象播放施法动作。
+                let object_id = self.game.object_id;
                 let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
                 self.game.pending_cast_dedupe = Some((object_id, spell));
                 self.apply_spell_cast(object_id, x, y, direction, spell);
@@ -2289,8 +2298,10 @@ impl App {
         if self.screen != Screen::Game { return; }
         if let Some(magic) = self.game.magics.get(slot).cloned() {
             self.send(ClientMessage::Magic {
+                object_id: self.game.object_id,
                 spell: magic.spell, direction: self.game.direction,
                 target_id: self.game.target.unwrap_or(0),
+                x: 0, y: 0, spell_target_lock: false,
             });
         }
     }
@@ -4879,7 +4890,10 @@ mod tests {
         let mut app = test_app();
         app.game.object_id = 5;
         app.game.x = 10; app.game.y = 10; app.game.direction = 2;
-        app.handle_event(Ok(ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 0 }));
+        app.handle_event(Ok(ServerMessage::Magic {
+            spell: 31, target_id: 0, x: 0, y: 0, cast: true, level: 0,
+            secondary_target_ids: Vec::new(),
+        }));
         let anim = app.game.self_anim.expect("施法应设置施法动作");
         assert_eq!(anim.action, ACT_SPELL);
         assert_eq!(anim.from, (10, 10));
@@ -4890,10 +4904,15 @@ mod tests {
         let before = app.game.spell_effects.len();
         app.handle_event(Ok(ServerMessage::ObjectMagic {
             object_id: 5, x: 10, y: 10, direction: 2, spell: 31, target_id: 0,
+            target_x: 0, target_y: 0, cast: true, level: 0, self_broadcast: false,
+            secondary_target_ids: Vec::new(),
         }));
         assert_eq!(app.game.spell_effects.len(), before, "MagicCast/ObjectMagic 同一次施法应去重");
         // 紧接着的第二次真实施法仍应触发（去重只消耗一次配对包）。
-        app.handle_event(Ok(ServerMessage::MagicCast { object_id: 5, spell: 31, target_id: 0 }));
+        app.handle_event(Ok(ServerMessage::Magic {
+            spell: 31, target_id: 0, x: 0, y: 0, cast: true, level: 0,
+            secondary_target_ids: Vec::new(),
+        }));
         assert_eq!(app.game.spell_effects.len(), before + 1, "新的施法应再次生成特效");
         app.game.spell_effects.truncate(before);
         // 过期后 tick 清理。
@@ -4904,6 +4923,8 @@ mod tests {
         // 地图格特效（MoonMist）：anchor_id 为 0，方向取 ObjectMagic。
         app.handle_event(Ok(ServerMessage::ObjectMagic {
             object_id: 5, x: 10, y: 10, direction: 4, spell: 106, target_id: 0,
+            target_x: 0, target_y: 0, cast: true, level: 0, self_broadcast: false,
+            secondary_target_ids: Vec::new(),
         }));
         assert_eq!(app.game.direction, 4);
         assert_eq!(app.game.spell_effects.len(), 1);
@@ -4923,6 +4944,8 @@ mod tests {
         });
         app.handle_event(Ok(ServerMessage::ObjectMagic {
             object_id: 9, x: 7, y: 8, direction: 6, spell: 93, target_id: 0,
+            target_x: 0, target_y: 0, cast: true, level: 0, self_broadcast: false,
+            secondary_target_ids: Vec::new(),
         }));
         let p = app.game.others.get(&9).unwrap();
         assert_eq!((p.x, p.y, p.direction, p.action), (7, 8, 6, ACT_SPELL));

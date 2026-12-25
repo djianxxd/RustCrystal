@@ -473,6 +473,11 @@ fn handle(
                         mentee_exp: 0,
                         allow_marriage: true,
                         allow_mentor: true,
+                        heal_amount: 0,
+                        heal_time_ms: 0,
+                        action_time_ms: 0,
+                        spell_time_ms: 0,
+                        attack_time_ms: 0,
                     };
                     let derived = guard.derived_stats(&character);
                     character.hp = derived.max_hp;
@@ -541,8 +546,14 @@ fn handle(
         ClientMessage::RemoveItem { grid, unique_id, to } => {
             crate::inventory::remove_item(state, logs, session_id, grid, unique_id, to);
         }
-        ClientMessage::Magic { spell, target_id, .. } => {
-            crate::items::cast_magic(state, logs, session_id, spell, target_id);
+        ClientMessage::MagicKey { spell, key, old_key } => {
+            crate::magic::set_magic_key(state, session_id, spell, key, old_key);
+        }
+        ClientMessage::Magic { object_id, spell, direction, target_id, x, y, spell_target_lock } => {
+            let _ = object_id;
+            crate::magic::cast_magic(state, logs, session_id, crate::magic::CastRequest {
+                spell, direction, target_id, x, y, spell_target_lock,
+            });
         }
         ClientMessage::BuyItem { item_index, count, panel_type } => {
             crate::npc::buy(state, session_id, item_index, count, panel_type);
@@ -1195,18 +1206,44 @@ mod tests {
             }
         }
 
+        /// 丢弃当前已到达的全部待读包（进图握手阶段剩余的用户信息/技能/物品包等）。
+        fn drain_pending(&mut self) {
+            self.stream.set_nonblocking(true).unwrap();
+            let mut idle_rounds = 0;
+            loop {
+                let mut chunk = [0u8; 16384];
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        idle_rounds = 0;
+                        self.buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        idle_rounds += 1;
+                        if idle_rounds >= 12 { break; }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    Err(e) => panic!("读取服务端响应失败：{e}"),
+                }
+            }
+            self.stream.set_nonblocking(false).unwrap();
+            let _ = protocol::take_frames(&mut self.buffer).unwrap();
+            self.frames.clear();
+        }
+
         /// 读取直到匹配指定包（含被 `recv` 过滤的社交/地图初始化包）。
         fn recv_where<F>(&mut self, mut pred: F) -> ServerMessage
         where F: FnMut(&ServerMessage) -> bool,
         {
             let mut recent: Vec<String> = Vec::new();
-            for _ in 0..1200 {
+            // 怪物会随 world tick 整图广播 ObjectWalk，突发时单轮可达上千个包，上限放宽到 12000。
+            for _ in 0..12000 {
                 let message = self.recv_raw();
                 recent.push(format!("{message:?}"));
                 if recent.len() > 8 { recent.remove(0); }
                 if pred(&message) { return message; }
             }
-            panic!("未在 1200 个包内收到期望社交包，最近包：{recent:?}");
+            panic!("未在 12000 个包内收到期望社交包，最近包：{recent:?}");
         }
 
         fn recv_until<F>(&mut self, mut predicate: F) -> ServerMessage
@@ -1417,6 +1454,7 @@ mod tests {
                 | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::ObjectDied { .. }
                 | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectItem(_)
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
@@ -1647,12 +1685,16 @@ mod tests {
             let mut guard = state.lock().unwrap();
             guard.world.monsters.clear();
         }
-        // 施放第一个技能，应收到 MagicCast（技能 31 火球术）。
-        peer.send(ClientMessage::Magic { spell: 31, direction: 2, target_id: 0 });
+        // 施放火球术（31）：C# `HumanObject.Magic` 回 `S.UserLocation` + `S.Magic{Spell,TargetID,Cast,Level}`
+        // 与扣蓝 `S.HealthChanged`；`S.MagicCast` 是仅含 Spell 的旧包，不再用于本人施法结果。
+        peer.send(ClientMessage::Magic { object_id: 0, spell: 31, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false });
         let mut cast = false;
+        let mut user_location = false;
         for _ in 0..800 {
             match peer.recv() {
-                ServerMessage::MagicCast { spell, .. } => { assert_eq!(spell, 31); cast = true; break; }
+                ServerMessage::Magic { spell, cast: true, .. } if spell == 31 => cast = true,
+                ServerMessage::UserLocation { .. } => user_location = true,
+                ServerMessage::MagicCast { spell } => { assert_eq!(spell, 31); }
                 ServerMessage::HealthChanged { .. } | ServerMessage::Chat { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
@@ -1667,8 +1709,10 @@ mod tests {
                 | ServerMessage::ObjectTurn { .. } => {}
                 other => panic!("期望技能包，收到 {other:?}"),
             }
+            if cast && user_location { break; }
         }
-        assert!(cast, "施放技能应收到 MagicCast");
+        assert!(cast, "施放火球术应收到 S.Magic{{Cast:true}}");
+        assert!(user_location, "施放成功应回 S.UserLocation 同步朝向");
 
         // 在角色脚边放一件掉落物，验证拾取入包。
         let (object_id, item_unique) = {
@@ -1708,6 +1752,8 @@ mod tests {
                 | ServerMessage::ObjectGold { .. }
                 | ServerMessage::StatusEffect { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::MagicCast { .. }
+                | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. }
                 | ServerMessage::HealthChanged { .. }
                 | ServerMessage::DuraChanged { .. }
                 | ServerMessage::MagicLeveled { .. }
@@ -1850,7 +1896,7 @@ mod tests {
                 for spell in [63u8, 65u8] {
                     if !character.magics.iter().any(|m| m.spell == spell) {
                         character.magics.push(crate::state::CharacterMagic {
-                            spell, level: 1, experience: 0, key: 0,
+                            spell, level: 1, experience: 0, key: 0, cast_time_ms: 0,
                         });
                     }
                 }
@@ -1858,14 +1904,21 @@ mod tests {
             tid
         };
 
-        // 治愈术：治疗专属效果应回血并广播状态。
-        peer.send(ClientMessage::Magic { spell: 61, direction: 2, target_id: 0 });
-        let (mut healed, mut heal_status) = (false, false);
-        for _ in 0..120 {
+        // 治愈术（61）：C# `HumanObject.Healing` 延时 500ms 的 `CompleteMagic` 只在目标未满血时累加
+        // `HealAmount`，随后 `Process` 每 600ms 结算 `5 + Level/10 + HealAmount/10` 回血并下发
+        // `S.HealthChanged`（无 `StatusEffect` 治疗包）。
+        peer.send(ClientMessage::Magic { object_id: 0, spell: 61, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false });
+        let mut heal_cast = false;
+        let mut healed = false;
+        for _ in 0..2000 {
             match peer.recv() {
+                ServerMessage::Magic { spell, cast, .. } if spell == 61 => {
+                    assert!(cast, "治愈术应成功施放");
+                    heal_cast = true;
+                }
                 ServerMessage::HealthChanged { hp, .. } if hp > 5 => healed = true,
-                ServerMessage::StatusEffect { effect: 5, .. } => heal_status = true,
-                ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::Chat { .. }
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
@@ -1875,23 +1928,26 @@ mod tests {
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
                 | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::MagicDelay { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望治疗包，收到 {other:?}"),
             }
-            if healed && heal_status { break; }
+            if heal_cast && healed { break; }
         }
-        assert!(healed, "治愈术应回复生命");
-        assert!(heal_status, "治愈术应广播治疗状态");
+        assert!(heal_cast, "治愈术应回 S.Magic{{Cast:true}}");
+        assert!(healed, "治愈术经 HealAmount 延时结算应回复生命");
 
         // 施毒术：减益专属效果应给怪物挂中毒状态并跳伤。
-        peer.send(ClientMessage::Magic { spell: 63, direction: 2, target_id });
+        peer.send(ClientMessage::Magic { object_id: 0, spell: 63, direction: 2, target_id, x: 0, y: 0, spell_target_lock: false });
         let mut poisoned = false;
         for _ in 0..120 {
             match peer.recv() {
                 ServerMessage::StatusEffect { effect: 1, .. } => poisoned = true,
                 ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::GainExperience { .. }
                 | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
                 | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
@@ -1915,12 +1971,14 @@ mod tests {
         assert!(poison_ticks > 0, "怪物应处于中毒跳伤状态");
 
         // 召唤骷髅：专属召唤效果应新增召唤兽对象。
-        peer.send(ClientMessage::Magic { spell: 65, direction: 2, target_id: 0 });
+        peer.send(ClientMessage::Magic { object_id: 0, spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false });
         let mut summoned = false;
         for _ in 0..120 {
             match peer.recv() {
                 ServerMessage::ObjectMonster(_) => summoned = true,
-                ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
@@ -1967,6 +2025,8 @@ mod tests {
                 }
                 ServerMessage::ObjectRemove { .. } | ServerMessage::Chat { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }
                 | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
@@ -1998,6 +2058,8 @@ mod tests {
                 ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. } | ServerMessage::Chat { .. }
                 | ServerMessage::PlayerUpdate { .. } | ServerMessage::EquippedItem { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectAttack { .. }
                 | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
@@ -3350,7 +3412,12 @@ mod tests {
         {
             let mut guard = state.lock().unwrap();
             guard.sessions.get_mut(&b_sid).unwrap().next_attack_at = None;
-            let template = guard.entities.items.keys().copied().next().unwrap_or(658);
+            // 固定取一件无绑定保护、不可堆叠的武器模板（木剑类），避免 HashMap 随机序取到
+            // BindMode.DontDeathdrop / BreakOnDeath 物品导致掉落断言随机失败。
+            let template = guard.entities.items.values()
+                .find(|i| i.kind == 1 && i.bind == 0 && i.stack_size <= 1)
+                .map(|i| i.id)
+                .unwrap_or(221);
             let items: Vec<_> = (0..3).filter_map(|_| guard.make_item(template, 1)).collect();
             let ca = guard.accounts.get_mut("pk_a").unwrap()
                 .characters.iter_mut().find(|c| c.index == a_index).unwrap();
@@ -3397,6 +3464,334 @@ mod tests {
             assert!(!ca.dead && ca.hp > 0);
         }
         let _ = (a_sid, b_sid);
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    /// P0 第 4 项「释放技能」端到端：真实 `GameData.db` + 真实 TCP。
+    /// 覆盖 `C.Magic`(58) → `S.Magic`/`S.UserLocation`/`HealthChanged`/`S.ObjectMagic`，
+    /// 延时结算 `DamageIndicator`/`ObjectStruck`/`ObjectHealth`，`LevelMagic` 升级
+    /// `S.MagicDelay` + `S.MagicLeveled`，未学习技能回 `S.UserLocation`，以及
+    /// 灵魂火符（64）从装备栏扣护身符（`S.DeleteItem`）与无符 `Cast:false`。
+    #[test]
+    fn cast_magic_flow_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-magic-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut caster, caster_index) = login_and_enter(port, "magic_caster", "施法测试", 1);
+        let (mut watcher, _watcher_index) = login_and_enter(port, "magic_watcher", "观察测试", 1);
+        caster.discard_world_monsters();
+        watcher.discard_world_monsters();
+        caster.drain_pending();
+        watcher.drain_pending();
+
+        // 清空刷怪并放一只沉睡的测试怪在施法者相邻可走格，给足蓝量。
+        let monster_id = 990_001u32;
+        let (caster_oid, cast_dir, monster_x, monster_y) = {
+            let mut guard = state.lock().unwrap();
+            let grid = guard.grid.clone().expect("地图网格应已加载");
+            let (cx, cy) = (288, 616);
+            let dirs: [(u8, i32, i32); 8] = [
+                (2, 1, 0), (4, 0, 1), (6, -1, 0), (0, 0, -1),
+                (3, 1, 1), (1, 1, -1), (5, -1, 1), (7, -1, -1),
+            ];
+            let (dir, mx, my) = dirs.iter()
+                .map(|(d, dx, dy)| (*d, cx + dx, cy + dy))
+                .find(|(_, x, y)| grid.is_walkable(*x, *y))
+                .expect("出生点旁边应存在可走格");
+            guard.world.monsters.clear();
+            guard.world.respawns.clear();
+            guard.world.monsters.insert(monster_id, crate::state::Monster {
+                object_id: monster_id, info_id: 0, name: "测试怪".into(), image: 60, ai: 0,
+                effect: 0, rarity: 0, light: 0, level: 5, view: 8, exp: 10,
+                min_ac: 0, max_ac: 0, min_mac: 0, max_mac: 0, min_dc: 1, max_dc: 2,
+                undead: false, magic_resist: 0, x: mx, y: my, direction: 0,
+                hp: 500, max_hp: 500, spawn: Default::default(), spawn_slot: None,
+                wake_at: std::time::Instant::now() + Duration::from_secs(3600),
+                last_attack: None, attack_speed_ms: 1300, move_speed_ms: 600,
+                last_move: None, buffs: Vec::new(), poison_damage: 0, poison_ticks: 0,
+                is_pet: false, owner_session: None, route: Vec::new(), route_point: 0,
+                route_waiting: false, roam_at: None,
+            });
+            let caster_sid = guard.sessions.values()
+                .find(|s| s.account.as_deref() == Some("magic_caster")).unwrap().id;
+            let caster_oid = guard.sessions.get(&caster_sid).unwrap().object_id;
+            let ch = guard.accounts.get_mut("magic_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            ch.mp = 500;
+            (caster_oid, dir, mx, my)
+        };
+        let _ = (monster_x, monster_y);
+
+        // 1. 火球术(31)：本人收 S.Magic{Cast:true} + S.UserLocation + 扣蓝 S.HealthChanged；
+        //    同图范围内其他玩家收 S.ObjectMagic（MapObject.Broadcast 排除自己）。
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 31, direction: cast_dir, target_id: monster_id,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let mut self_magic = None;
+        let mut user_location = false;
+        let mut mp_after_cast = None;
+        for _ in 0..200 {
+            match caster.recv() {
+                ServerMessage::Magic { spell, target_id, cast, level, .. } if spell == 31 => {
+                    self_magic = Some((target_id, cast, level));
+                }
+                ServerMessage::UserLocation { direction, .. } => {
+                    assert_eq!(direction, cast_dir, "施法成功回包朝向应为请求方向");
+                    user_location = true;
+                }
+                ServerMessage::HealthChanged { mp, .. } => { mp_after_cast = Some(mp); }
+                ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::KeepAlive { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::CharacterStats(_) | ServerMessage::Chat { .. }
+                | ServerMessage::StatusEffect { .. } => {}
+                other => panic!("期望施法回包，收到 {other:?}"),
+            }
+            if self_magic.is_some() && user_location && mp_after_cast.is_some() { break; }
+        }
+        assert_eq!(self_magic, Some((monster_id, true, 1)),
+            "S.Magic 应为 spell=31 target=怪物 Cast=true Level=1");
+        assert!(user_location, "施法成功应回 S.UserLocation 同步朝向");
+        assert_eq!(mp_after_cast, Some(495), "火球术 1 级蓝耗 = 3 + 2*1 = 5");
+
+        let other_magic = watcher.recv_where(|m| matches!(m, ServerMessage::ObjectMagic { spell: 31, .. }));
+        match other_magic {
+            ServerMessage::ObjectMagic {
+                object_id, spell, target_id, cast, level, self_broadcast, direction, ..
+            } => {
+                assert_eq!((object_id, spell, target_id, cast, level, self_broadcast, direction),
+                    (caster_oid, 31, monster_id, true, 1, false, cast_dir),
+                    "S.ObjectMagic 字段应与 C# HumanObject.Magic 广播一致");
+            }
+            other => panic!("期望 ObjectMagic，收到 {other:?}"),
+        }
+
+        // 延时结算（距离 1 → MaxDistance*50+500 = 550ms）：伤害飘字 / 受击 / 血条。
+        let dealt = match caster.recv_where(|m| matches!(m,
+            ServerMessage::DamageIndicator { object_id, kind: 0, .. } if *object_id == monster_id)) {
+            ServerMessage::DamageIndicator { damage, .. } => {
+                assert!(damage > 0, "火球术命中应有正伤害");
+                damage
+            }
+            other => panic!("期望 DamageIndicator，收到 {other:?}"),
+        };
+        let struck = watcher.recv_where(|m| matches!(m,
+            ServerMessage::ObjectStruck { object_id, .. } if *object_id == monster_id));
+        assert!(matches!(struck,
+            ServerMessage::ObjectStruck { attacker_id, object_id, .. }
+                if attacker_id == caster_oid && object_id == monster_id));
+        {
+            let guard = state.lock().unwrap();
+            let monster = guard.world.monsters.get(&monster_id).expect("测试怪应存活");
+            assert_eq!(monster.hp, 500 - dealt, "怪物扣血应等于飘字伤害");
+            let ch = guard.accounts.get("magic_caster").unwrap()
+                .characters.iter().find(|c| c.index == caster_index).unwrap();
+            assert_eq!(ch.mp, 495);
+            assert!(ch.action_time_ms > guard.time_ms.saturating_sub(2500), "应写入 ActionTime 锁定");
+            assert!(ch.magics.iter().find(|m| m.spell == 31).unwrap().cast_time_ms > 0,
+                "成功施法应记录 CastTime 冷却");
+        }
+
+        // 2. 未学习技能（雷电术 36）：C# HumanObject.Magic 未学会分支只回 S.UserLocation，不回 S.Magic。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms += 10_000;
+            let ch = guard.accounts.get_mut("magic_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            ch.spell_time_ms = 0;
+            ch.action_time_ms = 0;
+            ch.attack_time_ms = 0;
+        }
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 36, direction: cast_dir, target_id: 0,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let mut saw_magic_36 = false;
+        loop {
+            match caster.recv() {
+                ServerMessage::UserLocation { .. } => break,
+                ServerMessage::Magic { spell: 36, .. } => { saw_magic_36 = true; break; }
+                ServerMessage::KeepAlive { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectHealth { .. } => {}
+                other => panic!("期望未学习技能回 S.UserLocation，收到 {other:?}"),
+            }
+        }
+        assert!(!saw_magic_36, "未学会的技能不应回 S.Magic");
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("magic_caster").unwrap()
+                .characters.iter().find(|c| c.index == caster_index).unwrap();
+            assert_eq!(ch.mp, 495, "未学会技能不应扣蓝");
+        }
+
+        // 3. LevelMagic：角色 10 级、火球术 0 级经验 199（Need1=200）命中后升 1 级，
+        //    应依次下发 S.MagicDelay{delay:1800} 与 S.MagicLeveled{level:1}。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms += 10_000;
+            if let Some(monster) = guard.world.monsters.get_mut(&monster_id) {
+                monster.hp = 500;
+            }
+            let ch = guard.accounts.get_mut("magic_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            ch.level = 10;
+            ch.hp = 100;
+            ch.mp = 500;
+            ch.spell_time_ms = 0;
+            ch.action_time_ms = 0;
+            ch.attack_time_ms = 0;
+            let magic = ch.magics.iter_mut().find(|m| m.spell == 31).unwrap();
+            magic.level = 0;
+            magic.experience = 199;
+            magic.cast_time_ms = 0;
+        }
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 31, direction: cast_dir, target_id: monster_id,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let cast_msg = caster.recv_where(|m| matches!(m, ServerMessage::Magic { spell: 31, .. }));
+        assert!(matches!(cast_msg, ServerMessage::Magic { cast: true, level: 0, target_id, .. } if target_id == monster_id),
+            "升级前施法回包应带当前技能等级 0：{cast_msg:?}");
+        let mut delay_msg = None;
+        let mut leveled_msg = None;
+        for _ in 0..600 {
+            match caster.recv() {
+                ServerMessage::MagicDelay { object_id, spell, delay } if spell == 31 => {
+                    delay_msg = Some((object_id, delay));
+                }
+                ServerMessage::MagicLeveled { object_id, spell, level, experience } if spell == 31 => {
+                    leveled_msg = Some((object_id, level, experience));
+                }
+                ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectHealth { .. } | ServerMessage::HealthChanged { .. }
+                | ServerMessage::UserLocation { .. } | ServerMessage::Magic { .. }
+                | ServerMessage::KeepAlive { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::ObjectMonster(_) => {}
+                other => panic!("期望技能升级包，收到 {other:?}"),
+            }
+            if delay_msg.is_some() && leveled_msg.is_some() { break; }
+        }
+        assert_eq!(delay_msg, Some((caster_oid, 1800)),
+            "升级后应先发 S.MagicDelay{{ObjectID,Spell:31,Delay:1800}}");
+        match leveled_msg {
+            Some((object_id, level, experience)) => {
+                assert_eq!((object_id, level), (caster_oid, 1), "火球术应升到 1 级");
+                assert!(experience <= 2, "经验余量 = 199 + roll - 200 ∈ 0..=2，实际 {experience}");
+            }
+            None => panic!("未收到 S.MagicLeveled"),
+        }
+
+        // 4. 灵魂火符(64)：装备栏护身符栏（槽 9）扣 1 并下发 S.DeleteItem；无符 Cast:false、targetID=0。
+        let (amulet_uid, amulet_item_index) = {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms += 10_000;
+            let amulet_id = guard.entities.items.values()
+                .find(|i| i.kind == 8 && i.shape == 0).map(|i| i.id)
+                .expect("真实物品表应含 Shape=0 的护身符");
+            let amulet = guard.make_item(amulet_id, 2).expect("应能创建护身符");
+            let uid = amulet.unique_id;
+            let ch = guard.accounts.get_mut("magic_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            ch.equipment[9] = Some(amulet);
+            ch.hp = 100;
+            ch.mp = 500;
+            ch.spell_time_ms = 0;
+            ch.action_time_ms = 0;
+            ch.attack_time_ms = 0;
+            if !ch.magics.iter().any(|m| m.spell == 64) {
+                ch.magics.push(crate::state::CharacterMagic {
+                    spell: 64, level: 1, experience: 0, key: 0, cast_time_ms: 0,
+                });
+            }
+            (uid, amulet_id)
+        };
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 64, direction: cast_dir, target_id: monster_id,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let mut soul_cast = None;
+        let mut delete_item = None;
+        for _ in 0..200 {
+            match caster.recv() {
+                ServerMessage::Magic { spell, target_id, cast, .. } if spell == 64 => {
+                    soul_cast = Some((target_id, cast));
+                }
+                ServerMessage::DeleteItem { unique_id, count } => {
+                    delete_item = Some((unique_id, count));
+                }
+                ServerMessage::HealthChanged { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::KeepAlive { .. }
+                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_) => {}
+                other => panic!("期望灵魂火符回包，收到 {other:?}"),
+            }
+            if soul_cast.is_some() && delete_item.is_some() { break; }
+        }
+        assert_eq!(soul_cast, Some((monster_id, true)), "有符且目标合法应 Cast=true");
+        assert_eq!(delete_item, Some((amulet_uid, 1)), "应下发 S.DeleteItem 扣 1 个护身符");
+        {
+            let mut guard = state.lock().unwrap();
+            let ch = guard.accounts.get("magic_caster").unwrap()
+                .characters.iter().find(|c| c.index == caster_index).unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 1, "装备栏护身符 2 → 1");
+            assert_eq!(ch.equipment[9].as_ref().unwrap().item_index, amulet_item_index);
+            guard.time_ms += 10_000;
+            let ch = guard.accounts.get_mut("magic_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            ch.equipment[9] = None;
+            ch.mp = 500;
+            ch.spell_time_ms = 0;
+            ch.action_time_ms = 0;
+            ch.attack_time_ms = 0;
+        }
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 64, direction: cast_dir, target_id: monster_id,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let mut soul_cast = None;
+        let mut saw_delete = false;
+        for _ in 0..200 {
+            match caster.recv() {
+                ServerMessage::Magic { spell, target_id, cast, .. } if spell == 64 => {
+                    soul_cast = Some((target_id, cast));
+                }
+                ServerMessage::DeleteItem { .. } => { saw_delete = true; }
+                ServerMessage::HealthChanged { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::KeepAlive { .. }
+                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::ObjectHealth { .. } => {}
+                other => panic!("期望灵魂火符无符回包，收到 {other:?}"),
+            }
+            if soul_cast.is_some() { break; }
+        }
+        assert_eq!(soul_cast, Some((0, false)), "无护身符应 Cast=false 且 targetID=0");
+        assert!(!saw_delete, "无护身符不应下发 S.DeleteItem");
 
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);
