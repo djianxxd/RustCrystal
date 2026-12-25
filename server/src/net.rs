@@ -3058,6 +3058,178 @@ mod tests {
         let _ = std::fs::remove_file(&accounts);
     }
 
+    /// P0-3 服务端对齐验证：技能书使用（C# `PlayerObject.UseItem:6589` / `HumanObject.CanUseItem:1051` /
+    /// `ItemInfo.IsHeroBook:49`）—— 英雄书前置提示、职业先于等级、`RequiredType.Level`、成功学技能
+    /// 消耗一本（不查重）并下发 `S.NewMagic` + `S.UseItem{Success=true}`，全部用真实 `GameData.db` 与真实 TCP。
+    #[test]
+    fn skill_book_learning_matches_csharp_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-skill-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        // 战士（class_id 0）1 级。
+        let (mut peer, index) = login_and_enter(port, "skilluser", "技能测试", 0);
+        peer.discard_world_monsters();
+
+        let (uid_book, uid_book2, uid_hero, uid_fire) = {
+            let mut guard = state.lock().unwrap();
+            let mut bag = crate::state::empty_bag();
+            // 真实技能书：基本剑术 973（战士、7 级）、英雄基本剑术 1641（英雄专用）、火球术 990（法师、7 级）。
+            let book = guard.make_item(973, 1).expect("基本剑术 973 应在真实物品表");
+            let book2 = guard.make_item(973, 1).expect("基本剑术 973 副本");
+            let hero = guard.make_item(1641, 1).expect("英雄基本剑术 1641 应在真实物品表");
+            let fire = guard.make_item(990, 1).expect("火球术 990 应在真实物品表");
+            assert!(guard.entities.items.get(&1641).unwrap().is_hero_book());
+            assert!(!guard.entities.items.get(&973).unwrap().is_hero_book());
+            let ids = (book.unique_id, book2.unique_id, hero.unique_id, fire.unique_id);
+            bag[6] = Some(book);
+            bag[7] = Some(book2);
+            bag[8] = Some(hero);
+            bag[9] = Some(fire);
+            let c = guard.accounts.get_mut("skilluser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            assert_eq!(c.level, 1, "新建角色应为 1 级");
+            assert_eq!(c.class_id, 0);
+            c.inventory = bag;
+            // 新手战士自带基础剑术/攻杀剑术；清空后便于精确断言技能书学习结果。
+            c.magics.clear();
+            ids
+        };
+
+        // 1. 1 级战士用基本剑术书（要求 7 级）：C# CanUseItem → LowLevel「你的等级不足。」+ S.UseItem{false}。
+        peer.send(ClientMessage::UseItem { unique_id: uid_book });
+        match peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })) {
+            ServerMessage::Chat { message, chat_type } => {
+                assert_eq!(message, "你的等级不足。", "提示应取 Localization/Chinese.json 的 LowLevel");
+                assert_eq!(chat_type, 2, "CanUseItem 失败提示应为 ChatType.System");
+            }
+            other => panic!("期望 Chat，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: false, grid: 1 } if unique_id == uid_book
+        ));
+
+        // 2. 英雄专用技能书：先于 CanUseItem 拦截（1 级若不先拦会报等级不足），只提示不消耗。
+        peer.send(ClientMessage::UseItem { unique_id: uid_hero });
+        match peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })) {
+            ServerMessage::Chat { message, chat_type } => {
+                assert_eq!(message, "这是英雄技能书，只能由英雄学习。");
+                assert_eq!(chat_type, 3, "英雄书提示应为 ChatType.Hint");
+            }
+            other => panic!("期望 Chat，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: false, grid: 1 } if unique_id == uid_hero
+        ));
+
+        // 3. 战士用火球术书：职业校验先于等级（1 级也报职业，不报等级不足）。
+        peer.send(ClientMessage::UseItem { unique_id: uid_fire });
+        match peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })) {
+            ServerMessage::Chat { message, chat_type } => {
+                assert_eq!(message, "战士不能使用该物品。");
+                assert_eq!(chat_type, 2);
+            }
+            other => panic!("期望 Chat，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: false, grid: 1 } if unique_id == uid_fire
+        ));
+
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("skilluser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert!(c.magics.is_empty(), "失败的使用不应学会技能");
+            for slot in 6..=9 {
+                assert!(c.inventory[slot].is_some(), "失败的使用不应消耗物品（槽位 {slot}）");
+            }
+        }
+
+        // 4. 升到 30 级后使用基本剑术书：S.NewMagic(spell=1, level=0, key=0) → 消耗一本 → S.UseItem{true}。
+        {
+            let mut guard = state.lock().unwrap();
+            let c = guard.accounts.get_mut("skilluser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            c.level = 30;
+        }
+        peer.send(ClientMessage::UseItem { unique_id: uid_book });
+        match peer.recv_where(|m| matches!(m, ServerMessage::NewMagic(_))) {
+            ServerMessage::NewMagic(magic) => {
+                assert_eq!(magic.spell, 1);
+                assert_eq!(magic.name, "基本剑术");
+                assert_eq!(magic.level, 0, "技能书学会的技能为 0 级（C# new UserMagic 默认 Level=0）");
+                assert_eq!(magic.key, 0, "技能书学会的技能 Key=0（C# new UserMagic 默认 Key=0）");
+                assert_eq!(magic.experience, 0);
+                // C# `UserMagic.CreateClientMagic`：Need1..3 / Level1..3 取技能表真实值（基本剑术 1 级需求 270）。
+                assert_eq!(magic.need1, 270, "Need1 应为 Magics 表「1级需求」的真实值");
+            }
+            other => panic!("期望 NewMagic，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: true, grid: 1 } if unique_id == uid_book
+        ));
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("skilluser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert_eq!(c.magics.len(), 1);
+            assert_eq!(c.magics[0].spell, 1);
+            assert_eq!(c.magics[0].level, 0);
+            assert!(c.inventory[6].is_none(), "技能书应消耗（清空槽位）");
+            assert!(c.inventory[7].is_some(), "副本不应被消耗");
+        }
+
+        // 5. C# 技能书不查重：`Info.Magics.Add(magic)` 无条件追加，再学一次仍下发 NewMagic 并消耗。
+        peer.send(ClientMessage::UseItem { unique_id: uid_book2 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::NewMagic(_))),
+            ServerMessage::NewMagic(ref m) if m.spell == 1
+        ));
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: true, grid: 1 } if unique_id == uid_book2
+        ));
+        // 30 级战士仍不能学英雄技能书，物品保留。
+        peer.send(ClientMessage::UseItem { unique_id: uid_hero });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })),
+            ServerMessage::Chat { ref message, .. } if message == "这是英雄技能书，只能由英雄学习。"
+        ));
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::UseItem { .. })),
+            ServerMessage::UseItem { unique_id, success: false, grid: 1 } if unique_id == uid_hero
+        ));
+
+        runtime.stop();
+        let reloaded = RuntimeState::new(&root, accounts.clone(), true);
+        let c = reloaded.accounts.get("skilluser").unwrap()
+            .characters.iter().find(|c| c.index == index).unwrap();
+        assert_eq!(c.magics.iter().map(|m| m.spell).collect::<Vec<_>>(), vec![1, 1], "技能表应持久化");
+        assert!(c.inventory[6].is_none() && c.inventory[7].is_none());
+        assert_eq!(c.inventory[8].as_ref().unwrap().item_index, 1641, "英雄书应仍在背包");
+        assert_eq!(c.inventory[9].as_ref().unwrap().item_index, 990);
+        let _ = std::fs::remove_file(&accounts);
+    }
+
     /// P0-2 服务端对齐验证：攻击模式切换、PK 击杀 +100、棕/黄/红名、死亡掉落、
     /// `C.TownRevive` 与红名 PK 监狱传送，全部使用真实 Crystal 数据与双 TCP 连接。
     #[test]

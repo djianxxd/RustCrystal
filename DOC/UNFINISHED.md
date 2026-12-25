@@ -2,7 +2,7 @@
 
 对照对象：`F:/code/Mir2/Crystal`（`Server/MirObjects/PlayerObject.cs`、`HumanObject.cs`、`NPC/*.cs`、`Shared/Enums.cs`、`Shared/*Packets.cs`、`Client/MirScenes/GameScene.cs`、`Client/MirScenes/Dialogs/*.cs`、`Client/MirControls/*.cs`）。
 
-状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 31）。
+状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 32）。
 
 ## P0 本轮优先（人物装备 / 打怪 / 学习技能 / 释放技能 / NPC 对话 / 商品买卖）
 
@@ -28,10 +28,11 @@
 - [ ] 宠物/英雄战斗 AI、`ObjectHarvest` 采集。
 
 ### 3. 学习技能
-- [x] NPC 脚本 `GIVESKILL <技能名/枚举名> <等级>`：未学会则新增并下发 `NewMagic`，已学会则提升等级并下发 `MagicLeveled`；支持中文技能名与英文枚举名（自动去掉空格/忽略大小写）。
-- [x] 技能书（`ItemType.Book = 20`）双击使用：按 `Item.Shape` 对应的技能编号学习，消耗 1 本，已学会提示不重复消耗。
-- [ ] 技能遗忘/重置（`RemoveMagic`）、转职/多职业技能规则、英雄技能书。
-- [ ] 技能书职业/等级前置校验（数据库字段 `Need1..3` 等）与学习失败提示。
+- [x] NPC 脚本 `GIVESKILL <技能名> <等级>`：已按 C# `NPCSegment.cs:3977` 对齐——已学会直接跳过（不升级、不下包）、新技能 `Level=min(3,等级)`/`Key=0`、少于 3 段忽略；支持中文技能名与英文枚举名（自动去掉空格/忽略大小写）。
+- [x] 技能书（`ItemType.Book = 20`）双击使用：已按 C# `PlayerObject.cs:6589` 对齐——英雄专用书（`Bind.HeroOnly`）先于 `CanUseItem` 拦截并只提示不消耗；`CanUseItem` 依次校验性别/职业/`RequiredType+RequiredAmount` 并从真实 `Localization/Chinese.json` 取提示；成功加入技能表（C# 不查重）、下发 `S.NewMagic` 并消耗 1 本；成功/失败均回 `S.UseItem{Success, Grid=Inventory}`。
+- [~] 技能遗忘/重置、转职规则与英雄技能书：服务端已对齐 `S.RemoveMagic(118)`、`REMOVESKILL`/`CHANGECLASS`（`NPCSegment.cs:3926,3994`）、`MagicClassRules.CanUse`（按 `Envir.GetBook` 技能书「需要职业」位掩码，缺书时按 `SpellClasses` 枚举映射，从后往前删并补发 `RemoveMagic`）与 `IsHeroBook` 识别；GM `@DELSKILL` 等聊天命令与英雄系统（`HEROGIVESKILL`/英雄学习）未实现。
+- [x] 技能书/物品使用的职业与条件前置校验（已核对 C# 真值源：`Need1..3`/`Level1..3` 是技能升级经验而非学习门槛，见 `MagicInfo.cs:17`、`FakePlayerSpells.cs:52`；学习门槛由 `HumanObject.CanUseItem` 按需要职业/需要条件类型+数值拦截，提示文案取 `Localization/Chinese.json`）。
+- [~] 其他物品使用（药品/卷轴/神水等）：药品仍为旧纵切（`DeleteItem` + 自造提示，未统一走 `S.UseItem` 回包与 `CanUseItem` 全量校验，卷轴各 `Shape` 效果未实现）；仅技能书与神秘水已按 C# 对齐提示文案。
 
 ### 4. 释放技能
 - [x] 施法基本校验：已学会、技能数据存在、MP 消耗（`BaseCost + LevelCost * Level`）。
@@ -95,5 +96,5 @@
 
 ## 说明
 
-- 本轮已推进至阶段 31：服务端依次完成 P0 第 1 项（背包/交易栏格子操作、穿戴/卸下与绑定保护）与第 2 项（攻击模式/PK/死亡复活），其余条目留待后续按上述顺序补齐。
-- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29–31 与 `DOC/PROTOCOL.md`。
+- 本轮已推进至阶段 32：服务端依次完成 P0 第 1 项（背包/交易栏格子操作、穿戴/卸下与绑定保护）、第 2 项（攻击模式/PK/死亡复活）与第 3 项（学习技能：技能书/物品使用前置校验、`GIVESKILL`/`REMOVESKILL`/`CHANGECLASS`、`S.RemoveMagic`、职业与技能书规则），其余条目留待后续按上述顺序补齐。
+- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29–32 与 `DOC/PROTOCOL.md`。

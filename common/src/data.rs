@@ -535,6 +535,12 @@ impl ItemInfo {
         self.equip_slots().first().copied()
     }
 
+    /// C# `ItemInfo.IsHeroBook`（`Shared/Data/ItemData.cs:49`）：英雄专用技能书
+    /// （`Type == Book` 且 `Bind` 含 `HeroOnly`），只有英雄能学，玩家双击只提示不学。
+    pub fn is_hero_book(&self) -> bool {
+        self.kind == 20 && (self.bind & bind_mode::HERO_ONLY) != 0
+    }
+
     /// 可穿戴的性别位掩码（C# `RequiredGender`：1 男、2 女、3 不限）。
     pub fn required_gender_mask(&self) -> u8 {
         match self.required_gender {
@@ -642,6 +648,36 @@ impl MagicInfo {
     }
 }
 
+/// C# `SpellClasses.GetClass`（`Shared/SpellClasses.cs`）：技能枚举值 → 职业编号
+/// （0 战士 / 1 法师 / 2 道士 / 3 刺客 / 4 弓手）；自定义技能与地图事件特效（0、151 以后等）返回 `None`。
+pub fn spell_class(spell: u8) -> Option<u8> {
+    match spell {
+        1..=17 => Some(0),
+        31..=55 => Some(1),
+        61..=65 | 67..=86 => Some(2),
+        91..=107 => Some(3),
+        121..=141 => Some(4),
+        _ => None,
+    }
+}
+
+/// C# `MagicClassRules.CanUse`（`Server/MirDatabase/MagicClassRules.cs:22`）：该职业能不能用这个技能。
+/// 有技能书时以书的「需要职业」为准（位掩码为 0 视为数据不可信，保留）；没有书时按 `SpellClasses`
+/// 映射；两者都没有则保留。
+pub fn class_can_use_spell(class_id: u8, spell: u8, book: Option<&ItemInfo>) -> bool {
+    if let Some(book) = book {
+        let mask = book.required_class_mask();
+        if mask == 0 {
+            return true;
+        }
+        return mask & (1u8 << class_id.min(4)) != 0;
+    }
+    match spell_class(spell) {
+        Some(owner) => owner == class_id,
+        None => true,
+    }
+}
+
 /// Envir/Drops/<怪物名>.txt 中的一行掉落：`概率分子/分母 物品名 [数量]`。
 #[derive(Clone, Debug, Default)]
 pub struct DropEntry {
@@ -658,10 +694,25 @@ pub struct GameEntities {
     pub npcs_by_map: HashMap<String, Vec<i32>>,
     pub items: HashMap<i32, ItemInfo>,
     pub item_by_name: HashMap<String, i32>,
+    /// 每个技能编号对应的第一本技能书物品编号（按 Items 表读取顺序，对应 C# `Envir.GetBook`）。
+    pub book_by_spell: HashMap<u16, i32>,
     pub magics: HashMap<u8, MagicInfo>,
     pub drops: HashMap<String, Vec<DropEntry>>,
     /// Envir/NPCs 下的脚本文档，键为 NPC 表脚本字段的规范化路径。
     pub scripts: HashMap<String, NpcScript>,
+}
+
+impl GameEntities {
+    /// C# `Envir.GetBook`（`Server/MirEnvir/Envir.cs:7018`）：按 `ItemInfoList` 顺序取第一本
+    /// `Type == Book && Shape == spell` 的物品；英雄技能书排在普通书之后，因此不会被先取到。
+    pub fn book_for_spell(&self, spell: u8) -> Option<&ItemInfo> {
+        self.book_by_spell.get(&(spell as u16)).and_then(|id| self.items.get(id))
+    }
+
+    /// C# `MagicClassRules.CanUse` 的实体表版本（书按真实数据 `GetBook` 查找）。
+    pub fn class_can_use_spell(&self, class_id: u8, spell: u8) -> bool {
+        class_can_use_spell(class_id, spell, self.book_for_spell(spell))
+    }
 }
 
 /// Crystal 的 Spell 枚举：把 Magics 表的英文技能名映射成协议里的 u8。
@@ -983,6 +1034,10 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;
         entities.item_by_name.insert(info.name.clone(), info.id);
+        // C# `ItemInfoList` 按数据库行序追加，`GetBook` 取第一本匹配的书。
+        if info.kind == 20 {
+            entities.book_by_spell.entry(info.shape).or_insert(info.id);
+        }
         entities.items.insert(info.id, info);
     }
 
@@ -1630,6 +1685,138 @@ pub fn map_file_path(root: &Path, file: &str) -> PathBuf {
     root.join("Maps").join(format!("{file}.map"))
 }
 
+/// 读取服务端提示文案（C# `Settings.Load` 的 `General/Language` → `Localization\<Language>.json`
+/// → `GameLanguage.LoadServerLanguage`）。中文文案以真实运行目录的 `Localization/Chinese.json`
+/// 的 `Text` 对象为准；文件缺失时返回空表，调用方回退到内置英文键名。
+pub fn load_localization(root: &Path) -> HashMap<String, String> {
+    let language = IniConfig::load(&root.join("Configs").join("Setup.ini")).ok()
+        .map(|config| config.get_or("General", "Language", "Chinese").trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Chinese".to_string());
+    let path = root.join("Localization").join(format!("{language}.json"));
+    let Ok(raw) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&raw);
+    parse_text_map(text.trim_start_matches('\u{feff}'))
+}
+
+/// 解析 C# `TextMap` JSON（`{"Text": {"Key": "文案", ...}, "Enum": {...}}`）里的 `Text` 映射。
+/// 只接受扁平字符串对象，值支持标准 JSON 转义（含 `\uXXXX` 与代理对）。
+pub fn parse_text_map(json: &str) -> HashMap<String, String> {
+    let chars: Vec<char> = json.chars().collect();
+    let mut out = HashMap::new();
+    let Some(key_pos) = json.find("\"Text\"") else {
+        return out;
+    };
+    let mut i = json[..key_pos].chars().count() + "\"Text\"".chars().count();
+    skip_json_ws(&chars, &mut i);
+    if chars.get(i) != Some(&':') {
+        return out;
+    }
+    i += 1;
+    skip_json_ws(&chars, &mut i);
+    if chars.get(i) != Some(&'{') {
+        return out;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(&chars, &mut i);
+        match chars.get(i) {
+            None => break,
+            Some('}') => break,
+            Some(',') => {
+                i += 1;
+                continue;
+            }
+            Some('"') => {}
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+        }
+        let Some(key) = parse_json_string(&chars, &mut i) else {
+            break;
+        };
+        skip_json_ws(&chars, &mut i);
+        if chars.get(i) != Some(&':') {
+            break;
+        }
+        i += 1;
+        skip_json_ws(&chars, &mut i);
+        let Some(value) = parse_json_string(&chars, &mut i) else {
+            break;
+        };
+        out.insert(key, value);
+    }
+    out
+}
+
+fn skip_json_ws(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && chars[*i].is_whitespace() {
+        *i += 1;
+    }
+}
+
+fn parse_json_string(chars: &[char], i: &mut usize) -> Option<String> {
+    while *i < chars.len() && chars[*i] != '"' {
+        *i += 1;
+    }
+    if *i >= chars.len() {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < chars.len() {
+        let c = chars[*i];
+        *i += 1;
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let escape = *chars.get(*i)?;
+                *i += 1;
+                match escape {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hi = read_json_hex4(chars, i)?;
+                        if (0xD800..=0xDBFF).contains(&hi)
+                            && chars.get(*i) == Some(&'\\')
+                            && chars.get(*i + 1) == Some(&'u')
+                        {
+                            *i += 2;
+                            let lo = read_json_hex4(chars, i)?;
+                            let code = 0x10000 + (((hi - 0xD800) as u32) << 10) + (lo.wrapping_sub(0xDC00) as u32);
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        } else {
+                            out.push(char::from_u32(hi as u32).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn read_json_hex4(chars: &[char], i: &mut usize) -> Option<u16> {
+    let mut value = 0u16;
+    for _ in 0..4 {
+        let digit = chars.get(*i)?.to_digit(16)? as u16;
+        value = (value << 4) | digit;
+        *i += 1;
+    }
+    Some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1890,5 +2077,76 @@ mod tests {
         assert_eq!(archer.ai, 57);
         assert_eq!(archer.image, crate::monster::monster_image_from_name("ArcherGuard").unwrap());
         assert_eq!(archer.name, "比奇_弓箭护卫");
+    }
+
+    #[test]
+    fn spell_classes_and_magic_class_rules_match_csharp() {
+        // C# Shared/SpellClasses.cs：五职业分段映射，自定义/地图事件不归属任何职业。
+        assert_eq!(spell_class(1), Some(0));
+        assert_eq!(spell_class(17), Some(0));
+        assert_eq!(spell_class(31), Some(1));
+        assert_eq!(spell_class(55), Some(1));
+        assert_eq!(spell_class(61), Some(2));
+        assert_eq!(spell_class(66), None);
+        assert_eq!(spell_class(86), Some(2));
+        assert_eq!(spell_class(91), Some(3));
+        assert_eq!(spell_class(107), Some(3));
+        assert_eq!(spell_class(121), Some(4));
+        assert_eq!(spell_class(141), Some(4));
+        assert_eq!(spell_class(151), None);
+        assert_eq!(spell_class(200), None);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..").join("Crystal").join("Build").join("Server").join("Release");
+        let entities = load_game_entities(&root).unwrap();
+        // C# Envir.GetBook：按 Items 行序取第一本匹配的书（普通书 973 先于英雄书 1641）。
+        let book = entities.book_for_spell(1).expect("技能 1 应有技能书");
+        assert_eq!(book.id, 973);
+        assert_eq!(book.name, "基本剑术");
+        assert!(!book.is_hero_book());
+        let hero = entities.items.get(&1641).expect("英雄基本剑术");
+        assert!(hero.is_hero_book());
+        assert!(!entities.items.get(&973).unwrap().is_hero_book());
+        // 真实数据：基本剑术需职业=战士、等级 7。
+        assert!(entities.class_can_use_spell(0, 1));
+        assert!(!entities.class_can_use_spell(1, 1));
+        assert!(!entities.class_can_use_spell(2, 1));
+        // 稀有度/真实性抽查：火球术(31) 书为法师专修。
+        let fire = entities.book_for_spell(31).expect("火球术技能书");
+        assert_eq!(fire.name, "火球术");
+        assert!(entities.class_can_use_spell(1, 31));
+        assert!(!entities.class_can_use_spell(0, 31));
+        // 无书 + 枚举映射兜底；自定义技能（151）无书且不属任何职业 → 保留。
+        assert!(class_can_use_spell(2, 151, None));
+        assert!(class_can_use_spell(1, 36, None));
+        assert!(!class_can_use_spell(0, 36, None));
+        // 书的存在职业位掩码为 0（数据不可信）时保留。
+        let mut invalid = entities.book_for_spell(31).unwrap().clone();
+        invalid.required_class = 100; // 100 + 0 = 0 位掩码
+        assert!(class_can_use_spell(0, 31, Some(&invalid)));
+    }
+
+    #[test]
+    fn server_localization_loads_real_chinese_text_map() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..").join("Crystal").join("Build").join("Server").join("Release");
+        let text = load_localization(&root);
+        assert!(text.len() > 500, "Chinese.json 应读到完整提示文案，实际 {}", text.len());
+        assert_eq!(text.get("LowLevel").map(String::as_str), Some("你的等级不足。"));
+        assert_eq!(text.get("WarriorsCannotUseItem").map(String::as_str), Some("战士不能使用该物品。"));
+        assert_eq!(text.get("WizardsCannotUseItem").map(String::as_str), Some("法师不能使用该物品。"));
+        assert_eq!(text.get("TaoistsCannotUseItem").map(String::as_str), Some("道士不能使用该物品。"));
+        assert_eq!(text.get("AssassinsCannotUseItem").map(String::as_str), Some("刺客无法使用该物品。"));
+        assert_eq!(text.get("ArchersCannotUseItem").map(String::as_str), Some("弓箭手无法使用该物品。"));
+        assert_eq!(text.get("NotFemale").map(String::as_str), Some("你不是女性角色。"));
+        assert_eq!(text.get("YouNotEnoughAC").map(String::as_str), Some("你的物理防御不足。"));
+        assert_eq!(text.get("YouNoBaseSC").map(String::as_str), Some("你的基础道术攻击不足。"));
+        // 转义与代理对解析。
+        let parsed = parse_text_map(r#"{"Text":{"A":"x\"y\\z\n","B":"\u4f60\u597d","C":"\ud83d\ude00"},"Enum":{}}"#);
+        assert_eq!(parsed.get("A").map(String::as_str), Some("x\"y\\z\n"));
+        assert_eq!(parsed.get("B").map(String::as_str), Some("你好"));
+        assert_eq!(parsed.get("C").map(String::as_str), Some("😀"));
+        // 缺失目录时返回空表，不 panic。
+        assert!(load_localization(Path::new("Z:/definitely-not-exists")).is_empty());
     }
 }

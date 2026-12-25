@@ -247,6 +247,18 @@ fn find_item_index(guard: &RuntimeState, name: &str) -> Option<i32> {
     })
 }
 
+/// C# `Enum.TryParse<MirClass>(param, true)` 后只接受 5 个有效职业（`NPCSegment.cs:3926`）。
+fn parse_mir_class(name: &str) -> Option<u8> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "warrior" | "0" => Some(0),
+        "wizard" | "1" => Some(1),
+        "taoist" | "2" => Some(2),
+        "assassin" | "3" => Some(3),
+        "archer" | "4" => Some(4),
+        _ => None,
+    }
+}
+
 /// 清空全部面板/获得新技能/升级时，按 C# 的 `<$USERNAME>`、GIVESKILL 语义处理。
 fn apply_actions(
     guard: &mut RuntimeState,
@@ -366,58 +378,71 @@ fn apply_actions(
                 lines.push(message.clone());
             }
             ScriptAction::GiveSkill { name, level } => {
+                // C# NPCSegment.cs:3977：技能名解析不到、已学会、技能表无定义都直接跳过（不升级已有技能）；
+                // 新技能 `Key = 0`、`Level = min(3, 脚本等级)`，只下发 S.NewMagic。
                 let Some(spell) = rustcrystal_common::data::resolve_spell_name(
                     name, &guard.entities.magics,
                 ) else {
-                    lines.push(format!("未知技能「{name}」"));
                     continue;
                 };
-                let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
-                let key = guard.entities.magics.get(&spell).map(|_| ()).is_some();
-                if !key { continue; }
-                let change = {
-                    let Some(character) = character_mut(guard, session_id) else { continue };
-                    if let Some(existing) = character.magics.iter_mut().find(|m| m.spell == spell) {
-                        if (*level).min(3) > existing.level {
-                            existing.level = (*level).min(3);
-                            existing.experience = 0;
-                            Some((existing.clone(), false, true))
-                        } else {
-                            None
-                        }
-                    } else {
-                        let mut slot = 0u8;
-                        for candidate in 1..=24u8 {
-                            if !character.magics.iter().any(|m| m.key == candidate) {
-                                slot = candidate;
-                                break;
-                            }
-                        }
-                        let magic = CharacterMagic {
-                            spell,
-                            level: (*level).min(3),
-                            experience: 0,
-                            key: slot,
-                        };
-                        character.magics.push(magic.clone());
-                        Some((magic, true, true))
-                    }
+                if !guard.entities.magics.contains_key(&spell) { continue; }
+                let already = character_mut(guard, session_id)
+                    .map(|c| c.magics.iter().any(|m| m.spell == spell))
+                    .unwrap_or(true);
+                if already { continue; }
+                let magic = CharacterMagic {
+                    spell,
+                    level: (*level).min(3),
+                    experience: 0,
+                    key: 0,
                 };
-                if let Some((magic, is_new, _changed)) = change {
-                    if is_new {
-                        to_session.push(ServerMessage::NewMagic(items::magic_view(guard, &magic)));
-                        let name = guard.entities.magics.get(&spell)
-                            .map(|m| m.name.clone()).unwrap_or_else(|| format!("技能#{spell}"));
-                        lines.push(format!("学会了新技能：{name}"));
-                    } else {
-                        to_session.push(ServerMessage::MagicLeveled {
-                            object_id,
-                            spell: magic.spell,
-                            level: magic.level,
-                            experience: magic.experience,
-                        });
-                    }
+                let Some(character) = character_mut(guard, session_id) else { continue };
+                character.magics.push(magic.clone());
+                to_session.push(ServerMessage::NewMagic(items::magic_view(guard, &magic)));
+            }
+            ScriptAction::RemoveSkill { name } => {
+                // C# NPCSegment.cs:3994：从后往前删掉所有匹配技能，每删一个按原下标下发 S.RemoveMagic。
+                let Some(spell) = rustcrystal_common::data::resolve_spell_name(
+                    name, &guard.entities.magics,
+                ) else {
+                    continue;
+                };
+                let Some(character) = character_mut(guard, session_id) else { continue };
+                for i in (0..character.magics.len()).rev() {
+                    if character.magics[i].spell != spell { continue; }
+                    character.magics.remove(i);
+                    to_session.push(ServerMessage::RemoveMagic { place_id: i as i32 });
                 }
+            }
+            ScriptAction::ChangeClass { class_name } => {
+                // C# NPCSegment.cs:3926：接受 Warrior/Wizard/Taoist/Assassin/Archer（含数字 0..4），
+                // 改职业后删掉新职业用不了的技能并逐个补发 S.RemoveMagic，再重算属性、压低超限 HP/MP。
+                let Some(class_id) = parse_mir_class(class_name) else { continue };
+                let entities = guard.entities.clone();
+                let snapshot = {
+                    let Some(character) = character_mut(guard, session_id) else { continue };
+                    character.class_id = class_id;
+                    for i in (0..character.magics.len()).rev() {
+                        let spell = character.magics[i].spell;
+                        if entities.class_can_use_spell(class_id, spell) { continue; }
+                        character.magics.remove(i);
+                        to_session.push(ServerMessage::RemoveMagic { place_id: i as i32 });
+                    }
+                    character.clone()
+                };
+                let derived = guard.derived_stats(&snapshot);
+                let (hp, mp) = (snapshot.hp.min(derived.max_hp), snapshot.mp.min(derived.max_mp));
+                if hp != snapshot.hp || mp != snapshot.mp {
+                    if let Some(character) = character_mut(guard, session_id) {
+                        character.hp = hp;
+                        character.mp = mp;
+                    }
+                    to_session.push(ServerMessage::HealthChanged { hp, mp });
+                }
+                let stats_source = character_mut(guard, session_id)
+                    .map(|c| c.clone())
+                    .unwrap_or(snapshot);
+                to_session.push(ServerMessage::CharacterStats(items::stats_message(guard, &stats_source)));
             }
         }
     }
@@ -690,5 +715,149 @@ fn deliver(state: &SharedState, session_id: u64, messages: Vec<ServerMessage>) {
         if let Some(session) = guard.sessions.get(&session_id) {
             for message in messages { let _ = session.tx.send(message.encode()); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Account, Session, Stage};
+    use std::sync::{Arc, Mutex};
+
+    fn state_with_character(class_id: u8, magics: Vec<CharacterMagic>) -> Arc<Mutex<RuntimeState>> {
+        let root = std::path::Path::new("F:/code/Mir2/Crystal/Build/Server/Release");
+        let mut state = RuntimeState::new(
+            root,
+            std::path::PathBuf::from("nonexistent-skill-accounts.txt"),
+            false,
+        );
+        state.accounts.insert("a".into(), Account {
+            password_hash: 0,
+            characters: vec![Character {
+                index: 1, name: "技能测试".into(), gender: 0, class_id, level: 1,
+                x: 0, y: 0, direction: 0, map: "0".into(), hp: 9999, mp: 9999, exp: 0, gold: 0,
+                pk_points: 0, a_mode: 0, p_mode: 0, dead: false, brown_until_ms: 0,
+                pk_point_at_ms: 0, last_hitter: 0, last_hit_at_ms: 0,
+                bind_map: "0".into(), bind_x: 0, bind_y: 0,
+                inventory: crate::state::empty_bag(), equipment: vec![None; 14],
+                magics, buffs: vec![], lover_index: 0, lover_date: 0,
+                mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+            }],
+            friends: vec![], mails: vec![],
+        });
+        state.sessions.insert(1, Session {
+            id: 1, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+            account: Some("a".into()), char_index: Some(1), object_id: 7,
+            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
+            world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
+            visible: std::collections::HashSet::new(), world_ready: true,
+            allow_trade: true, trade_invite: None, trade_partner: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            unlock_curse: false, tx: std::sync::mpsc::channel().0,
+        });
+        Arc::new(Mutex::new(state))
+    }
+
+    fn run_actions(state: &Arc<Mutex<RuntimeState>>, actions: &[ScriptAction]) -> Vec<ServerMessage> {
+        let mut guard = state.lock().unwrap();
+        let script = NpcScript::default();
+        let mut to_session = Vec::new();
+        let mut teleport = None;
+        let mut goto = None;
+        let mut lines = Vec::new();
+        apply_actions(
+            &mut guard, state, 1, 0, "测试NPC", &script, actions,
+            &mut to_session, &mut teleport, &mut goto, &mut lines,
+        );
+        to_session
+    }
+
+    fn character(state: &Arc<Mutex<RuntimeState>>) -> Character {
+        state.lock().unwrap().accounts.get("a").unwrap()
+            .characters.iter().find(|c| c.index == 1).unwrap().clone()
+    }
+
+    #[test]
+    fn giveskill_skips_known_spells_and_uses_zero_key_like_csharp() {
+        let state = state_with_character(0, vec![]);
+        // C# NPCSegment.cs:3977：新技能 Level = min(3, 等级)、Key = 0，只发 S.NewMagic。
+        let msgs = run_actions(&state, &[ScriptAction::GiveSkill { name: "Fencing".into(), level: 3 }]);
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            ServerMessage::NewMagic(m) => {
+                assert_eq!(m.spell, 1);
+                assert_eq!(m.level, 3);
+                assert_eq!(m.key, 0);
+                assert_eq!(m.name, "基本剑术");
+            }
+            other => panic!("期望 NewMagic，收到 {other:?}"),
+        }
+        assert_eq!(character(&state).magics.len(), 1);
+        // 已学会时直接跳过：既不下发 MagicLeveled，也不改等级（C# `Any(e => e.Spell == skill) → break`）。
+        let msgs = run_actions(&state, &[ScriptAction::GiveSkill { name: "Fencing".into(), level: 1 }]);
+        assert!(msgs.is_empty(), "已学会不应再发包：{msgs:?}");
+        let c = character(&state);
+        assert_eq!(c.magics.len(), 1);
+        assert_eq!(c.magics[0].level, 3, "已学会不应被脚本改等级");
+        // 中文技能名按数据库名解析（C# Envir.TryGetSpell 同样支持）。
+        let msgs = run_actions(&state, &[ScriptAction::GiveSkill { name: "火球术".into(), level: 9 }]);
+        assert!(matches!(&msgs[0], ServerMessage::NewMagic(m) if m.spell == 31 && m.level == 3 && m.key == 0));
+        // 未知技能名无效果。
+        assert!(run_actions(&state, &[ScriptAction::GiveSkill { name: "NoSuchSpell".into(), level: 3 }]).is_empty());
+        assert_eq!(character(&state).magics.len(), 2);
+    }
+
+    #[test]
+    fn removeskill_removes_all_matches_back_to_front_with_place_ids() {
+        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key };
+        let state = state_with_character(0, vec![magic(1, 1), magic(31, 2), magic(1, 3)]);
+        // C# NPCSegment.cs:3994：从后往前删掉所有匹配项，逐个按删除前下标下发 S.RemoveMagic。
+        let msgs = run_actions(&state, &[ScriptAction::RemoveSkill { name: "Fencing".into() }]);
+        let place_ids: Vec<i32> = msgs.iter().filter_map(|m| match m {
+            ServerMessage::RemoveMagic { place_id } => Some(*place_id),
+            _ => None,
+        }).collect();
+        assert_eq!(place_ids, vec![2, 0]);
+        assert_eq!(msgs.len(), 2, "RemoveSkill 只下发 RemoveMagic：{msgs:?}");
+        let c = character(&state);
+        assert_eq!(c.magics.len(), 1);
+        assert_eq!(c.magics[0].spell, 31);
+        // 没有该技能时不发包。
+        assert!(run_actions(&state, &[ScriptAction::RemoveSkill { name: "Fencing".into() }]).is_empty());
+    }
+
+    #[test]
+    fn changeclass_removes_invalid_magics_recalculates_and_clamps_hp_mp() {
+        let magic = |spell: u8, key: u8| CharacterMagic { spell, level: 1, experience: 0, key };
+        // 战士：基本剑术(1，战士书) + 火球术(31，法师书)。
+        let state = state_with_character(0, vec![magic(1, 1), magic(31, 2)]);
+        let msgs = run_actions(&state, &[ScriptAction::ChangeClass { class_name: "Wizard".into() }]);
+        // 改职业：只保留法师能用的火球术（C# MagicClassRules.CanUse 以技能书「需要职业」为准），
+        // 删掉基本剑术并按原下标补发 S.RemoveMagic，随后压低超限 HP/MP 并刷新属性。
+        assert!(matches!(msgs[0], ServerMessage::RemoveMagic { place_id: 0 }));
+        let c = character(&state);
+        assert_eq!(c.class_id, 1);
+        assert_eq!(c.magics.len(), 1);
+        assert_eq!(c.magics[0].spell, 31);
+        let guard = state.lock().unwrap();
+        let derived = guard.derived_stats(&c);
+        assert!(c.hp <= derived.max_hp, "HP 应压回新职业上限：{} > {}", c.hp, derived.max_hp);
+        assert!(c.mp <= derived.max_mp);
+        assert!(matches!(msgs[1], ServerMessage::HealthChanged { hp, .. } if hp == c.hp));
+        assert!(matches!(msgs.last(), Some(ServerMessage::CharacterStats(_))));
+        drop(guard);
+        // 非法职业名：一个字段都不改（C# Enum.TryParse 失败 / 不在 5 个职业内直接 return）。
+        let before = character(&state);
+        let msgs = run_actions(&state, &[ScriptAction::ChangeClass { class_name: "Bogus".into() }]);
+        assert!(msgs.is_empty());
+        assert_eq!(character(&state).class_id, before.class_id);
+        // 数字写法（C# Enum.TryParse 接受 "2" → Taoist）：道士保留技能书属道士的治愈术(61)。
+        let state = state_with_character(0, vec![magic(1, 1), magic(61, 2)]);
+        let msgs = run_actions(&state, &[ScriptAction::ChangeClass { class_name: "2".into() }]);
+        assert!(matches!(msgs[0], ServerMessage::RemoveMagic { place_id: 0 }));
+        let c = character(&state);
+        assert_eq!(c.class_id, 2);
+        assert_eq!(c.magics.iter().map(|m| m.spell).collect::<Vec<_>>(), vec![61]);
     }
 }

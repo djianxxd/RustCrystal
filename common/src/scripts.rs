@@ -63,6 +63,10 @@ pub enum ScriptAction {
     LocalMessage(String),
     /// 学习技能（原版 `GIVESKILL <技能名> <等级>`）。
     GiveSkill { name: String, level: u8 },
+    /// 遗忘技能（原版 `REMOVESKILL <技能名>`，`Server/MirObjects/NPC/NPCSegment.cs:3994`）。
+    RemoveSkill { name: String },
+    /// 改职业并清理新职业用不了的技能（原版 `CHANGECLASS <职业>`，`NPCSegment.cs:3926`）。
+    ChangeClass { class_name: String },
     Break,
 }
 
@@ -450,19 +454,21 @@ fn parse_action(line: &str) -> Option<ScriptAction> {
             if message.is_empty() { None } else { Some(ScriptAction::LocalMessage(message)) }
         }
         "GIVESKILL" => {
-            let rest = line[command.len()..].trim();
-            let mut words: Vec<&str> = rest.split_whitespace().collect();
-            if words.is_empty() { return None; }
-            // 末尾是数字时作为技能等级，技能名可含空格（如 Half Moon 3）。
-            let mut level = 1u8;
-            if words.len() >= 2 {
-                if let Ok(v) = words[words.len() - 1].parse::<u8>() {
-                    level = v.clamp(1, 3);
-                    words.pop();
-                }
-            }
-            let name = words.join(" ");
-            if name.is_empty() { None } else { Some(ScriptAction::GiveSkill { name, level }) }
+            // C# NPCSegment.cs:815：`GIVESKILL <技能名> <等级>`，技能名只有一个词、等级取第 3 段；
+            // 少于 3 段直接忽略。等级解析失败按 0，超过 3 按 3。
+            let name = parts.next()?.to_string();
+            let level = parts.next()?.parse::<u8>().map(|v| v.min(3)).unwrap_or(0);
+            Some(ScriptAction::GiveSkill { name, level })
+        }
+        "REMOVESKILL" => {
+            // C# NPCSegment.cs:822：`REMOVESKILL <技能名>`。
+            let name = parts.next()?.to_string();
+            Some(ScriptAction::RemoveSkill { name })
+        }
+        "CHANGECLASS" => {
+            // C# NPCSegment.cs:776：`CHANGECLASS <职业>`。
+            let class_name = parts.next()?.to_string();
+            Some(ScriptAction::ChangeClass { class_name })
         }
         "BREAK" => Some(ScriptAction::Break),
         _ => None,
@@ -519,5 +525,35 @@ GOTO @gold
         assert!(teleport.page("@safezone").is_some());
         assert!(teleport.page("@go_safebichon_city").unwrap().segments.iter()
             .any(|s| s.acts.iter().any(|a| matches!(a, ScriptAction::Move { map, x: 328, y: 264, .. } if map == "0"))));
+    }
+
+    #[test]
+    fn parses_skill_and_class_actions_like_csharp_npc_segment() {
+        // C# NPCSegment.cs:776 / 815 / 822：GIVESKILL 取第 2 段技能名与第 3 段等级，少于 3 段忽略；
+        // `GIVESKILL Half Moon 3` 在 C# 里技能名是 "Half"、等级段是 "Moon"（解析失败按 0），
+        // 不会把 "Half Moon" 拼成技能名。
+        assert!(matches!(
+            parse_action("GIVESKILL Fencing 3"),
+            Some(ScriptAction::GiveSkill { name, level: 3 }) if name == "Fencing"
+        ));
+        assert!(matches!(
+            parse_action("GIVESKILL Fencing 9"),
+            Some(ScriptAction::GiveSkill { name, level: 3 }) if name == "Fencing"
+        ));
+        assert!(matches!(
+            parse_action("GIVESKILL Half Moon 3"),
+            Some(ScriptAction::GiveSkill { name, level: 0 }) if name == "Half"
+        ));
+        assert!(parse_action("GIVESKILL Fencing").is_none());
+        assert!(matches!(
+            parse_action("REMOVESKILL Fencing"),
+            Some(ScriptAction::RemoveSkill { name }) if name == "Fencing"
+        ));
+        assert!(parse_action("REMOVESKILL").is_none());
+        assert!(matches!(
+            parse_action("CHANGECLASS Wizard"),
+            Some(ScriptAction::ChangeClass { class_name }) if class_name == "Wizard"
+        ));
+        assert!(parse_action("CHANGECLASS").is_none());
     }
 }

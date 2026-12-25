@@ -185,6 +185,8 @@ pub mod ids {
         pub const OBJECT_ITEM: i16 = 64;
         pub const GAINED_ITEM: i16 = 66;
         pub const DELETE_ITEM: i16 = 79;
+        /// C# `S.UseItem`（包号 52）：物品使用结果。
+        pub const USE_ITEM: i16 = 52;
         pub const NEW_MAGIC: i16 = 117;
         pub const MAGIC: i16 = 120;
         pub const MAGIC_CAST: i16 = 122;
@@ -1570,6 +1572,9 @@ pub enum ServerMessage {
     },
     GainedItem(UserItemView),
     DeleteItem { unique_id: u64, count: u16 },
+    /// C# `S.UseItem`（包号 52）：UniqueID(u64) + Success(bool) + Grid(u8)。
+    /// 成功时客户端自行把对应格数量减 1（`Count>1`）或清空，服务端不再另发 `DeleteItem`。
+    UseItem { unique_id: u64, success: bool, grid: u8 },
     // ---- 物品格操作（字段与 C# 同名包一致）----
     MoveItem { grid: u8, from: i32, to: i32, success: bool },
     MergeItem { grid_from: u8, grid_to: u8, id_from: u64, id_to: u64, success: bool },
@@ -1577,6 +1582,8 @@ pub enum ServerMessage {
     SplitItem1 { grid: u8, unique_id: u64, count: u16, success: bool },
     InventoryRefresh { items: Vec<Option<UserItemView>> },
     NewMagic(ClientMagicView),
+    /// C# `S.RemoveMagic`（包号 118）：PlaceId(i32)，按技能栏下标移除一个技能。
+    RemoveMagic { place_id: i32 },
     /// C# `S.EquipItem`（包号 38）：Grid(u8) + UniqueID(u64) + To(i32) + Success(bool)。
     EquipItem { grid: u8, unique_id: u64, to: i32, success: bool },
     /// C# `S.RemoveItem`（包号 40）：Grid(u8) + UniqueID(u64) + To(i32) + Success(bool)。
@@ -2384,7 +2391,13 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             unique_id: r.u64()?,
             count: r.u16()?,
         },
+        ids::s::USE_ITEM => ServerMessage::UseItem {
+            unique_id: r.u64()?,
+            success: r.bool()?,
+            grid: r.u8()?,
+        },
         ids::s::NEW_MAGIC => ServerMessage::NewMagic(ClientMagicView::decode(&mut r)?),
+        ids::s::REMOVE_MAGIC => ServerMessage::RemoveMagic { place_id: r.i32()? },
         ids::s::EQUIP_ITEM => ServerMessage::EquipItem {
             grid: r.u8()?,
             unique_id: r.u64()?,
@@ -3036,8 +3049,20 @@ impl ServerMessage {
                 w.u16(*count);
                 framed(ids::s::DELETE_ITEM, w.into_inner())
             }
+            ServerMessage::UseItem { unique_id, success, grid } => {
+                let mut w = PacketWriter::new();
+                w.u64(*unique_id);
+                w.bool(*success);
+                w.u8(*grid);
+                framed(ids::s::USE_ITEM, w.into_inner())
+            }
             ServerMessage::NewMagic(magic) => {
                 framed(ids::s::NEW_MAGIC, magic.encode())
+            }
+            ServerMessage::RemoveMagic { place_id } => {
+                let mut w = PacketWriter::new();
+                w.i32(*place_id);
+                framed(ids::s::REMOVE_MAGIC, w.into_inner())
             }
             ServerMessage::EquipItem { grid, unique_id, to, success } => {
                 let mut w = PacketWriter::new();
@@ -4772,5 +4797,39 @@ mod tests {
         assert!(matches!(sdec[4], ServerMessage::ObjectColourChanged { object_id: 77, name_colour: 0xFF8B_4513 }));
         assert!(matches!(sdec[5], ServerMessage::Revived));
         assert!(matches!(sdec[6], ServerMessage::ObjectRevived { object_id: 77, effect: true }));
+    }
+
+    #[test]
+    fn use_item_and_remove_magic_packets_match_csharp_layout() {
+        // C# Shared/ServerPackets.cs:1662 (UseItem) / 3391 (RemoveMagic)
+        // C# Shared/Enums.cs: ServerPacketIds 52 / 118
+        let uid = 0x1122_3344_5566_7788u64;
+        let mut buf = Vec::new();
+        buf.extend(ServerMessage::UseItem { unique_id: uid, success: true, grid: 1 }.encode());
+        buf.extend(ServerMessage::UseItem { unique_id: uid, success: false, grid: 1 }.encode());
+        buf.extend(ServerMessage::RemoveMagic { place_id: 3 }.encode());
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), vec![52, 52, 118]);
+        let mut expected_ok = uid.to_le_bytes().to_vec();
+        expected_ok.push(1);
+        expected_ok.push(1);
+        assert_eq!(frames[0].1, expected_ok);
+        let mut expected_fail = uid.to_le_bytes().to_vec();
+        expected_fail.push(0);
+        expected_fail.push(1);
+        assert_eq!(frames[1].1, expected_fail);
+        assert_eq!(frames[2].1, 3i32.to_le_bytes());
+        assert!(matches!(
+            decode_server(52, &frames[0].1).unwrap(),
+            Some(ServerMessage::UseItem { unique_id, success: true, grid: 1 }) if unique_id == uid
+        ));
+        assert!(matches!(
+            decode_server(52, &frames[1].1).unwrap(),
+            Some(ServerMessage::UseItem { unique_id, success: false, grid: 1 }) if unique_id == uid
+        ));
+        assert!(matches!(
+            decode_server(118, &frames[2].1).unwrap(),
+            Some(ServerMessage::RemoveMagic { place_id: 3 })
+        ));
     }
 }

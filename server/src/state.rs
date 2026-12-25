@@ -831,6 +831,8 @@ pub struct RuntimeState {
     pub time_ms: u64,
     /// PK / 死亡掉落 / 红名监狱配置（C# `Setup.ini`）。
     pub pk_config: PkConfig,
+    /// 服务端提示文案（`Localization/<Language>.json` 的 `Text`，对应 C# `GameLanguage.ServerTextMap`）。
+    pub localization: HashMap<String, String>,
 }
 
 impl RuntimeState {
@@ -880,7 +882,14 @@ impl RuntimeState {
             maps: Vec::new(),
             time_ms: 0,
             pk_config: PkConfig::load(root),
+            localization: rustcrystal_common::data::load_localization(root),
         }
+    }
+
+    /// 取服务端提示文案（C# `GameLanguage.ServerTextMap.GetLocalization`）：优先用
+    /// `Localization/<Language>.json` 的真实中文文案，缺失时回退为键名。
+    pub fn text(&self, key: &str) -> String {
+        self.localization.get(key).cloned().unwrap_or_else(|| key.to_string())
     }
 
     /// 读取 `Configs/ExpList.ini` 的 `[Exp] Level1..Level500`，缺失时沿用上一级数值

@@ -39,6 +39,7 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 98 | `MapChanged` | Rust 扩展：地图信息 + 坐标/朝向，换图时下发 |
 | — | `UserInformation` / `UserLocation` | 角色属性与位置 |
 | 32 / 66 / 79 | `NewItemInfo` / `GainedItem` / `DeleteItem` | 物品定义、获得、删除 |
+| 52 | `UseItem` | 物品使用结果（UniqueID + Success + Grid；成功时客户端自行把该格数量 -1 或清空，服务端不另发 `DeleteItem`） |
 | 24 | `ObjectPlayer` | 玩家对象（含外观字段：性别/发型/武器/武器发光/衣服/翅膀及 C# 完整字段布局） |
 | 38 / 40 / 148 | `EquipItem` / `RemoveItem` / `RefreshItem` | 穿戴/卸下结果（Grid + UniqueID + To + Success）与单个物品实例刷新（鉴定/绑定/诅咒） |
 | 56 | `PlayerUpdate` | Rust 扩展：玩家外观变化（object_id、武器/武器发光/衣服/翅膀） |
@@ -48,7 +49,7 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | 72 / 73 / 74 / 75 | `ObjectAttack` / `Struck` / `ObjectStruck` / `DamageIndicator` | 攻击与受击表现 |
 | 77 / 80 / 81 / 85 | `HealthChanged` / `Death` / `ObjectDied` / `GainExperience` | 血量、死亡、经验 |
 | 93 | `NPCResponse` | Rust 扩展为 `lines: Vec<String>`，承载脚本文本与按钮 |
-| 117 | `NewMagic` | 学会技能 |
+| 117 / 118 | `NewMagic` / `RemoveMagic` | 学会技能（完整 `ClientMagic`）/ 按技能栏下标移除技能（PlaceId，改职业与 `REMOVESKILL` 清理时补发） |
 | 122 / 123 | `MagicCast` / `ObjectMagic` | 技能释放特效 |
 | 124 | `CharacterStats` | Rust 扩展：装备汇总属性、幸运、暴击、吸血、金币 |
 | 125 / 126 | `GainGold` / `ObjectGold` | Rust 扩展：金币变动与地面金币堆 |
@@ -68,4 +69,4 @@ NPC 脚本文本中的 `<文字/@KEY>` 由客户端解析为按钮，点击后�
 
 ## 测试覆盖
 
-`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`trade_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，`trade_flow_end_to_end` 用两个真实 TCP 连接验证交易全链路（邀请/接受/放入取出/金币/双锁交换/取消归还/灭对拒绝/`@allowtrade`/背包满邮件退回），客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。
+`server_packets_roundtrip`、`client_packets_roundtrip`、`combat_packets_roundtrip`、`item_and_magic_packets_roundtrip`、`use_item_and_remove_magic_packets_match_csharp_layout`、`trade_packets_roundtrip`、`special_effect_packets_roundtrip`、`map_changed_roundtrip`、`play_sound_packet_roundtrip`、`game_data_packets_roundtrip` 等测试通过 encode → decode 回环验证字段顺序与边界值。服务端 `request_game_data_sends_database_monsters_items_and_map_spawns` 用真实 GameData.db 验证下发数量与刷怪点归属，`trade_flow_end_to_end` 用两个真实 TCP 连接验证交易全链路（邀请/接受/放入取出/金币/双锁交换/取消归还/灭对拒绝/`@allowtrade`/背包满邮件退回），客户端 `client_loads_server_game_data_into_local_tables` 验证批次合并与刷新语义。

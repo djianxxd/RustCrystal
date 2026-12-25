@@ -569,66 +569,143 @@ pub fn pick_up(
     }
 }
 
-/// 使用背包物品：消耗品回复 HP/MP，其他物品仅提示。
+/// C# `HumanObject.CanUseItem`（`Server/MirObjects/HumanObject.cs:1051`）：依次校验性别、职业与
+/// `RequiredType/RequiredAmount`（等级/攻防上下限等）；返回失败提示对应的 `Localization` 键。
+fn can_use_item_block(
+    guard: &RuntimeState,
+    character: &Character,
+    info: &rustcrystal_common::data::ItemInfo,
+) -> Option<&'static str> {
+    if !info.gender_allowed(character.gender) {
+        // C#：男角色不满足 `RequiredGender.Male` → NotFemale；女角色 → NotMale。
+        return Some(if character.gender == 0 { "NotFemale" } else { "NotMale" });
+    }
+    if !info.class_allowed(character.class_id) {
+        return Some(match character.class_id {
+            0 => "WarriorsCannotUseItem",
+            1 => "WizardsCannotUseItem",
+            2 => "TaoistsCannotUseItem",
+            3 => "AssassinsCannotUseItem",
+            4 => "ArchersCannotUseItem",
+            _ => "WarriorsCannotUseItem",
+        });
+    }
+    let d = guard.derived_stats(character);
+    let need = info.required_level;
+    let level = character.level as i32;
+    let key = match info.required_type {
+        0 if level < need => "LowLevel",
+        1 if d.max_ac < need => "YouNotEnoughAC",
+        2 if d.max_mac < need => "YouNotEnoughMAC",
+        3 if d.max_dc < need => "LowDC",
+        4 if d.max_mc < need => "LowMC",
+        5 if d.max_sc < need => "LowSC",
+        6 if level > need => "YouExceededMaxLevel",
+        7 if d.min_ac < need => "YouNoBaseAC",
+        8 if d.min_mac < need => "YouNoBaseMAC",
+        9 if d.min_dc < need => "YouNoBaseDC",
+        10 if d.min_mc < need => "YouNoBaseMC",
+        11 if d.min_sc < need => "YouNoBaseSC",
+        _ => return None,
+    };
+    Some(key)
+}
+
+/// 使用背包物品（C# `PlayerObject.UseItem`，`Server/MirObjects/PlayerObject.cs:6589`）：
+/// 物品存在 → 英雄专用技能书 → `CanUseItem` → 死亡 → 按 `ItemType` 分发；
+/// 失败统一回 `S.UseItem { UniqueID, Success = false, Grid = Inventory }`。
+/// 技能书：`Item.Shape` 为技能编号，加入技能表（不查重，与 C# 一致）并下发 `S.NewMagic`，消耗 1 本后回成功。
 pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
     let mut to_session: Vec<ServerMessage> = Vec::new();
     {
         let mut guard = state.lock().unwrap();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         let (account, index) = (session.account.clone(), session.char_index);
+        // C# `MirGridType.Inventory`。
+        let grid = 1u8;
+        let fail = || ServerMessage::UseItem { unique_id, success: false, grid };
         // 先用不可变借用取出物品与模板，再获取角色的可变借用。
-        let (pos, item) = {
-            let Some(c) = account.as_ref()
+        let found = {
+            let c = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
-                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-            else { return };
-            let Some(pos) = bag_position_by_uid(&c.inventory, unique_id) else { return };
-            (pos, c.inventory[pos].clone().unwrap())
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index));
+            c.and_then(|c| {
+                bag_position_by_uid(&c.inventory, unique_id)
+                    .map(|pos| (pos, c.inventory[pos].clone().unwrap(), c.clone()))
+            })
         };
-        let Some(info) = guard.entities.items.get(&item.item_index).cloned() else { return };
-        // 技能书（C# `ItemType.Book`）：`Item.Shape` 为技能编号，双击学习并消耗一本。
+        let Some((pos, item, character)) = found else {
+            to_session.push(fail());
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        };
+        let Some(info) = guard.entities.items.get(&item.item_index).cloned() else {
+            to_session.push(fail());
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        };
+        // C# PlayerObject.cs:6612：英雄专用技能书放在 `CanUseItem` 之前，玩家双击只提示、不消耗、不学。
+        if info.is_hero_book() {
+            to_session.push(ServerMessage::Chat {
+                message: "这是英雄技能书，只能由英雄学习。".into(),
+                chat_type: 3, // ChatType.Hint
+            });
+            to_session.push(fail());
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        }
+        // C# PlayerObject.cs:6619：CanUseItem 性别/职业/需要条件校验，失败提示走 ChatType.System。
+        if let Some(key) = can_use_item_block(&guard, &character, &info) {
+            to_session.push(ServerMessage::Chat {
+                message: guard.text(key),
+                chat_type: 2, // ChatType.System
+            });
+            to_session.push(fail());
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        }
+        // C# PlayerObject.cs:6624：死亡状态不能用物品，复活卷轴（Scroll.Shape == 6）除外。
+        if character.dead && !(info.kind == 17 && info.shape == 6) {
+            to_session.push(fail());
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        }
+        // 技能书（C# `ItemType.Book = 20`）：`Item.Shape` 为技能编号，双击学习并消耗一本。
         if info.kind == 20 {
             let spell = info.shape as u8;
-            let Some(magic_info) = guard.entities.magics.get(&spell).cloned() else {
-                to_session.push(ServerMessage::Chat { message: "技能书数据缺失".into(), chat_type: 1 });
+            // C# PlayerObject.cs:6897：`new UserMagic((Spell)Shape)` 后 `magic.Info == null` 直接回失败。
+            if !guard.entities.magics.contains_key(&spell) {
+                to_session.push(fail());
                 drop(guard);
                 deliver(&state, session_id, to_session);
                 return;
-            };
-            enum BookResult { Learned(CharacterMagic, Character), Already }
-            let result = {
+            }
+            let magic = CharacterMagic { spell, level: 0, experience: 0, key: 0 };
+            let snapshot = {
                 let Some(character) = account.as_ref()
                     .and_then(|name| guard.accounts.get_mut(name))
                     .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
                 else {
+                    to_session.push(fail());
                     drop(guard);
+                    deliver(&state, session_id, to_session);
                     return;
                 };
-                if character.magics.iter().any(|m| m.spell == spell) {
-                    BookResult::Already
-                } else {
-                    let magic = CharacterMagic { spell, level: 0, experience: 0, key: 0 };
-                    character.magics.push(magic.clone());
-                    bag_consume_one(&mut character.inventory, pos);
-                    BookResult::Learned(magic, character.clone())
-                }
+                // C# PlayerObject.cs:6903：`Info.Magics.Add(magic); SendMagicInfo(magic); RefreshStats();`
+                // 不检查是否已学会（C# 真值源如此），随后统一消耗 1 本并回成功。
+                character.magics.push(magic.clone());
+                bag_consume_one(&mut character.inventory, pos);
+                character.clone()
             };
-            match result {
-                BookResult::Already => {
-                    to_session.push(ServerMessage::Chat {
-                        message: format!("已经学会 {}，无需重复学习", magic_info.name), chat_type: 1,
-                    });
-                }
-                BookResult::Learned(magic, snapshot) => {
-                    to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-                    to_session.push(ServerMessage::NewMagic(magic_view(&guard, &magic)));
-                    to_session.push(ServerMessage::Chat {
-                        message: format!("学会了技能：{}", magic_info.name), chat_type: 1,
-                    });
-                    to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
-                    guard.save();
-                }
-            }
+            to_session.push(ServerMessage::NewMagic(magic_view(&guard, &magic)));
+            to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
+            to_session.push(ServerMessage::UseItem { unique_id, success: true, grid });
+            guard.save();
             drop(guard);
             deliver(&state, session_id, to_session);
             return;
@@ -638,12 +715,18 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             let already = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
             if already {
                 to_session.push(ServerMessage::Chat {
-                    message: "已经可以卸下诅咒装备。".into(), chat_type: 1,
+                    message: guard.text("CanAlreadyUnequipCursedItem"),
+                    chat_type: 3,
                 });
+                to_session.push(fail());
                 drop(guard);
                 deliver(&state, session_id, to_session);
                 return;
             }
+            to_session.push(ServerMessage::Chat {
+                message: guard.text("CanNowUnequipCursedItem"),
+                chat_type: 3,
+            });
             if let Some(s) = guard.sessions.get_mut(&session_id) {
                 s.unlock_curse = true;
             }
@@ -654,9 +737,6 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 bag_consume_one(&mut character.inventory, pos);
             }
             to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            to_session.push(ServerMessage::Chat {
-                message: "现在可以卸下诅咒装备。".into(), chat_type: 1,
-            });
             guard.save();
             drop(guard);
             deliver(&state, session_id, to_session);
@@ -1357,5 +1437,61 @@ mod tests {
         assert_eq!((view.shape, view.effect), (10, 2));
         drop(guard);
         let _ = std::fs::remove_file(PathBuf::from("target").join("rustcrystal-test-looks-accounts.txt"));
+    }
+
+    #[test]
+    fn can_use_item_follows_csharp_gender_class_and_requirement_order() {
+        let state = test_state();
+        let guard = state.lock().unwrap();
+        // 真实数据：基本剑术 973（战士、7 级）、火球术 990（法师、7 级）、
+        // 天龙不死圣衣 51（需要女性）、井中月 245（RequiredType.MaxDC = 30）。
+        let book_fencing = guard.entities.items.get(&973).expect("基本剑术技能书");
+        let book_fireball = guard.entities.items.get(&990).expect("火球术技能书");
+        let armour_f = guard.entities.items.get(&51).expect("天龙不死圣衣");
+        let sword = guard.entities.items.get(&245).expect("井中月");
+        assert!(!book_fencing.is_hero_book());
+        assert!(guard.entities.items.get(&1641).expect("英雄基本剑术").is_hero_book());
+
+        let mut c = character_with(vec![None; 14]);
+        c.level = 1;
+        c.class_id = 0;
+        c.gender = 0;
+        // 战士 1 级用基本剑术书 → 等级不足（C# HumanObject.CanUseItem:1114）。
+        assert_eq!(can_use_item_block(&guard, &c, book_fencing), Some("LowLevel"));
+        // 法师用战士技能书：职业校验在需要条件之前，45 级也仍是「法师不能使用该物品」。
+        c.class_id = 1;
+        c.level = 45;
+        assert_eq!(can_use_item_block(&guard, &c, book_fencing), Some("WizardsCannotUseItem"));
+        // 法师学火球术：同职业同等级要求 → 通过。
+        assert_eq!(can_use_item_block(&guard, &c, book_fireball), None);
+        // 其余职业提示文案。
+        for (class_id, key) in [
+            (0u8, "WarriorsCannotUseItem"),
+            (2, "TaoistsCannotUseItem"),
+            (3, "AssassinsCannotUseItem"),
+            (4, "ArchersCannotUseItem"),
+        ] {
+            c.class_id = class_id;
+            assert_eq!(can_use_item_block(&guard, &c, book_fireball), Some(key));
+        }
+        // 性别：男角色用女性专属衣服 → NotFemale（C# 男分支文案）；女角色不再报性别错误。
+        c.class_id = 0;
+        c.level = 40;
+        c.gender = 0;
+        assert_eq!(can_use_item_block(&guard, &c, armour_f), Some("NotFemale"));
+        c.gender = 1;
+        assert_ne!(can_use_item_block(&guard, &c, armour_f), Some("NotFemale"));
+        c.gender = 0;
+        // RequiredType.MaxDC：井中月要求最大攻击 30；低攻战士被拦（LowDC），满级应通过。
+        c.level = 1;
+        let low = guard.derived_stats(&c);
+        assert!(low.max_dc < 30, "1 级战士最大攻击应低于 30，实际 {}", low.max_dc);
+        assert_eq!(can_use_item_block(&guard, &c, sword), Some("LowDC"));
+        c.level = 500;
+        let high = guard.derived_stats(&c);
+        assert!(high.max_dc >= 30, "500 级战士最大攻击应达到 30，实际 {}", high.max_dc);
+        assert_eq!(can_use_item_block(&guard, &c, sword), None);
+        // 死亡状态由 use_item 单独检查（C# PlayerObject.cs:6624），不在 CanUseItem 内。
+        assert_eq!(can_use_item_block(&guard, &c, book_fencing), None);
     }
 }
