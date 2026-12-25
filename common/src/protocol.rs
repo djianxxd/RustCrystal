@@ -195,9 +195,11 @@ pub mod ids {
         pub const STATUS_EFFECT: i16 = 127;
         pub const MAP_CHANGED: i16 = 98;
         pub const EQUIP_ITEM: i16 = 38;
-        /// 物品格操作（C# `ServerPacketIds` 37 / 39 / 44 / 45 / 282）。
+        /// 物品格操作（C# `ServerPacketIds` 37 / 39 / 40 / 44 / 45 / 148 / 282）。
         pub const MOVE_ITEM: i16 = 37;
         pub const MERGE_ITEM: i16 = 39;
+        pub const REMOVE_ITEM: i16 = 40;
+        pub const REFRESH_ITEM: i16 = 148;
         pub const SPLIT_ITEM: i16 = 44;
         pub const SPLIT_ITEM1: i16 = 45;
         pub const INVENTORY_REFRESH: i16 = 282;
@@ -422,7 +424,7 @@ pub struct ObjectNpcPacket {
 }
 
 /// 玩家背包装备栏里的一个物品实例（对应 C# UserItem 的核心字段）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct UserItemView {
     pub unique_id: u64,
     pub item_index: i32,
@@ -436,6 +438,35 @@ pub struct UserItemView {
     pub shape: u16,
     /// 物品外观特效（对应 C# `ItemInfo.Effect`）。
     pub effect: u16,
+    /// 灵魂绑定角色编号，-1 为未绑定（C# `UserItem.SoulBoundId`）。
+    pub soul_bound_id: i32,
+    /// 是否已鉴定（C# `UserItem.Identified`，`Bools & 0x01`）。
+    pub identified: bool,
+    /// 是否诅咒（C# `UserItem.Cursed`，`Bools & 0x02`）。
+    pub cursed: bool,
+    /// 婚礼戒指配对角色编号，-1 为无（C# `UserItem.WeddingRing`）。
+    pub wedding_ring: i32,
+}
+
+impl Default for UserItemView {
+    fn default() -> Self {
+        Self {
+            unique_id: 0,
+            item_index: 0,
+            name: String::new(),
+            image: 0,
+            count: 0,
+            current_dura: 0,
+            max_dura: 0,
+            grade: 0,
+            shape: 0,
+            effect: 0,
+            soul_bound_id: -1,
+            identified: false,
+            cursed: false,
+            wedding_ring: -1,
+        }
+    }
 }
 
 impl UserItemView {
@@ -466,14 +497,15 @@ impl UserItemView {
             grade: r.u8()?,
             shape: r.u16()?,
             effect: r.u16()?,
+            ..Default::default()
         })
     }
 }
 
 /// 按 C# `Shared/Data/ItemData.cs:480` `UserItem.Save(BinaryWriter)` 的精确字节布局编码一个物品实例。
 ///
-/// 用于与 C# 客户端互通的包（`S.SplitItem` / `S.InventoryRefresh`）。本服务端暂未实现
-/// 鉴定/附加属性/宝石/觉醒/过期/租赁/封印/GM 标记，故这些字段按 C# 新建 `UserItem` 的默认值写入。
+/// 用于与 C# 客户端互通的包（`S.SplitItem` / `S.InventoryRefresh` / `S.RefreshItem`）。
+/// 本服务端暂未实现附加属性/宝石/觉醒/过期/租赁/封印/GM 标记，故这些字段按 C# 新建 `UserItem` 的默认值写入。
 /// `slots_len` 对应 `UserItem.Slots.Length`（由 `ItemInfo.Slots` 决定；待物品表补充该列后填入）。
 pub fn encode_csharp_user_item(item: &UserItemView, slots_len: usize) -> Vec<u8> {
     let mut w = PacketWriter::new();
@@ -482,8 +514,11 @@ pub fn encode_csharp_user_item(item: &UserItemView, slots_len: usize) -> Vec<u8>
     w.u16(item.current_dura);
     w.u16(item.max_dura);
     w.u16(item.count);
-    w.i32(-1); // SoulBoundId
-    w.u8(0); // Bools: Identified / Cursed
+    w.i32(item.soul_bound_id); // SoulBoundId
+    let mut bools = 0u8;
+    if item.identified { bools |= 0x01; }
+    if item.cursed { bools |= 0x02; }
+    w.u8(bools); // Bools: Identified / Cursed
     w.i32(slots_len as i32);
     for _ in 0..slots_len {
         w.bool(true); // Slots[i] == null
@@ -495,7 +530,7 @@ pub fn encode_csharp_user_item(item: &UserItemView, slots_len: usize) -> Vec<u8>
     w.u8(0); // RefinedValue
     w.u8(0); // RefineAdded
     w.i32(0); // RefineSuccessChance
-    w.i32(-1); // WeddingRing
+    w.i32(item.wedding_ring); // WeddingRing
     w.bool(false); // ExpireInfo
     w.bool(false); // RentalInformation
     w.bool(false); // IsShopItem
@@ -511,8 +546,8 @@ pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, Str
     let current_dura = r.u16()?;
     let max_dura = r.u16()?;
     let count = r.u16()?;
-    let _soul_bound_id = r.i32()?;
-    let _bools = r.u8()?;
+    let soul_bound_id = r.i32()?;
+    let bools = r.u8()?;
     let slots_len = r.i32()?;
     if !(0..=32).contains(&slots_len) {
         return Err("UserItem.Slots 数量非法".into());
@@ -536,7 +571,7 @@ pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, Str
     let _refined_value = r.u8()?;
     let _refine_added = r.u8()?;
     let _refine_success_chance = r.i32()?;
-    let _wedding_ring = r.i32()?;
+    let wedding_ring = r.i32()?;
     if r.bool()? || r.bool()? || r.bool()? || r.bool()? || r.bool()? {
         return Err("暂不支持限时/租赁/封印/GM 物品".into());
     }
@@ -551,6 +586,10 @@ pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, Str
         grade: 0,
         shape: 0,
         effect: 0,
+        soul_bound_id,
+        identified: (bools & 0x01) != 0,
+        cursed: (bools & 0x02) != 0,
+        wedding_ring,
     })
 }
 
@@ -1379,12 +1418,17 @@ pub enum ClientMessage {
     SplitItem { grid: u8, unique_id: u64, count: u16 },
     SortInventory,
     RefreshInventory,
+    /// C# `C.EquipItem`：Grid(u8) + UniqueID(u64) + To(i32)。
     EquipItem {
+        grid: u8,
         unique_id: u64,
-        slot: u8,
+        to: i32,
     },
+    /// C# `C.RemoveItem`：Grid(u8) + UniqueID(u64) + To(i32)。
     RemoveItem {
-        slot: u8,
+        grid: u8,
+        unique_id: u64,
+        to: i32,
     },
     Magic {
         spell: u8,
@@ -1514,7 +1558,7 @@ pub enum ServerMessage {
     },
     NewItemInfo(ItemInfoView),
     ObjectItem(ObjectItemPacket),
-    /// 进图时同步某个装备槽里的物品（替代只带 unique_id 的 `EquipResult`）。
+    /// [Rust 扩展] 进图时同步某个装备槽里的物品（C# 用逐格 `S.EquippedItem` 类似物，此处带完整物品视图）。
     EquippedItem { slot: u8, item: UserItemView },
     /// 其他玩家换了装备/外观（对应 C# `S.PlayerUpdate`）。
     PlayerUpdate {
@@ -1533,7 +1577,13 @@ pub enum ServerMessage {
     SplitItem1 { grid: u8, unique_id: u64, count: u16, success: bool },
     InventoryRefresh { items: Vec<Option<UserItemView>> },
     NewMagic(ClientMagicView),
-    EquipResult { unique_id: u64, slot: u8, success: bool },
+    /// C# `S.EquipItem`（包号 38）：Grid(u8) + UniqueID(u64) + To(i32) + Success(bool)。
+    EquipItem { grid: u8, unique_id: u64, to: i32, success: bool },
+    /// C# `S.RemoveItem`（包号 40）：Grid(u8) + UniqueID(u64) + To(i32) + Success(bool)。
+    RemoveItem { grid: u8, unique_id: u64, to: i32, success: bool },
+    /// C# `S.RefreshItem`（包号 148）：单个物品实例刷新（鉴定/绑定/诅咒状态变化）。
+    /// `slots_len` 仅用于编码时按 `ItemInfo.Slots` 填写 `UserItem.Save` 的 `Slots.Length`，不额外占字节。
+    RefreshItem { item: UserItemView, slots_len: usize },
     MagicCast { object_id: u32, spell: u8, target_id: u32 },
     ObjectMagic { object_id: u32, x: i32, y: i32, direction: u8, spell: u8, target_id: u32 },
     CharacterStats(CharacterStatsView),
@@ -1868,10 +1918,15 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             count: r.u16()?,
         },
         ids::c::EQUIP_ITEM => ClientMessage::EquipItem {
+            grid: r.u8()?,
             unique_id: r.u64()?,
-            slot: r.u8()?,
+            to: r.i32()?,
         },
-        ids::c::REMOVE_ITEM => ClientMessage::RemoveItem { slot: r.u8()? },
+        ids::c::REMOVE_ITEM => ClientMessage::RemoveItem {
+            grid: r.u8()?,
+            unique_id: r.u64()?,
+            to: r.i32()?,
+        },
         ids::c::MAGIC => ClientMessage::Magic {
             spell: r.u8()?,
             direction: r.u8()?,
@@ -2330,10 +2385,21 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             count: r.u16()?,
         },
         ids::s::NEW_MAGIC => ServerMessage::NewMagic(ClientMagicView::decode(&mut r)?),
-        ids::s::EQUIP_ITEM => ServerMessage::EquipResult {
+        ids::s::EQUIP_ITEM => ServerMessage::EquipItem {
+            grid: r.u8()?,
             unique_id: r.u64()?,
-            slot: r.u8()?,
+            to: r.i32()?,
             success: r.bool()?,
+        },
+        ids::s::REMOVE_ITEM => ServerMessage::RemoveItem {
+            grid: r.u8()?,
+            unique_id: r.u64()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
+        ids::s::REFRESH_ITEM => ServerMessage::RefreshItem {
+            item: decode_csharp_user_item(&mut r)?,
+            slots_len: 0,
         },
         ids::s::MAGIC_CAST => ServerMessage::MagicCast {
             object_id: r.u32()?,
@@ -2973,12 +3039,24 @@ impl ServerMessage {
             ServerMessage::NewMagic(magic) => {
                 framed(ids::s::NEW_MAGIC, magic.encode())
             }
-            ServerMessage::EquipResult { unique_id, slot, success } => {
+            ServerMessage::EquipItem { grid, unique_id, to, success } => {
                 let mut w = PacketWriter::new();
+                w.u8(*grid);
                 w.u64(*unique_id);
-                w.u8(*slot);
+                w.i32(*to);
                 w.bool(*success);
                 framed(ids::s::EQUIP_ITEM, w.into_inner())
+            }
+            ServerMessage::RemoveItem { grid, unique_id, to, success } => {
+                let mut w = PacketWriter::new();
+                w.u8(*grid);
+                w.u64(*unique_id);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::REMOVE_ITEM, w.into_inner())
+            }
+            ServerMessage::RefreshItem { item, slots_len } => {
+                framed(ids::s::REFRESH_ITEM, encode_csharp_user_item(item, *slots_len))
             }
             ServerMessage::MagicCast { object_id, spell, target_id } => {
                 let mut w = PacketWriter::new();
@@ -3435,15 +3513,18 @@ impl ClientMessage {
                 w.u16(*count);
                 framed(ids::c::DROP_ITEM, w.into_inner())
             }
-            ClientMessage::EquipItem { unique_id, slot } => {
+            ClientMessage::EquipItem { grid, unique_id, to } => {
                 let mut w = PacketWriter::new();
+                w.u8(*grid);
                 w.u64(*unique_id);
-                w.u8(*slot);
+                w.i32(*to);
                 framed(ids::c::EQUIP_ITEM, w.into_inner())
             }
-            ClientMessage::RemoveItem { slot } => {
+            ClientMessage::RemoveItem { grid, unique_id, to } => {
                 let mut w = PacketWriter::new();
-                w.u8(*slot);
+                w.u8(*grid);
+                w.u64(*unique_id);
+                w.i32(*to);
                 framed(ids::c::REMOVE_ITEM, w.into_inner())
             }
             ClientMessage::Magic { spell, direction, target_id } => {
@@ -3940,6 +4021,7 @@ mod tests {
         let item = UserItemView {
             unique_id: 7001, item_index: 221, name: "木剑".into(), image: 10,
             count: 1, current_dura: 4, max_dura: 5, grade: 0, shape: 1, effect: 0,
+            ..Default::default()
         };
         let mut sbuf = Vec::new();
         sbuf.extend(ServerMessage::DepositTradeItem { from: 1, to: 2, success: true }.encode());
@@ -3986,20 +4068,20 @@ mod tests {
         buffer.extend(ClientMessage::PickUp { object_id: 77 }.encode());
         buffer.extend(ClientMessage::UseItem { unique_id: 9001 }.encode());
         buffer.extend(ClientMessage::DropItem { unique_id: 9001, count: 3 }.encode());
-        buffer.extend(ClientMessage::EquipItem { unique_id: 9001, slot: 0 }.encode());
-        buffer.extend(ClientMessage::RemoveItem { slot: 0 }.encode());
+        buffer.extend(ClientMessage::EquipItem { grid: 0, unique_id: 9001, to: 0 }.encode());
+        buffer.extend(ClientMessage::RemoveItem { grid: 0, unique_id: 9001, to: 3 }.encode());
         buffer.extend(ClientMessage::Magic { spell: 31, direction: 2, target_id: 8 }.encode());
         buffer.extend(ServerMessage::GainedItem(UserItemView {
             unique_id: 9001, item_index: 658, name: "金创药(小)".into(),
             image: 12, count: 3, current_dura: 20, max_dura: 20, grade: 2,
-            shape: 0, effect: 0,
+            shape: 0, effect: 0, ..Default::default()
         }).encode());
         buffer.extend(ServerMessage::EquippedItem {
             slot: 1,
             item: UserItemView {
                 unique_id: 9002, item_index: 45, name: "天龙不死圣铠".into(),
                 image: 595, count: 1, current_dura: 30, max_dura: 30, grade: 5,
-                shape: 10, effect: 2,
+                shape: 10, effect: 2, ..Default::default()
             },
         }.encode());
         buffer.extend(ServerMessage::PlayerUpdate {
@@ -4339,7 +4421,7 @@ mod tests {
             items: vec![UserItemView {
                 unique_id: 3, item_index: 5, name: "木剑".into(), image: 1,
                 count: 1, current_dura: 100, max_dura: 100, grade: 1,
-                shape: 2, effect: 0,
+                shape: 2, effect: 0, ..Default::default()
             }],
         };
         let message = ServerMessage::ReceiveMail { mails: vec![mail] };
@@ -4393,6 +4475,7 @@ mod tests {
             grade: 1,
             shape: 2,
             effect: 3,
+            ..Default::default()
         };
         let mut sbuf = Vec::new();
         sbuf.extend(ServerMessage::NpcGoods {
@@ -4456,6 +4539,106 @@ mod tests {
         assert!(matches!(cdec[2], ClientMessage::RepairItem { unique_id: 8 }));
         assert!(matches!(cdec[3], ClientMessage::SRepairItem { unique_id: 9 }));
         assert!(matches!(cdec[4], ClientMessage::BuyItemBack { unique_id: 10, count: 1 }));
+    }
+
+    #[test]
+    fn equip_remove_refresh_packets_match_csharp_layout() {
+        // C# Shared/ClientPackets.cs:533,554 / ServerPackets.cs:1307,1364,4100
+        // C# Enums.cs: ClientPacketIds 18/19, ServerPacketIds 38/40/148
+        let uid = 0x0102_0304_0506_0708u64;
+        let mut cbuf = Vec::new();
+        cbuf.extend(ClientMessage::EquipItem { grid: 1, unique_id: uid, to: 2 }.encode());
+        cbuf.extend(ClientMessage::RemoveItem { grid: 1, unique_id: uid, to: 7 }.encode());
+        let frames = take_frames(&mut cbuf).unwrap();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), vec![18, 19]);
+        let mut expected_client = vec![1];
+        expected_client.extend_from_slice(&uid.to_le_bytes());
+        expected_client.extend_from_slice(&2i32.to_le_bytes());
+        assert_eq!(frames[0].1, expected_client);
+        let mut expected_remove = vec![1];
+        expected_remove.extend_from_slice(&uid.to_le_bytes());
+        expected_remove.extend_from_slice(&7i32.to_le_bytes());
+        assert_eq!(frames[1].1, expected_remove);
+        assert!(matches!(
+            decode_client(18, &frames[0].1).unwrap(),
+            Some(ClientMessage::EquipItem { grid: 1, unique_id, to: 2 }) if unique_id == uid
+        ));
+        assert!(matches!(
+            decode_client(19, &frames[1].1).unwrap(),
+            Some(ClientMessage::RemoveItem { grid: 1, unique_id, to: 7 }) if unique_id == uid
+        ));
+
+        let mut sbuf = Vec::new();
+        sbuf.extend(ServerMessage::EquipItem { grid: 1, unique_id: 55, to: 0, success: true }.encode());
+        sbuf.extend(ServerMessage::RemoveItem { grid: 1, unique_id: 55, to: 6, success: false }.encode());
+        let sframes = take_frames(&mut sbuf).unwrap();
+        assert_eq!(sframes.iter().map(|f| f.0).collect::<Vec<_>>(), vec![38, 40]);
+        let mut expected_equip = vec![1];
+        expected_equip.extend_from_slice(&55u64.to_le_bytes());
+        expected_equip.extend_from_slice(&0i32.to_le_bytes());
+        expected_equip.push(1);
+        assert_eq!(sframes[0].1, expected_equip);
+        let mut expected_sremove = vec![1];
+        expected_sremove.extend_from_slice(&55u64.to_le_bytes());
+        expected_sremove.extend_from_slice(&6i32.to_le_bytes());
+        expected_sremove.push(0);
+        assert_eq!(sframes[1].1, expected_sremove);
+        assert!(matches!(
+            decode_server(38, &sframes[0].1).unwrap(),
+            Some(ServerMessage::EquipItem { grid: 1, unique_id: 55, to: 0, success: true })
+        ));
+        assert!(matches!(
+            decode_server(40, &sframes[1].1).unwrap(),
+            Some(ServerMessage::RemoveItem { grid: 1, unique_id: 55, to: 6, success: false })
+        ));
+
+        // C# UserItem.Save：SoulBoundId(i32) + Bools(u8: 0x01 Identified | 0x02 Cursed)
+        // 与 Refine 之后的 WeddingRing(i32) 逐字节核对。
+        let item = UserItemView {
+            unique_id: 77,
+            item_index: 1256,
+            count: 1,
+            current_dura: 50,
+            max_dura: 50,
+            soul_bound_id: 7,
+            identified: true,
+            cursed: true,
+            wedding_ring: 9,
+            ..Default::default()
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&77u64.to_le_bytes());
+        raw.extend_from_slice(&1256i32.to_le_bytes());
+        raw.extend_from_slice(&50u16.to_le_bytes());
+        raw.extend_from_slice(&50u16.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&7i32.to_le_bytes());
+        raw.push(0x03);
+        raw.extend_from_slice(&2i32.to_le_bytes()); // Slots.Length
+        raw.push(1); raw.push(1); // Slots[0] == null, Slots[1] == null
+        raw.extend_from_slice(&0u16.to_le_bytes()); // GemCount
+        raw.extend_from_slice(&0i32.to_le_bytes()); // Stats.Count
+        raw.push(0); // Awake.Type
+        raw.extend_from_slice(&0i32.to_le_bytes()); // Awake.Count
+        raw.push(0); // RefinedValue
+        raw.push(0); // RefineAdded
+        raw.extend_from_slice(&0i32.to_le_bytes()); // RefineSuccessChance
+        raw.extend_from_slice(&9i32.to_le_bytes()); // WeddingRing
+        for _ in 0..5 { raw.push(0); } // ExpireInfo / RentalInformation / IsShopItem / SealedInfo / GMMade
+        assert_eq!(encode_csharp_user_item(&item, 2), raw, "编码应与 C# UserItem.Save 一致");
+        let mut reader = PacketReader::new(&raw);
+        let parsed = decode_csharp_user_item(&mut reader).unwrap();
+        assert_eq!(parsed.soul_bound_id, item.soul_bound_id);
+        assert_eq!(parsed.identified, item.identified);
+        assert_eq!(parsed.cursed, item.cursed);
+        assert_eq!(parsed.wedding_ring, item.wedding_ring);
+        assert_eq!(encode_csharp_user_item(&parsed, 2), raw);
+        let refresh = ServerMessage::RefreshItem { item: parsed.clone(), slots_len: 2 };
+        let frame = refresh.encode();
+        assert_eq!(&frame[2..4], &(ids::s::REFRESH_ITEM as u16).to_le_bytes());
+        assert_eq!(&frame[4..], raw.as_slice());
+        assert_eq!(format!("{:?}", decode_server(ids::s::REFRESH_ITEM, &frame[4..]).unwrap()),
+            format!("{:?}", Some(ServerMessage::RefreshItem { item: parsed, slots_len: 0 })));
     }
 
     #[test]

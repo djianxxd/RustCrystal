@@ -16,13 +16,37 @@ use std::sync::mpsc::Sender;
 const PASSWORD_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// 角色背包/装备里的一个物品实例（名字与图标由 item_index 查 GameEntities）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CharacterItem {
     pub unique_id: u64,
     pub item_index: i32,
     pub count: u16,
     pub current_dura: u16,
     pub max_dura: u16,
+    /// C# `UserItem.SoulBoundId`（-1 = 未绑定）；绑定后只有该角色能装备/镶嵌。
+    pub soul_bound_id: i32,
+    /// C# `UserItem.Identified`（NeedIdentify 物品穿戴时鉴定并下发 `S.RefreshItem`）。
+    pub identified: bool,
+    /// C# `UserItem.Cursed`（诅咒装备卸下/被替换需要 `UnlockCurse` 神水）。
+    pub cursed: bool,
+    /// C# `UserItem.WeddingRing`（-1 = 非婚戒）；不可卸下、不可被替换、死亡不掉落。
+    pub wedding_ring: i32,
+}
+
+impl Default for CharacterItem {
+    fn default() -> Self {
+        Self {
+            unique_id: 0,
+            item_index: 0,
+            count: 1,
+            current_dura: 0,
+            max_dura: 0,
+            soul_bound_id: -1,
+            identified: true,
+            cursed: false,
+            wedding_ring: -1,
+        }
+    }
 }
 
 /// 角色已学会的一项技能。
@@ -43,7 +67,7 @@ pub struct CharacterBuff {
     pub value: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Character {
     pub index: i32,
     pub name: String,
@@ -265,6 +289,8 @@ pub struct Session {
     pub trade_locked: bool,
     /// 下一次允许发起交易请求的时刻（C# `NextTradeTime`，间隔 `TradeDelay`）。
     pub next_trade_at: Option<Instant>,
+    /// 玩家已使用神秘水，允许卸下/替换诅咒装备一次（C# `PlayerObject.UnlockCurse`）。
+    pub unlock_curse: bool,
     pub tx: Sender<Vec<u8>>,
 }
 
@@ -931,9 +957,9 @@ impl RuntimeState {
 
     /// 用物品模板创建实例；找不到模板时返回 None。
     pub fn make_item(&mut self, item_index: i32, count: u16) -> Option<CharacterItem> {
-        let (stack_size, durability) = {
+        let (stack_size, durability, need_identify) = {
             let info = self.entities.items.get(&item_index)?;
-            (info.stack_size.max(1), info.durability)
+            (info.stack_size.max(1), info.durability, info.need_identify)
         };
         let id = self.next_item_id();
         Some(CharacterItem {
@@ -942,6 +968,8 @@ impl RuntimeState {
             count: count.max(1).min(stack_size),
             current_dura: durability,
             max_dura: durability,
+            identified: !need_identify,
+            ..Default::default()
         })
     }
 
@@ -1146,12 +1174,34 @@ impl RuntimeState {
         d
     }
 
-    /// 装备/等级/性别/条件校验；返回可发给客户端的失败提示。
-    pub fn equip_block_reason(&self, character: &Character, info: &rustcrystal_common::data::ItemInfo) -> Option<String> {
-        let Some(slot) = info.equip_slot() else {
-            return Some("该物品不能穿戴".into());
+    /// 穿戴校验，判定顺序对齐 C# `HumanObject.CanEquipItem:7947`：
+    /// 槽位类型 → 性别 → 职业 → RequiredType → 腕力/穿戴负重。
+    pub fn equip_block_reason(
+        &self,
+        character: &Character,
+        info: &rustcrystal_common::data::ItemInfo,
+        slot: usize,
+        weight: i32,
+    ) -> Option<String> {
+        let slot_ok = match slot {
+            0 => info.kind == 1,
+            1 => info.kind == 2,
+            2 => info.kind == 4,
+            3 => info.kind == 12,
+            4 => info.kind == 5,
+            5 => info.kind == 6,
+            6 => info.kind == 6 || info.kind == 8,
+            7 | 8 => info.kind == 7,
+            9 => info.kind == 8,
+            10 => info.kind == 9,
+            11 => info.kind == 10,
+            12 => info.kind == 11,
+            13 => info.kind == 19,
+            _ => false,
         };
-        let _ = slot;
+        if !slot_ok {
+            return Some("装备位置不匹配".into());
+        }
         if !info.gender_allowed(character.gender) {
             return Some(if character.gender == 1 { "女性角色不能穿戴该物品".into() } else { "男性角色不能穿戴该物品".into() });
         }
@@ -1159,10 +1209,32 @@ impl RuntimeState {
             return Some("当前职业不能使用该物品".into());
         }
         let d = self.derived_stats(character);
+        // C# `HumanObject.CanEquipItem:8094..8101`：武器/火把按腕力，其余按穿戴负重，
+        // 差值需扣除当前槽位原装备重量。
+        let weight_error = || -> Option<String> {
+            let equipped_weight = character.equipment.get(slot)
+                .and_then(|e| e.as_ref())
+                .and_then(|it| self.entities.items.get(&it.item_index))
+                .map(|i| i.weight as i32)
+                .unwrap_or(0);
+            let delta = weight - equipped_weight;
+            if info.kind == 1 || info.kind == 12 {
+                let need = delta + d.cur_hand_weight;
+                if need > d.hand_weight {
+                    return Some(format!("腕力不足（需要 {need}，上限 {}）", d.hand_weight));
+                }
+            } else {
+                let need = delta + d.cur_wear_weight;
+                if need > d.wear_weight {
+                    return Some(format!("负重不足（需要 {need}，上限 {}）", d.wear_weight));
+                }
+            }
+            None
+        };
         let (current, label) = match info.required_type {
             0 => return if (character.level as i32) < info.required_level {
                 Some(format!("等级不足，需要 {} 级", info.required_level))
-            } else { None },
+            } else { weight_error() },
             1 => (d.max_ac, "防御力不足"),
             2 => (d.max_mac, "魔防不足"),
             3 => (d.max_dc, "攻击力不足"),
@@ -1170,18 +1242,18 @@ impl RuntimeState {
             5 => (d.max_sc, "道术不足"),
             6 => return if (character.level as i32) > info.required_level {
                 Some(format!("等级超过上限 {} 级", info.required_level))
-            } else { None },
+            } else { weight_error() },
             7 => (d.min_ac, "基础防御不足"),
             8 => (d.min_mac, "基础魔防不足"),
             9 => (d.min_dc, "基础攻击不足"),
             10 => (d.min_mc, "基础魔法不足"),
             11 => (d.min_sc, "基础道术不足"),
-            _ => return None,
+            _ => return weight_error(),
         };
         if current < info.required_level {
             Some(format!("{label}，需要 {}", info.required_level))
         } else {
-            None
+            weight_error()
         }
     }
 
@@ -1277,8 +1349,34 @@ pub fn hash_password(password: &str) -> u64 {
 
 /// 物品实例编码：unique_id:item_index:count:current_dura:max_dura。
 fn encode_item(item: &CharacterItem) -> String {
-    format!("{}:{}:{}:{}:{}", item.unique_id, item.item_index,
-        item.count, item.current_dura, item.max_dura)
+    format!("{}:{}:{}:{}:{}:{}:{}:{}:{}", item.unique_id, item.item_index,
+        item.count, item.current_dura, item.max_dura,
+        item.soul_bound_id, if item.identified { 1 } else { 0 },
+        if item.cursed { 1 } else { 0 }, item.wedding_ring)
+}
+
+/// 定长背包存档编码：空格写 `-`，保持槽位下标；兼容旧紧凑档（见 `decode_bag`）。
+fn encode_bag(bag: &[Option<CharacterItem>]) -> String {
+    bag.iter().map(|slot| match slot {
+        Some(item) => encode_item(item),
+        None => "-".to_string(),
+    }).collect::<Vec<_>>().join("|")
+}
+
+fn decode_bag(raw: &str) -> Vec<Option<CharacterItem>> {
+    let parts: Vec<&str> = raw.split('|').collect();
+    if parts.iter().any(|p| *p == "-") {
+        let mut bag = empty_bag();
+        for (slot, part) in parts.into_iter().take(BAG_SLOTS as usize).enumerate() {
+            if part != "-" {
+                bag[slot] = decode_item(part);
+            }
+        }
+        bag
+    } else {
+        // 旧档：紧凑非空列表按槽位顺序读入。
+        bag_from_compact(parts.iter().filter_map(|p| decode_item(p)).collect())
+    }
 }
 
 fn decode_item(raw: &str) -> Option<CharacterItem> {
@@ -1286,12 +1384,17 @@ fn decode_item(raw: &str) -> Option<CharacterItem> {
     if p.len() < 5 {
         return None;
     }
+    // 旧档只有前 5 列；旧档物品按已鉴定、未绑定、未诅咒处理以保持向后兼容。
     Some(CharacterItem {
         unique_id: p[0].parse().ok()?,
         item_index: p[1].parse().ok()?,
         count: p[2].parse().ok()?,
         current_dura: p[3].parse().ok()?,
         max_dura: p[4].parse().ok()?,
+        soul_bound_id: p.get(5).and_then(|v| v.parse().ok()).unwrap_or(-1),
+        identified: p.get(6).map(|v| *v != "0").unwrap_or(true),
+        cursed: p.get(7).map(|v| *v == "1").unwrap_or(false),
+        wedding_ring: p.get(8).and_then(|v| v.parse().ok()).unwrap_or(-1),
     })
 }
 
@@ -1334,9 +1437,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                 if parts.len() < 8 {
                     continue;
                 }
-                let inventory = parts.get(12).map(|raw| {
-                    bag_from_compact(raw.split('|').filter_map(|v| decode_item(v)).collect())
-                }).unwrap_or_else(empty_bag);
+                let inventory = parts.get(12).map(|raw| decode_bag(raw)).unwrap_or_else(empty_bag);
                 let mut equipment = vec![None; 14];
                 for slot_raw in parts.get(13).unwrap_or(&"").split('|').filter(|s| !s.is_empty()) {
                     let mut sp = slot_raw.splitn(2, '@');
@@ -1479,7 +1580,7 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
     for name in names {
         let account = &accounts[name];
         let chars = account.characters.iter().map(|c| {
-            let inv = bag_items(&c.inventory).map(encode_item).collect::<Vec<_>>().join("|");
+            let inv = encode_bag(&c.inventory);
             let equ = c.equipment.iter().enumerate()
                 .filter_map(|(slot, item)| item.as_ref().map(|it| format!("{}@{}", slot, encode_item(it))))
                 .collect::<Vec<_>>().join("|");
@@ -1505,4 +1606,55 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
             name, account.password_hash, chars, friends, mails));
     }
     fs::write(path, lines.join("\n")).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_archive_is_backward_compatible_and_preserves_bind_flags() {
+        // 旧档只有 5 列：按已鉴定、未绑定、未诅咒、非婚戒兼容。
+        let legacy = decode_item("123:45:2:10:20").unwrap();
+        assert_eq!((legacy.unique_id, legacy.item_index, legacy.count), (123, 45, 2));
+        assert_eq!(legacy.current_dura, 10);
+        assert_eq!(legacy.max_dura, 20);
+        assert_eq!(legacy.soul_bound_id, -1);
+        assert!(legacy.identified);
+        assert!(!legacy.cursed);
+        assert_eq!(legacy.wedding_ring, -1);
+
+        let item = CharacterItem {
+            unique_id: 9,
+            item_index: 1256,
+            count: 1,
+            current_dura: 50,
+            max_dura: 50,
+            soul_bound_id: 3,
+            identified: false,
+            cursed: true,
+            wedding_ring: 8,
+        };
+        let encoded = encode_item(&item);
+        assert_eq!(encoded, "9:1256:1:50:50:3:0:1:8");
+        let decoded = decode_item(&encoded).unwrap();
+        assert_eq!(decoded.soul_bound_id, 3);
+        assert!(!decoded.identified);
+        assert!(decoded.cursed);
+        assert_eq!(decoded.wedding_ring, 8);
+
+        // 定长背包存档保留空格位置；旧紧凑档仍按序填入前几格。
+        let mut bag = empty_bag();
+        bag[20] = Some(item);
+        let encoded_bag = encode_bag(&bag);
+        let restored = decode_bag(&encoded_bag);
+        assert_eq!(restored.len(), BAG_SLOTS as usize);
+        assert!(restored[..20].iter().all(|s| s.is_none()));
+        assert_eq!(restored[20].as_ref().unwrap().unique_id, 9);
+        assert_eq!(restored[20].as_ref().unwrap().soul_bound_id, 3);
+        let legacy_bag = decode_bag("9:1256:1:50:50:3:0:1:8|123:45:2:10:20");
+        assert_eq!(legacy_bag[0].as_ref().unwrap().unique_id, 9);
+        assert_eq!(legacy_bag[1].as_ref().unwrap().unique_id, 123);
+        assert!(legacy_bag[2].is_none());
+    }
 }

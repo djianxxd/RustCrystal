@@ -1803,10 +1803,10 @@ impl App {
                         let (sx, sy) = EQUIP_SLOTS[slot];
                         if in_rect(ix, iy, CHAR_PAGE_X + sx, CHAR_PAGE_Y + sy, 36, 32) {
                             if left || right {
-                                let has = self.game.equipment.get(slot)
-                                    .and_then(|e| e.as_ref()).is_some();
-                                if has {
-                                    self.send(ClientMessage::RemoveItem { slot: slot as u8 });
+                                let equipped = self.game.equipment.get(slot)
+                                    .and_then(|e| e.as_ref()).map(|(_, item)| item.unique_id);
+                                if let Some(unique_id) = equipped {
+                                    self.send(ClientMessage::RemoveItem { grid: 0, unique_id, to: slot as i32 });
                                 }
                             }
                             return;
@@ -2100,7 +2100,7 @@ impl App {
             self.send(ClientMessage::UseItem { unique_id: item.unique_id });
         } else {
             let slot = item_slot_hint(&item.name);
-            self.send(ClientMessage::EquipItem { unique_id: item.unique_id, slot });
+            self.send(ClientMessage::EquipItem { grid: 0, unique_id: item.unique_id, to: slot as i32 });
         }
     }
 

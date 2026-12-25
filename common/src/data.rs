@@ -407,6 +407,27 @@ pub struct NpcInfo {
     pub can_teleport_to: bool,
 }
 
+/// C# `Shared/Enums.cs:1030` `BindMode` 位标志（与 `GameData.db` 的 `绑定_*` 列一一对应）。
+pub mod bind_mode {
+    pub const DONT_DEATHDROP: i32 = 0x0001;
+    pub const DONT_DROP: i32 = 0x0002;
+    pub const DONT_SELL: i32 = 0x0004;
+    pub const DONT_STORE: i32 = 0x0008;
+    pub const DONT_TRADE: i32 = 0x0010;
+    pub const DONT_REPAIR: i32 = 0x0020;
+    pub const DONT_UPGRADE: i32 = 0x0040;
+    pub const DESTROY_ON_DROP: i32 = 0x0080;
+    pub const BREAK_ON_DEATH: i32 = 0x0100;
+    pub const BIND_ON_EQUIP: i32 = 0x0200;
+    pub const NO_SREPAIR: i32 = 0x0400;
+    pub const NO_WEDDING_RING: i32 = 0x0800;
+    pub const UNABLE_TO_RENT: i32 = 0x1000;
+    pub const UNABLE_TO_DISASSEMBLE: i32 = 0x2000;
+    pub const NO_MAIL: i32 = 0x4000;
+    pub const NO_HERO: i32 = 0x8000;
+    pub const HERO_ONLY: i32 = 0x10000;
+}
+
 /// GameData.db 中 Items 表的战斗/展示相关字段。
 #[derive(Clone, Debug, Default)]
 pub struct ItemInfo {
@@ -470,6 +491,12 @@ pub struct ItemInfo {
     pub sc_rate_percent: i32,
     pub attack_speed_rate_percent: i32,
     pub hp_steal: i32,
+    /// `Items."镶嵌孔数"`（C# `ItemInfo.Slots`），决定 `UserItem.Save` 中 `Slots.Length`。
+    pub slots: u8,
+    /// `Items."需要鉴定"`（C# `ItemInfo.NeedIdentify`）。
+    pub need_identify: bool,
+    /// `Items."绑定_*"` 列合成的 `BindMode` 位掩码（C# `ItemInfo.Bind`）。
+    pub bind: i32,
 }
 
 /// 装备的专属效果类别。数值由物品名称与模板字段共同判定，保持纵切实现的简单可验证。
@@ -877,7 +904,12 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
          \"属性_神圣\",\"属性_冰冻\",\"属性_毒攻\",\"属性_魔法躲避\",\"属性_毒物躲避\", \
          \"属性_生命恢复\",\"属性_魔法恢复\",\"属性_毒物恢复\",\"属性_暴击率\",\"属性_暴击伤害\", \
          \"属性_防御加成%\",\"属性_魔防加成%\",\"属性_攻击加成%\",\"属性_魔法加成%\",\"属性_道术加成%\", \
-         \"属性_攻速加成%\",\"属性_生命加成%\",\"属性_魔法值加成%\",\"属性_生命吸取%\" FROM \"Items\""
+         \"属性_攻速加成%\",\"属性_生命加成%\",\"属性_魔法值加成%\",\"属性_生命吸取%\", \
+         \"镶嵌孔数\",\"需要鉴定\", \
+         \"绑定_死亡不掉落\",\"绑定_不可丢弃\",\"绑定_不可出售\",\"绑定_不可存仓\",\"绑定_不可交易\", \
+         \"绑定_不可修理\",\"绑定_不可升级\",\"绑定_丢弃销毁\",\"绑定_死亡破碎\",\"绑定_装备绑定\", \
+         \"绑定_不可特修\",\"绑定_不可婚戒\",\"绑定_不可租借\",\"绑定_不可分解\",\"绑定_不可邮寄\", \
+         \"绑定_英雄不可用\",\"绑定_英雄专用\" FROM \"Items\""
     ).map_err(|e| format!("查询 Items 失败：{e}"))?;
     let rows = stmt.query_map([], |row| {
         let g = |i: usize| db_i64(row, i) as i32;
@@ -931,6 +963,21 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
             sc_rate_percent: g(52),
             attack_speed_rate_percent: g(53),
             hp_steal: g(54),
+            slots: g(55).clamp(0, 255) as u8,
+            need_identify: g(56) != 0,
+            bind: {
+                let bits = [
+                    bind_mode::DONT_DEATHDROP, bind_mode::DONT_DROP, bind_mode::DONT_SELL,
+                    bind_mode::DONT_STORE, bind_mode::DONT_TRADE, bind_mode::DONT_REPAIR,
+                    bind_mode::DONT_UPGRADE, bind_mode::DESTROY_ON_DROP, bind_mode::BREAK_ON_DEATH,
+                    bind_mode::BIND_ON_EQUIP, bind_mode::NO_SREPAIR, bind_mode::NO_WEDDING_RING,
+                    bind_mode::UNABLE_TO_RENT, bind_mode::UNABLE_TO_DISASSEMBLE,
+                    bind_mode::NO_MAIL, bind_mode::NO_HERO, bind_mode::HERO_ONLY,
+                ];
+                bits.iter().enumerate().fold(0, |mask, (i, bit)| {
+                    if g(57 + i) != 0 { mask | *bit } else { mask }
+                })
+            },
         })
     }).map_err(|e| e.to_string())?;
     for row in rows {
@@ -1718,6 +1765,26 @@ mod tests {
         assert!(items.rows.iter().any(|row| row.iter().any(|v| v.contains("木剑"))));
         let unknown = query_game_data_table(&root, "BadTable", "", 5);
         assert!(unknown.error.is_some());
+    }
+
+    #[test]
+    fn item_bind_flags_and_need_identify_load_from_real_gamedb() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let entities = load_game_entities(&root).unwrap();
+        // 神秘头盔（120）需要鉴定；赤血魔剑（1256）装备绑定 + 死亡不掉落。
+        let helmet = entities.items.get(&120).expect("神秘头盔 120 应在真实物品表");
+        assert_eq!(helmet.name, "神秘头盔");
+        assert!(helmet.need_identify, "NeedIdentify=1 应读到");
+        assert_eq!(helmet.bind, 0);
+        let sword = entities.items.get(&1256).expect("赤血魔剑 1256 应在真实物品表");
+        assert_eq!(sword.name, "赤血魔剑");
+        assert!(!sword.need_identify);
+        assert_ne!(sword.bind & bind_mode::BIND_ON_EQUIP, 0, "装备绑定位应读到");
+        assert_ne!(sword.bind & bind_mode::DONT_DEATHDROP, 0, "死亡不掉落位应读到");
+        assert_eq!(sword.bind & bind_mode::DONT_TRADE, 0, "未设置不可交易位");
+        // 真实数据中存在镶嵌孔数的物品（ItemInfo.Slots）。
+        assert!(entities.items.values().any(|i| i.slots > 0), "应读到镶嵌孔数 > 0 的物品");
     }
 
     #[test]

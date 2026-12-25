@@ -12,6 +12,7 @@ use crate::state::{
     bag_add_item, bag_first_free, bag_free_slots, bag_take, Character, CharacterItem, MailRecord,
     RuntimeState, Stage, BELT_SIZE, TRADE_SLOTS,
 };
+use rustcrystal_common::data::bind_mode;
 use rustcrystal_common::protocol::{ServerMessage, UserItemView};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -400,7 +401,14 @@ pub fn deposit(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32
             fail(&guard);
             return;
         }
-        c.inventory[from as usize].clone().unwrap()
+        let it = c.inventory[from as usize].clone().unwrap();
+        // C# PlayerObject.cs:11959：BindMode.DontTrade 不可放入交易栏。
+        let bind = guard.entities.items.get(&it.item_index).map(|i| i.bind).unwrap_or(0);
+        if (bind & bind_mode::DONT_TRADE) != 0 {
+            fail(&guard);
+            return;
+        }
+        it
     };
     ensure_offer_slots(&mut guard, session_id);
     let slot_used = guard.sessions.get(&session_id)

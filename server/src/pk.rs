@@ -12,7 +12,7 @@
 
 use crate::net::{push_log, send, send_now, SharedLog, SharedState};
 use crate::state::{Character, CharacterItem, RuntimeState, Stage};
-use rustcrystal_common::data::{IniConfig, MapInfoEntry};
+use rustcrystal_common::data::{bind_mode, IniConfig, MapInfoEntry};
 use rustcrystal_common::protocol::{ObjectItemPacket, ServerMessage};
 use std::path::Path;
 
@@ -341,7 +341,7 @@ pub fn drop_character_item(
 }
 
 /// C# `HumanObject.DeathDrop` / `PlayerObject.RedDeathDrop`（`HumanObject.cs:1427`、`PlayerObject.cs:732`）。
-/// 绑定/耐久/租赁/婚礼戒指尚未建模，严格按原版概率结算装备与背包。
+/// 已按 `BindMode.DontDeathdrop` / `BreakOnDeath` 与 `WeddingRing` 保护；租赁/封印尚未建模。
 pub fn death_drop(
     guard: &mut RuntimeState,
     victim_sid: u64,
@@ -360,6 +360,16 @@ pub fn death_drop(
 
     for slot in equipment.iter_mut() {
         let Some(item) = slot.as_mut() else { continue };
+        // C# PlayerObject.cs:743 / 753：死亡不掉落、婚戒保护、死亡破碎。
+        let bind = guard.entities.items.get(&item.item_index).map(|i| i.bind).unwrap_or(0);
+        if (bind & bind_mode::DONT_DEATHDROP) != 0 || item.wedding_ring != -1 {
+            continue;
+        }
+        if (bind & bind_mode::BREAK_ON_DEATH) != 0 {
+            delete_items.push((item.unique_id, item.count));
+            *slot = None;
+            continue;
+        }
         if item.count > 1 {
             let drop = death_drop_count(guard, item.count, red, true);
             if drop == 0 {
@@ -385,6 +395,15 @@ pub fn death_drop(
 
     for slot in inventory.iter_mut() {
         let Some(item) = slot.as_mut() else { continue };
+        let bind = guard.entities.items.get(&item.item_index).map(|i| i.bind).unwrap_or(0);
+        if (bind & bind_mode::DONT_DEATHDROP) != 0 || item.wedding_ring != -1 {
+            continue;
+        }
+        if (bind & bind_mode::BREAK_ON_DEATH) != 0 {
+            delete_items.push((item.unique_id, item.count));
+            *slot = None;
+            continue;
+        }
         if item.count > 1 {
             let drop = death_drop_count(guard, item.count, red, false);
             if drop == 0 {
@@ -709,7 +728,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: std::collections::HashSet::new(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
             tx: std::sync::mpsc::channel().0,
         });
         let mut direct = Vec::new();
@@ -762,7 +781,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
             tx: tx1,
         });
         state.sessions.insert(20, crate::state::Session {
@@ -773,7 +792,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
             tx: tx2,
         });
         assert!(is_attack_target(&state, 10, 20), "All 模式可攻击野外玩家");

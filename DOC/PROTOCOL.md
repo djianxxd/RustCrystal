@@ -40,7 +40,7 @@ RustCrystal 沿用 Crystal 的二进制包格式，并在必要处补充 Rust �
 | — | `UserInformation` / `UserLocation` | 角色属性与位置 |
 | 32 / 66 / 79 | `NewItemInfo` / `GainedItem` / `DeleteItem` | 物品定义、获得、删除 |
 | 24 | `ObjectPlayer` | 玩家对象（含外观字段：性别/发型/武器/武器发光/衣服/翅膀及 C# 完整字段布局） |
-| 38 | `EquipResult` | 装备结果 |
+| 38 / 40 / 148 | `EquipItem` / `RemoveItem` / `RefreshItem` | 穿戴/卸下结果（Grid + UniqueID + To + Success）与单个物品实例刷新（鉴定/绑定/诅咒） |
 | 56 | `PlayerUpdate` | Rust 扩展：玩家外观变化（object_id、武器/武器发光/衣服/翅膀） |
 | 199 | `EquippedItem` | Rust 扩展：进图/切换时同步装备槽完整物品视图（含 shape/effect） |
 | 64 | `ObjectItem` | 地面掉落物 |

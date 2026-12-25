@@ -2,7 +2,7 @@
 
 对照对象：`F:/code/Mir2/Crystal`（`Server/MirObjects/PlayerObject.cs`、`HumanObject.cs`、`NPC/*.cs`、`Shared/Enums.cs`、`Shared/*Packets.cs`、`Client/MirScenes/GameScene.cs`、`Client/MirScenes/Dialogs/*.cs`、`Client/MirControls/*.cs`）。
 
-状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 30）。
+状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 31）。
 
 ## P0 本轮优先（人物装备 / 打怪 / 学习技能 / 释放技能 / NPC 对话 / 商品买卖）
 
@@ -13,7 +13,7 @@
 - [~] 纸娃娃外观/属性仅统计持久 > 0 的装备（已有）；装备持久耗尽提示与属性变化已接入 `DuraChanged`。
 - [x] 装备持久消耗：近战/远程攻击消耗武器持久、受击消耗防具持久；归零发送 `DuraChanged` 并刷新属性。
 - [x] 装备修理：NPC `@Repair` / `@SRepair`（普通修理/特殊修理，特殊修理上限回落 1/30）。
-- [~] 背包与交易栏格子操作（服务端已按 C# 严格实现 `MoveItem`/`MergeItem`/`SplitItem`/`SortInventory`/`RefreshInventory`→`InventoryRefresh`，背包改为定长 86 格）；客户端拖拽交互与装备格 `MoveItem` 未接入，装备锁定、诅咒/灵魂绑定未实现。
+- [~] 背包与交易栏格子操作（服务端已按 C# 严格实现 `MoveItem`/`MergeItem`/`SplitItem`/`SortInventory`/`RefreshInventory`→`InventoryRefresh`，背包改为定长 86 格并保留空格槽位）；穿戴/卸下已按 C# 对齐 `C.EquipItem(18)`/`C.RemoveItem(19)`、`S.EquipItem(38)`/`S.RemoveItem(40)`/`S.RefreshItem(148)`、`CanEquipItem` 腕力/负重、鉴定、装备绑定、诅咒装备与神水解锁、`BindMode` 死亡/出售/交易/丢弃保护；客户端拖拽交互、`Storage`/`HeroInventory`/`Fishing`/`Refine` 网格与 `EquipSlotItem` 未接入。
 - [ ] 时装/翅膀独立槽、英雄装备与英雄背包。
 
 ### 2. 打怪
@@ -21,9 +21,9 @@
 - [x] 击杀经验改为按级扣除的 `Experience`（与 C# 一致），升级循环支持一次获得多级。
 - [x] 普攻带武器技能（`Attack.spell`）：刺杀/半月/烈火等剑气技能的伤害倍率与范围由技能等级决定。
 - [x] 攻击/受击消耗装备持久，归零后武器不再提供属性并广播 `DuraChanged`。
-- [~] 攻击模式与 PK：服务端已对齐 `ChangeAMode`/`ChangePMode`（六分支 `IsAttackTarget`）、玩家间 `ACAgility` 命中/防御/暴击伤害、+100 PK 点、棕名/黄名/红名颜色与 12 秒衰减、`Setup.ini [PKTown]` 红名监狱、守卫攻击红名与安全区免伤；客户端模式切换 UI、行会敌对战、武器诅咒/祝福油与宠物模式 AI 未接入。
+- [~] 攻击模式与 PK：服务端已对齐 `ChangeAMode`/`ChangePMode`（六分支 `IsAttackTarget`）、玩家间 `ACAgility` 命中/防御/暴击伤害、+100 PK 点、棕名/黄名/红名颜色与 12 秒衰减、`Setup.ini [PKTown]` 红名监狱、守卫攻击红名与安全区免伤；客户端模式切换 UI、行会敌对战、武器诅咒/祝福油数值机制与宠物模式 AI 未接入。
 - [ ] 怪物特殊 AI：`Server/MirObjects/Monsters/*.cs` 中 200+ 特殊怪（BOSS 阶段、召唤、远程、毒素、麻痹、冰冻、反伤、爆炸、分裂、遁地等），目前只实现通用近战/远程与中毒。
-- [~] 死亡/复活流程：服务端已对齐 `S.Death`/`S.ObjectDied`、`DeathDrop`（装备 1/30、背包堆叠 `RandomomRange(10,8)`、单件 1/10）与 `RedDeathDrop`（PK>200 背包全掉）、`C.TownRevive`→`S.MapChanged`/`S.Revived`/`S.ObjectRevived`（红名进 PK 监狱）；客户端死亡界面/原地复活选项、绑定/不掉落/租赁/婚礼戒指/封印保护未实现。
+- [~] 死亡/复活流程：服务端已对齐 `S.Death`/`S.ObjectDied`、`DeathDrop`（装备 1/30、背包堆叠 `RandomomRange(10,8)`、单件 1/10）与 `RedDeathDrop`（PK>200 背包全掉）、`C.TownRevive`→`S.MapChanged`/`S.Revived`/`S.ObjectRevived`（红名进 PK 监狱）及 `DontDeathdrop`/`BreakOnDeath`/`WeddingRing` 保护；客户端死亡界面/原地复活选项、租赁/封印保护未实现。
 - [ ] 掉落归属、组队分配、金币/经验组队加成，掉落物超时清理。
 - [ ] 宠物/英雄战斗 AI、`ObjectHarvest` 采集。
 
@@ -69,11 +69,11 @@
 - [ ] 角色改名、删除确认密码、重新分配属性点。
 
 ### 物品与装备系统
-- [~] 物品移动/合并/拆分、背包整理/排序/刷新（服务端已完成，见上 P0 第 1 项；客户端协议已定义但未接入界面，英雄/仓库/鱼竿/精炼网格未实现）。
+- [~] 物品移动/合并/拆分、背包整理/排序/刷新、穿戴/卸下与绑定保护（服务端已完成，见上 P0 第 1 项；客户端协议已定义但未接入界面，英雄/仓库/鱼竿/精炼网格未实现）。
 - [ ] 仓库（`UserStorage`/`UnlockStorage`/`SetStoragePassword` 等）与随身仓库。
 - [ ] 装备强化/升级/合成/精炼/觉醒/降级/重置、鉴定、封印、租赁（`ItemRent*`）。
 - [ ] 回收背包（自动回收 `RecycleSlot`/`AutoSell`）与任务背包。
-- [ ] 绑定/诅咒/灵魂绑定、邮寄附件、物品过期与限时装备。
+- [~] 绑定/诅咒/灵魂绑定（服务端已按 C# 对齐穿戴/卸下/死亡掉落/出售/交易/丢弃保护与神水解锁；祝福油/诅咒数值机制、租赁与限时装备未实现）、邮寄附件、物品过期。
 
 ### 世界与战斗
 - [ ] 地图事件（门/机关 `Opendoor`、地震、天气、昼夜 `TimeOfDay`）、地图安全区/禁止复活/禁止瞬移等属性完全生效。
@@ -95,5 +95,5 @@
 
 ## 说明
 
-- 本轮（阶段 29）优先处理 P0 的六项基础闭环，其余条目留待后续按上述顺序补齐。
-- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29 与 `DOC/PROTOCOL.md`。
+- 本轮已推进至阶段 31：服务端依次完成 P0 第 1 项（背包/交易栏格子操作、穿戴/卸下与绑定保护）与第 2 项（攻击模式/PK/死亡复活），其余条目留待后续按上述顺序补齐。
+- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29–31 与 `DOC/PROTOCOL.md`。

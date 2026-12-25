@@ -3,10 +3,10 @@
 
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
-    bag_consume_one, bag_items, bag_position_by_uid, bag_push, bag_take,
-    BELT_SIZE, Character, CharacterBuff, CharacterItem, CharacterMagic, RuntimeState, Stage,
+    bag_consume_one, bag_items, bag_position_by_uid, bag_take,
+    Character, CharacterBuff, CharacterItem, CharacterMagic, RuntimeState, Stage,
 };
-use rustcrystal_common::data::{is_invulnerable_guard_ai, MagicEffect};
+use rustcrystal_common::data::{bind_mode, is_invulnerable_guard_ai, MagicEffect};
 use rustcrystal_common::protocol::{
     CharacterStatsView, ClientMagicView, ItemInfoView, ObjectItemPacket, ServerMessage, UserItemView,
 };
@@ -214,6 +214,10 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {
         grade: info.grade,
         shape: info.shape,
         effect: info.effect,
+        soul_bound_id: item.soul_bound_id,
+        identified: item.identified,
+        cursed: item.cursed,
+        wedding_ring: item.wedding_ring,
     }).unwrap_or_else(|| UserItemView {
         unique_id: item.unique_id,
         item_index: item.item_index,
@@ -225,6 +229,10 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {
         grade: 0,
         shape: 0,
         effect: 0,
+        soul_bound_id: item.soul_bound_id,
+        identified: item.identified,
+        cursed: item.cursed,
+        wedding_ring: item.wedding_ring,
     })
 }
 
@@ -258,7 +266,7 @@ pub fn character_looks(guard: &RuntimeState, character: &Character) -> (i16, i16
 }
 
 /// 把角色当前外观广播给同地图的其他在线玩家（C# `S.PlayerUpdate`）。
-fn broadcast_looks(guard: &RuntimeState, session_id: u64, object_id: u32,
+pub(crate) fn broadcast_looks(guard: &RuntimeState, session_id: u64, object_id: u32,
                    looks: (i16, i16, i16, u8)) {
     let message = ServerMessage::PlayerUpdate {
         object_id,
@@ -625,6 +633,35 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             deliver(&state, session_id, to_session);
             return;
         }
+        // C# `PlayerObject.cs:6645..6654`：神秘水（ItemType.Potion.Shape == 2）解锁一次诅咒装备卸下。
+        if info.kind == 13 && info.shape == 2 {
+            let already = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
+            if already {
+                to_session.push(ServerMessage::Chat {
+                    message: "已经可以卸下诅咒装备。".into(), chat_type: 1,
+                });
+                drop(guard);
+                deliver(&state, session_id, to_session);
+                return;
+            }
+            if let Some(s) = guard.sessions.get_mut(&session_id) {
+                s.unlock_curse = true;
+            }
+            if let Some(character) = account.as_ref()
+                .and_then(|name| guard.accounts.get_mut(name))
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+            {
+                bag_consume_one(&mut character.inventory, pos);
+            }
+            to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
+            to_session.push(ServerMessage::Chat {
+                message: "现在可以卸下诅咒装备。".into(), chat_type: 1,
+            });
+            guard.save();
+            drop(guard);
+            deliver(&state, session_id, to_session);
+            return;
+        }
         let (max_hp, max_mp) = {
             let Some(c) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
@@ -679,6 +716,20 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
             else { return };
             (s.account.clone(), s.char_index, c.x, c.y)
         };
+        // C# PlayerObject.cs:8240 / 8254：不可丢弃 / 丢弃销毁。
+        let bind = {
+            let Some(c) = account.as_ref()
+                .and_then(|n| guard.accounts.get(n))
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+            else { return };
+            let Some(pos) = bag_position_by_uid(&c.inventory, unique_id) else { return };
+            let item = c.inventory[pos].as_ref().unwrap();
+            guard.entities.items.get(&item.item_index).map(|i| i.bind).unwrap_or(0)
+        };
+        if (bind & bind_mode::DONT_DROP) != 0 {
+            return;
+        }
+        let destroy_on_drop = (bind & bind_mode::DESTROY_ON_DROP) != 0;
         let Some(character) = account.as_ref()
             .and_then(|n| guard.accounts.get_mut(n))
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
@@ -694,19 +745,21 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
         } else {
             bag_take(&mut character.inventory, pos);
         }
-        let view = item_view(&guard, &item);
-        let object_id = guard.world.next_object_id;
-        guard.world.next_object_id += 1;
-        guard.world.ground_items.insert(object_id, crate::state::GroundItem {
-            object_id, item, name: view.name.clone(), image: view.image,
-            grade: view.grade, x: px, y: py, from_monster: false,
-            is_gold: false, gold_amount: 0,
-        });
+        if !destroy_on_drop {
+            let view = item_view(&guard, &item);
+            let object_id = guard.world.next_object_id;
+            guard.world.next_object_id += 1;
+            guard.world.ground_items.insert(object_id, crate::state::GroundItem {
+                object_id, item, name: view.name.clone(), image: view.image,
+                grade: view.grade, x: px, y: py, from_monster: false,
+                is_gold: false, gold_amount: 0,
+            });
+            broadcast.push(ServerMessage::ObjectItem(ObjectItemPacket {
+                object_id, name: view.name, name_colour: -1, x: px, y: py,
+                image: view.image, grade: view.grade, from_monster: false,
+            }));
+        }
         to_session.push(ServerMessage::DeleteItem { unique_id, count: drop_count });
-        broadcast.push(ServerMessage::ObjectItem(ObjectItemPacket {
-            object_id, name: view.name, name_colour: -1, x: px, y: py,
-            image: view.image, grade: view.grade, from_monster: false,
-        }));
         guard.save();
     }
     deliver(&state, session_id, to_session);
@@ -715,132 +768,6 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
             crate::world::broadcast_locked(&mut guard, broadcast, Some(session_id));
         }
     }
-}
-
-/// 穿戴：把背包物品放到装备槽；槽位须与物品类型匹配。
-pub fn equip_item(state: &SharedState, session_id: u64, unique_id: u64, slot: u8) {
-    let mut to_session: Vec<ServerMessage> = Vec::new();
-    {
-        let mut guard = state.lock().unwrap();
-        let Some(session) = guard.sessions.get(&session_id) else { return };
-        let (account, index, object_id) = (session.account.clone(), session.char_index, session.object_id);
-        let Some(account_name) = account.clone() else { return };
-        let (pos, item_index) = {
-            let Some(character) = guard.accounts.get(&account_name)
-                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-            else { return };
-            let Some(pos) = bag_position_by_uid(&character.inventory, unique_id) else { return };
-            (pos, character.inventory[pos].as_ref().unwrap().item_index)
-        };
-        let Some(info) = guard.entities.items.get(&item_index).cloned() else {
-            to_session.push(ServerMessage::Chat { message: "物品数据缺失".into(), chat_type: 1 });
-            return;
-        };
-        // 槽位匹配、性别、职业与条件校验（对应 C# `MirItemCell.CheckItem`）。
-        let block = {
-            let Some(character) = guard.accounts.get(&account_name)
-                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-            else { return };
-            if slot as usize >= character.equipment.len() {
-                Some("无效装备槽".to_string())
-            } else if info.equip_slots().contains(&slot) {
-                guard.equip_block_reason(character, &info)
-            } else if info.equip_slot().is_some() {
-                Some("装备位置不匹配".to_string())
-            } else {
-                Some(format!("{} 不能穿戴", info.name))
-            }
-        };
-        let mut changed = false;
-        let mut swapped_view: Option<UserItemView> = None;
-        if let Some(reason) = block {
-            to_session.push(ServerMessage::Chat { message: reason, chat_type: 1 });
-        } else {
-            let old_item = {
-                let Some(character) = guard.accounts.get_mut(&account_name)
-                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-                else { return };
-                changed = true;
-                let item = bag_take(&mut character.inventory, pos).unwrap();
-                let old = character.equipment[slot as usize].replace(item);
-                if let Some(old) = old {
-                    let old_view_item = old.clone();
-                    bag_push(&mut character.inventory, old, BELT_SIZE);
-                    Some(old_view_item)
-                } else {
-                    None
-                }
-            };
-            if let Some(old) = old_item.as_ref() {
-                swapped_view = Some(item_view(&guard, old));
-            }
-            to_session.push(ServerMessage::EquipResult { unique_id, slot, success: true });
-            to_session.push(ServerMessage::Chat { message: "装备成功".into(), chat_type: 1 });
-        }
-        if let Some(old_view) = swapped_view {
-            to_session.push(ServerMessage::GainedItem(old_view));
-        }
-        guard.save();
-        let looks = if changed {
-            guard.accounts.get(&account_name)
-                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-                .map(|c| character_looks(&guard, c))
-        } else {
-            None
-        };
-        if let Some(character) = guard.accounts.get(&account_name)
-            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-        {
-            to_session.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
-        }
-        if let Some(looks) = looks {
-            broadcast_looks(&guard, session_id, object_id, looks);
-        }
-    }
-    deliver(&state, session_id, to_session);
-}
-
-/// 卸下装备槽里的物品回背包。
-pub fn remove_item(state: &SharedState, session_id: u64, slot: u8) {
-    let mut to_session: Vec<ServerMessage> = Vec::new();
-    {
-        let mut guard = state.lock().unwrap();
-        let Some(session) = guard.sessions.get(&session_id) else { return };
-        let (account, index, object_id) = (session.account.clone(), session.char_index, session.object_id);
-        let Some(character) = account.as_ref()
-            .and_then(|n| guard.accounts.get_mut(n))
-            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-        else { return };
-        let mut changed = false;
-        if slot as usize >= character.equipment.len() || character.equipment[slot as usize].is_none() {
-            to_session.push(ServerMessage::Chat { message: "该槽位没有装备".into(), chat_type: 1 });
-        } else {
-            changed = true;
-            let item = character.equipment[slot as usize].take().unwrap();
-            bag_push(&mut character.inventory, item, BELT_SIZE);
-            to_session.push(ServerMessage::EquipResult { unique_id: 0, slot, success: false });
-            to_session.push(ServerMessage::Chat { message: "已卸下装备".into(), chat_type: 1 });
-        }
-        guard.save();
-        let looks = if changed {
-            account.as_ref()
-                .and_then(|n| guard.accounts.get(n))
-                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-                .map(|c| character_looks(&guard, c))
-        } else {
-            None
-        };
-        if let Some(character) = account.as_ref()
-            .and_then(|n| guard.accounts.get(n))
-            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
-        {
-            to_session.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
-        }
-        if let Some(looks) = looks {
-            broadcast_looks(&guard, session_id, object_id, looks);
-        }
-    }
-    deliver(&state, session_id, to_session);
 }
 
 /// 对目标怪物结算一次伤害，处理死亡、经验与掉落。返回 (怪物名, 经验, 是否死亡)。
@@ -1412,9 +1339,11 @@ mod tests {
         let mut equipment = vec![None; 14];
         equipment[0] = Some(CharacterItem {
             unique_id: 1, item_index: 1, count: 1, current_dura: 10, max_dura: 10,
+            ..Default::default()
         });
         equipment[1] = Some(CharacterItem {
             unique_id: 2, item_index: 45, count: 1, current_dura: 30, max_dura: 30,
+            ..Default::default()
         });
         assert_eq!(character_looks(&guard, &character_with(equipment.clone())), (13, 0, 10, 2));
         // 持久归零的装备不再参与外观（C# RefreshEquipmentStats 的 `CurrentDura == 0` 跳过）。
@@ -1423,6 +1352,7 @@ mod tests {
         // item_view 带上 shape/effect 供客户端纸娃娃使用。
         let view = item_view(&guard, &CharacterItem {
             unique_id: 2, item_index: 45, count: 1, current_dura: 30, max_dura: 30,
+            ..Default::default()
         });
         assert_eq!((view.shape, view.effect), (10, 2));
         drop(guard);

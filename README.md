@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 150 项测试全部通过（client 70、common 34、server 40、tools 6）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 155 项测试全部通过（client 70、common 36、server 43、tools 6）。
 
 ## 目录结构
 
@@ -114,6 +114,7 @@ cargo run -p rustcrystal-client -- \
 | 20 | 玩家交易：协议 `C.DepositTradeItem/RetrieveTradeItem/ChangeTrade/TradeRequest/TradeReply/TradeGold/TradeConfirm/TradeCancel` 与 `S.DepositTradeItem/RetrieveTradeItem/LoseGold/TradeRequest/TradeAccept/TradeGold/TradeItem/TradeConfirm/TradeCancel`；服务端按 C# `PlayerObject` 交易校验（相邻 1 格互相面对、2 秒发起冷却、允许交易开关、背包/交易栏 10 格、金币与背包容量校验、双方锁定后交换、取消/断线归还、背包满走系统邮件）；客户端 `TradeDialog`/`GuestTradeDialog` 原版窗口与交互 |
 | 21 | 服务端背包与交易栏格子操作（仅服务端）：背包改为定长 86 格槽位数组并保持存档向后兼容；按 C# `PlayerObject` 对齐 `C.MoveItem(14)`/`MergeItem(17)`/`SplitItem(21)`/`SortInventory(155)`/`RefreshInventory(158)` 与 `S.MoveItem(37)`/`MergeItem(39)`/`SplitItem(44)`/`SplitItem1(45)`/`InventoryRefresh(282)`，含快捷栏药品/护身符限制、堆叠上限与部分合并、拆分新唯一 ID 与找格顺序、`Type→Index→Name` 选择排序与逐次交换回包、交易栏变更同步对方 |
 | 22 | 服务端攻击模式、PK 与死亡复活（仅服务端）：`C.ChangeAMode(44)`/`ChangePMode(45)`/`TownRevive(68)` 与 `S.ChangeAMode(62)`/`ChangePMode(63)`/`ColourChanged(82)`/`ObjectColourChanged(83)`/`Revived(136)`/`ObjectRevived(137)`，修正 `S.Death(80)` 坐标与朝向；按 C# 对齐六分支 `IsAttackTarget`、`ACAgility` 玩家近战伤害、击杀 +100 PK、棕/黄/红名与 12 秒衰减、`SAFEZONE`/`NOFIGHT`/`NODROPPLAYER`、`DeathDrop`/`RedDeathDrop` 概率掉落、守卫攻击红名与红名 PK 监狱复活 |
+| 23 | 服务端装备穿戴/卸下与绑定保护（仅服务端）：按 C# 修正 `C.EquipItem(18)`/`C.RemoveItem(19)` 与 `S.EquipItem(38)`，新增 `S.RemoveItem(40)`/`S.RefreshItem(148)`；`UserItem` 的鉴定/装备绑定/诅咒/婚戒字段与 `SoulBoundId`/`Bools`/`WeddingRing` 字节布局对齐；从真实 `GameData.db` 读取 `需要鉴定`、`镶嵌孔数` 与全部 `绑定_*` 列；穿戴/卸下按 `CanEquipItem` 校验槽位（右手镯可放护身符）、性别/职业/条件与腕力/负重，支持 `NeedIdentify`/`BindOnEquip` 的 `S.RefreshItem`、诅咒装备与神水解锁、他人灵魂绑定拒绝、目标格必须为空，并在死亡掉落/出售/交易/丢弃中应用 `BindMode` 保护；定长背包存档用 `-` 占位保留空格并兼容旧紧凑档 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -156,5 +157,5 @@ cargo run -p rustcrystal-client -- \
 - 刷怪点按 C# `MapRespawn` 全量生成并逐点计时补刷；`ROUTE[...]` 巡逻路线行走（含路线点停留延时、8 方向逐格靠近）、`TICKS(n)` 全局波次补刷（`Envir/SpawnTick.txt` 玩家数倍率）与 `SAVETIME` 跨重启进度（`Configs/RespawnSaves.txt`）均已接入；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步怪物/NPC/掉落/其他玩家并移除视野外对象；怪物稀有度（`Configs/MonsterRarity.ini`）与 `SpawnMultiplier` 已生效。非实体事件包（移动/受击等）仍广播给同图全部玩家，客户端忽略未知 object_id；当前 MapInfo 数据未配置 `TICKS`/`SAVETIME` 刷怪点（功能由测试覆盖）。
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
 - 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内互换/合并格子的 `MoveItem/MergeItem` 服务端已实现，客户端界面未接入（需先取回再重新放入）。
-- 背包与交易栏格子操作按 C# `PlayerObject` 在服务端完成（定长 86 格、交换、合并、拆分、整理、全量刷新）；客户端尚未接入拖拽交互，装备格 `MoveItem` 以及英雄/仓库/鱼竿/精炼网格未实现。玩家存档向后兼容旧紧凑背包格式。
-- 攻击模式、PK 与死亡复活在服务端按 C# 对齐（六分支目标判定、玩家近战伤害、PK 点/棕黄红名/12 秒衰减、安全区与 `NOFIGHT`、`DeathDrop`/`RedDeathDrop`、`TownRevive` 与红名监狱）；客户端未提供切换模式按钮与死亡界面，行会敌对/宠物模式 AI、武器诅咒与祝福油、绑定/不掉落/租赁/婚礼戒指/封印保护、掉落归属与组队分配均未实现。
+- 背包与交易栏格子操作按 C# `PlayerObject` 在服务端完成（定长 86 格、交换、合并、拆分、整理、全量刷新）；穿戴/卸下已按 C# 对齐 `EquipItem`/`RemoveItem`、`S.RefreshItem`、腕力/负重、鉴定、装备绑定、诅咒与神水解锁及 `BindMode` 保护；客户端尚未接入拖拽交互，`Storage`/`HeroInventory`/`Fishing`/`Refine` 网格与 `EquipSlotItem` 未实现。玩家存档向后兼容旧紧凑背包格式。
+- 攻击模式、PK 与死亡复活在服务端按 C# 对齐（六分支目标判定、玩家近战伤害、PK 点/棕黄红名/12 秒衰减、安全区与 `NOFIGHT`、`DeathDrop`/`RedDeathDrop`、`TownRevive` 与红名监狱及 `DontDeathdrop`/`BreakOnDeath`/`WeddingRing` 保护）；客户端未提供切换模式按钮与死亡界面，行会敌对/宠物模式 AI、武器诅咒与祝福油数值机制、租赁/封印保护、掉落归属与组队分配均未实现。

@@ -7,7 +7,7 @@ use crate::state::{
     bag_add_item, bag_free_slots, bag_items, bag_position_by_uid, bag_take,
     Character, CharacterMagic, RuntimeState, Stage,
 };
-use rustcrystal_common::data::MapInfoEntry;
+use rustcrystal_common::data::{bind_mode, MapInfoEntry};
 use rustcrystal_common::protocol::{
     ids::panel_type, CharacterStatsView, ItemInfoView, ServerMessage, UserItemView,
 };
@@ -439,6 +439,7 @@ fn goods_views(guard: &RuntimeState, script: &NpcScript) -> Vec<UserItemView> {
             grade: info.grade,
             shape: info.shape,
             effect: info.effect,
+            ..Default::default()
         })
     }).collect()
 }
@@ -574,7 +575,9 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
             deliver(state, session_id, to_session);
             return;
         };
-        let ok = count <= have && types_allows(&script, info.kind);
+        // C# PlayerObject.cs:9404：BindMode.DontSell 的物品不可出售。
+        let ok = count <= have && types_allows(&script, info.kind)
+            && (info.bind & bind_mode::DONT_SELL) == 0;
         if !ok {
             if !types_allows(&script, info.kind) {
                 to_session.push(ServerMessage::Chat { message: "这里不收这种物品".into(), chat_type: 1 });

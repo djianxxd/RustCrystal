@@ -238,6 +238,7 @@ fn serve_client(
             trade_gold: 0,
             trade_locked: false,
             next_trade_at: None,
+            unlock_curse: false,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -534,11 +535,11 @@ fn handle(
         ClientMessage::DropItem { unique_id, count } => {
             crate::items::drop_item(state, session_id, unique_id, count);
         }
-        ClientMessage::EquipItem { unique_id, slot } => {
-            crate::items::equip_item(state, session_id, unique_id, slot);
+        ClientMessage::EquipItem { grid, unique_id, to } => {
+            crate::inventory::equip_item(state, logs, session_id, grid, unique_id, to);
         }
-        ClientMessage::RemoveItem { slot } => {
-            crate::items::remove_item(state, session_id, slot);
+        ClientMessage::RemoveItem { grid, unique_id, to } => {
+            crate::inventory::remove_item(state, logs, session_id, grid, unique_id, to);
         }
         ClientMessage::Magic { spell, target_id, .. } => {
             crate::items::cast_magic(state, logs, session_id, spell, target_id);
@@ -1198,11 +1199,14 @@ mod tests {
         fn recv_where<F>(&mut self, mut pred: F) -> ServerMessage
         where F: FnMut(&ServerMessage) -> bool,
         {
+            let mut recent: Vec<String> = Vec::new();
             for _ in 0..1200 {
                 let message = self.recv_raw();
+                recent.push(format!("{message:?}"));
+                if recent.len() > 8 { recent.remove(0); }
                 if pred(&message) { return message; }
             }
-            panic!("未在 1200 个包内收到期望社交包");
+            panic!("未在 1200 个包内收到期望社交包，最近包：{recent:?}");
         }
 
         fn recv_until<F>(&mut self, mut predicate: F) -> ServerMessage
@@ -1355,7 +1359,7 @@ mod tests {
                 | ServerMessage::StatusEffect { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
-                ServerMessage::EquipResult { .. }
+                ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
                 | ServerMessage::EquippedItem { .. } => equip_count += 1,
                 other => panic!("期望世界包，收到 {other:?}"),
             }
@@ -1615,7 +1619,7 @@ mod tests {
             match peer.recv() {
                 ServerMessage::GainedItem(_) => gained += 1,
                 ServerMessage::NewMagic(_) => magics += 1,
-                ServerMessage::EquipResult { .. } | ServerMessage::EquippedItem { .. } => {
+                ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. } | ServerMessage::EquippedItem { .. } => {
                     equips += 1;
                     assert!(equips <= 14, "装备槽最多 14 个");
                 }
@@ -1780,7 +1784,7 @@ mod tests {
                     break;
                 }
                 ServerMessage::NewItemInfo(_) | ServerMessage::GainedItem(_)
-                | ServerMessage::NewMagic(_) | ServerMessage::EquipResult { .. }
+                | ServerMessage::NewMagic(_) | ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
                 | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
@@ -1969,19 +1973,29 @@ mod tests {
                 | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
                 | ServerMessage::ObjectGold { .. } | ServerMessage::StatusEffect { .. }
-                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
+                | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
+                | ServerMessage::MagicLeveled { .. } | ServerMessage::DuraChanged { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. } => {}
                 other => panic!("期望金币包，收到 {other:?}"),
             }
         }
         assert!(gained_gold, "拾取金币应收到 GainGold");
 
         // 卸下装备后应重新下发包含专属属性的 CharacterStats。
-        peer.send(ClientMessage::RemoveItem { slot: 0 });
+        let (equip_uid, free_bag) = {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("effectuser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            let uid = c.equipment[0].as_ref().map(|it| it.unique_id).unwrap_or(0);
+            let free = c.inventory.iter().position(|it| it.is_none()).unwrap_or(6);
+            (uid, free)
+        };
+        peer.send(ClientMessage::RemoveItem { grid: 0, unique_id: equip_uid, to: free_bag as i32 });
         let mut stats_after_unequip = false;
         for _ in 0..60 {
             match peer.recv() {
                 ServerMessage::CharacterStats(_) => { stats_after_unequip = true; break; }
-                ServerMessage::EquipResult { .. } | ServerMessage::Chat { .. }
+                ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. } | ServerMessage::Chat { .. }
                 | ServerMessage::PlayerUpdate { .. } | ServerMessage::EquippedItem { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::HealthChanged { .. } | ServerMessage::ObjectWalk { .. }
@@ -2175,7 +2189,7 @@ mod tests {
                 ServerMessage::ObjectMonster(m) => { got_monsters.insert(m.object_id); }
                 ServerMessage::ObjectNpc(n) => { got_npcs.insert(n.object_id); }
                 ServerMessage::GainedItem(_) | ServerMessage::NewMagic(_)
-                | ServerMessage::NewItemInfo(_) | ServerMessage::EquipResult { .. }
+                | ServerMessage::NewItemInfo(_) | ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
                 | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
@@ -2892,6 +2906,155 @@ mod tests {
         assert_eq!(c.inventory.len(), BAG_SLOTS as usize, "重载后背包应仍为 86 格定长数组");
         assert_eq!(c.inventory.iter().filter(|s| s.is_some()).count(), 6,
             "重载后物品数量应与整理前一致（金创药2 + 魔法药1 + 护身符1 + 木剑2）");
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    /// P0-1 服务端对齐验证：装备穿戴/卸下协议、`CanEquipItem` 槽位与腕力校验、
+    /// 鉴定/装备绑定 `S.RefreshItem`、诅咒装备 + 神秘水解锁、灵魂绑定他人拒绝与存档兼容。
+    #[test]
+    fn equip_identify_bind_and_curse_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-equip-bind-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut peer, index) = login_and_enter(port, "equipuser", "装备测试", 1);
+        peer.discard_world_monsters();
+
+        let (uid_helmet, uid_sword, uid_water, uid_cursed, uid_bound) = {
+            let mut guard = state.lock().unwrap();
+            let mut bag = crate::state::empty_bag();
+            // 神秘头盔 120（NeedIdentify=1）；赤血魔剑 1256（BindOnEquip + DontDeathdrop）；神水 123（Potion.Shape=2）。
+            let helmet = guard.make_item(120, 1).expect("神秘头盔 120 应在真实物品表");
+            let sword = guard.make_item(1256, 1).expect("赤血魔剑 1256 应在真实物品表");
+            let water = guard.make_item(123, 1).expect("神水 123 应在真实物品表");
+            let mut cursed = guard.make_item(221, 1).expect("木剑 221 应在真实物品表");
+            cursed.cursed = true;
+            let mut bound = guard.make_item(1256, 1).unwrap();
+            bound.soul_bound_id = index + 999;
+            let ids = (helmet.unique_id, sword.unique_id, water.unique_id,
+                cursed.unique_id, bound.unique_id);
+            bag[6] = Some(helmet);
+            bag[7] = Some(sword);
+            bag[8] = Some(water);
+            bag[9] = Some(bound);
+            let mut equipment = vec![None; 14];
+            equipment[0] = Some(cursed);
+            let c = guard.accounts.get_mut("equipuser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            // 赤血魔剑需要 35 级且重量 22，提升等级使腕力满足 C# CanEquipItem 校验。
+            c.level = 35;
+            c.equipment = equipment;
+            c.inventory = bag;
+            ids
+        };
+
+        // 1. 槽位类型不符：头盔不能进武器槽 0（C# HumanObject.CanEquipItem:7823）。
+        peer.send(ClientMessage::EquipItem { grid: 1, unique_id: uid_helmet, to: 0 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::EquipItem { .. })),
+            ServerMessage::EquipItem { grid: 1, unique_id, to: 0, success: false } if unique_id == uid_helmet
+        ));
+
+        // 2. 需要鉴定的神秘头盔穿戴：先 S.RefreshItem（identified=true），再 S.EquipItem(success=true)。
+        peer.send(ClientMessage::EquipItem { grid: 1, unique_id: uid_helmet, to: 2 });
+        match peer.recv_where(|m| matches!(m, ServerMessage::RefreshItem { .. })) {
+            ServerMessage::RefreshItem { item, .. } => {
+                assert_eq!(item.unique_id, uid_helmet);
+                assert_eq!(item.item_index, 120);
+                assert!(item.identified, "NeedIdentify 物品穿戴时应下发已鉴定 RefreshItem");
+                assert_eq!(item.soul_bound_id, -1);
+                assert_eq!(item.wedding_ring, -1);
+            }
+            other => panic!("期望 RefreshItem，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::EquipItem { .. })),
+            ServerMessage::EquipItem { grid: 1, unique_id, to: 2, success: true } if unique_id == uid_helmet
+        ));
+
+        // 3. 诅咒装备阻止替换与卸下（C# PlayerObject.cs:6272 / 5714）。
+        peer.send(ClientMessage::EquipItem { grid: 1, unique_id: uid_sword, to: 0 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::EquipItem { .. })),
+            ServerMessage::EquipItem { grid: 1, unique_id, to: 0, success: false } if unique_id == uid_sword
+        ));
+        peer.send(ClientMessage::RemoveItem { grid: 1, unique_id: uid_cursed, to: 20 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::RemoveItem { .. })),
+            ServerMessage::RemoveItem { grid: 1, unique_id, to: 20, success: false } if unique_id == uid_cursed
+        ));
+
+        // 4. 使用神水解锁一次诅咒装备卸下（C# PlayerObject.cs:6645）。
+        peer.send(ClientMessage::UseItem { unique_id: uid_water });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::DeleteItem { .. })),
+            ServerMessage::DeleteItem { unique_id, count: 1 } if unique_id == uid_water
+        ));
+        assert!(state.lock().unwrap().sessions.values()
+            .any(|s| s.account.as_deref() == Some("equipuser") && s.unlock_curse),
+            "神水应设置 UnlockCurse");
+        peer.send(ClientMessage::RemoveItem { grid: 1, unique_id: uid_cursed, to: 20 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::RemoveItem { .. })),
+            ServerMessage::RemoveItem { grid: 1, unique_id, to: 20, success: true } if unique_id == uid_cursed
+        ));
+        assert!(!state.lock().unwrap().sessions.values()
+            .any(|s| s.account.as_deref() == Some("equipuser") && s.unlock_curse),
+            "卸下诅咒装备后 UnlockCurse 应复位");
+
+        // 5. 装备绑定的赤血魔剑穿戴：S.RefreshItem 携带 soul_bound_id=角色 index，随后 S.EquipItem 成功。
+        peer.send(ClientMessage::EquipItem { grid: 1, unique_id: uid_sword, to: 0 });
+        match peer.recv_where(|m| matches!(m, ServerMessage::RefreshItem { .. })) {
+            ServerMessage::RefreshItem { item, .. } => {
+                assert_eq!(item.unique_id, uid_sword);
+                assert_eq!(item.soul_bound_id, index, "BindOnEquip 应绑定当前角色编号");
+            }
+            other => panic!("期望装备绑定 RefreshItem，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::EquipItem { .. })),
+            ServerMessage::EquipItem { grid: 1, unique_id, to: 0, success: true } if unique_id == uid_sword
+        ));
+
+        // 6. 他人灵魂绑定物品不可穿戴（C# PlayerObject.cs:6287）。
+        peer.send(ClientMessage::EquipItem { grid: 1, unique_id: uid_bound, to: 0 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::EquipItem { .. })),
+            ServerMessage::EquipItem { grid: 1, unique_id, to: 0, success: false } if unique_id == uid_bound
+        ));
+
+        // 7. 卸下时目标背包格必须为空（C# PlayerObject.cs:5737 / CanRemoveItem:8711）；格 20 已被诅咒木剑占用。
+        peer.send(ClientMessage::RemoveItem { grid: 1, unique_id: uid_sword, to: 20 });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::RemoveItem { .. })),
+            ServerMessage::RemoveItem { grid: 1, unique_id, to: 20, success: false } if unique_id == uid_sword
+        ));
+
+        runtime.stop();
+        let reloaded = RuntimeState::new(&root, accounts.clone(), true);
+        let c = reloaded.accounts.get("equipuser").unwrap()
+            .characters.iter().find(|c| c.index == index).unwrap();
+        assert_eq!(c.equipment[0].as_ref().unwrap().item_index, 1256);
+        assert_eq!(c.equipment[0].as_ref().unwrap().soul_bound_id, index, "装备绑定应持久化");
+        assert_eq!(c.equipment[2].as_ref().unwrap().item_index, 120);
+        assert!(c.equipment[2].as_ref().unwrap().identified, "鉴定状态应持久化");
+        assert_eq!(c.inventory[20].as_ref().unwrap().unique_id, uid_cursed);
+        assert!(c.inventory[20].as_ref().unwrap().cursed, "诅咒标记应持久化");
         let _ = std::fs::remove_file(&accounts);
     }
 

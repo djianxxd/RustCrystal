@@ -4,9 +4,12 @@
 //! - `MergeItem`：`PlayerObject.cs:7297`
 //! - `SortInventory` / `CompareBagItems`：`PlayerObject.cs:8402` / `8445`
 //! - `SendInventoryRefresh`：`PlayerObject.cs:9126`
+//! - `EquipItem`：`PlayerObject.cs:6175`（含 `HumanObject.CanEquipItem:7947`、鉴定/装备绑定）
+//! - `RemoveItem`：`PlayerObject.cs:5632`（含 `CanRemoveItem:8711`、诅咒/婚戒锁定）
 //!
 //! 当前未对齐范围（C# 支持而本服务端尚无对应系统）：`Storage`（仓库）、
-//! `HeroInventory` / `HeroEquipment`（英雄）、`Fishing`（鱼竿宝石槽）、`Refine`（精炼）。
+//! `HeroInventory` / `HeroEquipment`（英雄）、`Fishing`（鱼竿宝石槽）、`Refine`（精炼）、
+//! `EquipSlotItem`（坐骑/鱼竿/宝石镶嵌槽）。
 
 use crate::items;
 use crate::net::{push_log, send, SharedLog, SharedState};
@@ -15,6 +18,7 @@ use crate::state::{
     AMULET_BELT_MAXIMUM, AMULET_BELT_MINIMUM, BAG_SLOTS, BELT_SIZE, POTION_BELT_MAXIMUM,
     POTION_BELT_MINIMUM, VISIBLE_BAG_SLOTS,
 };
+use rustcrystal_common::data::bind_mode;
 use rustcrystal_common::protocol::ids::grid_type;
 use rustcrystal_common::protocol::{ServerMessage, UserItemView};
 
@@ -457,6 +461,176 @@ pub fn send_inventory_refresh(state: &SharedState, session_id: u64) {
     send(state, session_id, message);
 }
 
+/// `C.EquipItem(18)` → `S.EquipItem(38)`（C# `PlayerObject.EquipItem:6175`），
+/// 校验顺序与 `HumanObject.CanEquipItem:7947`、诅咒/灵魂绑定/鉴定/装备绑定完全一致。
+pub fn equip_item(
+    state: &SharedState,
+    logs: &SharedLog,
+    session_id: u64,
+    grid: u8,
+    unique_id: u64,
+    to: i32,
+) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    let mut looks = None;
+    {
+        let mut guard = state.lock().unwrap();
+        let fail = || ServerMessage::EquipItem { grid, unique_id, to, success: false };
+        let Some((account, index)) = character_key(&guard, session_id) else { return };
+        let (unlock_curse, object_id) = {
+            let Some(s) = guard.sessions.get(&session_id) else { return };
+            (s.unlock_curse, s.object_id)
+        };
+        let Some(mut c) = character_clone(&guard, session_id) else { return };
+        // C# EquipItem 仅接受 Inventory（本服务端尚未实现 Storage/HeroInventory）。
+        if grid != grid_type::INVENTORY || to < 0 || to as usize >= c.equipment.len() {
+            out.push(fail());
+        } else {
+            let to_slot = to as usize;
+            let equip_bind = c.equipment[to_slot].as_ref()
+                .and_then(|it| guard.entities.items.get(&it.item_index))
+                .map(|info| info.bind)
+                .unwrap_or(0);
+            let equip_cursed = c.equipment[to_slot].as_ref().map(|it| it.cursed).unwrap_or(false);
+            let equip_wedding = c.equipment[to_slot].as_ref().map(|it| it.wedding_ring).unwrap_or(-1);
+            // C# PlayerObject.cs:6272 / 6293 / 6299
+            if equip_cursed && !unlock_curse || equip_wedding != -1 || (equip_bind & bind_mode::DONT_STORE) != 0 {
+                out.push(fail());
+            } else {
+                let pos = match position_uid(&c.inventory, unique_id) {
+                    Some(pos) => pos,
+                    None => {
+                        crate::net::send_now(&mut guard, session_id, fail());
+                        return;
+                    }
+                };
+                let mut temp = c.inventory[pos].clone().unwrap();
+                // C# PlayerObject.cs:6287：灵魂绑定他人不可装备。
+                if temp.soul_bound_id != -1 && temp.soul_bound_id != c.index {
+                    out.push(fail());
+                } else if let Some(info) = guard.entities.items.get(&temp.item_index).cloned() {
+                    if let Some(_reason) = guard.equip_block_reason(&c, &info, to_slot, info.weight as i32) {
+                        out.push(fail()); // C# 玩家穿戴失败只回 S.EquipItem{success:false}。
+                    } else {
+                        // C# PlayerObject.cs:6308..6317：先鉴定/装备绑定并逐次下发 S.RefreshItem。
+                        if info.need_identify && !temp.identified {
+                            temp.identified = true;
+                            out.push(ServerMessage::RefreshItem {
+                                item: items::item_view(&guard, &temp),
+                                slots_len: info.slots as usize,
+                            });
+                        }
+                        if (info.bind & bind_mode::BIND_ON_EQUIP) != 0 && temp.soul_bound_id == -1 {
+                            temp.soul_bound_id = c.index;
+                            out.push(ServerMessage::RefreshItem {
+                                item: items::item_view(&guard, &temp),
+                                slots_len: info.slots as usize,
+                            });
+                        }
+                        if equip_cursed && unlock_curse {
+                            if let Some(s) = guard.sessions.get_mut(&session_id) {
+                                s.unlock_curse = false;
+                            }
+                        }
+                        let log_name = c.name.clone();
+                        looks = Some((object_id, items::character_looks(&guard, &c)));
+                        // C# PlayerObject.cs:6322..6326：旧装备回到原背包格，不压缩背包。
+                        let old = c.equipment[to_slot].replace(temp);
+                        c.inventory[pos] = old;
+                        if let Some(acc) = guard.accounts.get_mut(&account) {
+                            if let Some(ch) = acc.characters.iter_mut().find(|ch| ch.index == index) {
+                                ch.inventory = c.inventory;
+                                ch.equipment = c.equipment;
+                            }
+                        }
+                        push_log(logs, format!("[ItemMoved] {} EquipItem {} -> {}", log_name, unique_id, to_slot));
+                        out.push(ServerMessage::EquipItem { grid, unique_id, to, success: true });
+                    }
+                } else {
+                    out.push(fail());
+                }
+            }
+        }
+        if let Some(c) = character_clone(&guard, session_id) {
+            out.push(ServerMessage::CharacterStats(items::stats_message(&guard, &c)));
+        }
+        guard.save();
+        if let Some((object_id, looks)) = looks {
+            items::broadcast_looks(&guard, session_id, object_id, looks);
+        }
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+}
+
+/// `C.RemoveItem(19)` → `S.RemoveItem(40)`（C# `PlayerObject.RemoveItem:5632`），
+/// 含 `CanRemoveItem:8711` 的目标格必须为空、诅咒/婚戒锁定。
+pub fn remove_item(
+    state: &SharedState,
+    logs: &SharedLog,
+    session_id: u64,
+    grid: u8,
+    unique_id: u64,
+    to: i32,
+) {
+    let mut out: Vec<ServerMessage> = Vec::new();
+    let mut looks = None;
+    {
+        let mut guard = state.lock().unwrap();
+        let fail = || ServerMessage::RemoveItem { grid, unique_id, to, success: false };
+        let Some((account, index)) = character_key(&guard, session_id) else { return };
+        let unlock_curse = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
+        let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+        let Some(mut c) = character_clone(&guard, session_id) else { return };
+        let to_slot = to as usize;
+        if grid != grid_type::INVENTORY || to < 0 || to_slot >= c.inventory.len() {
+            out.push(fail());
+        } else {
+            let Some(from_slot) = position_uid(&c.equipment, unique_id) else {
+                crate::net::send_now(&mut guard, session_id, fail());
+                return;
+            };
+            let temp = c.equipment[from_slot].clone().unwrap();
+            // C# PlayerObject.cs:5714 / 5720 / 5732 / 5737
+            if (temp.cursed && !unlock_curse)
+                || temp.wedding_ring != -1
+                || c.inventory[to_slot].is_some()
+            {
+                out.push(fail());
+            } else {
+                if temp.cursed {
+                    if let Some(s) = guard.sessions.get_mut(&session_id) {
+                        s.unlock_curse = false;
+                    }
+                }
+                let log_name = c.name.clone();
+                looks = Some((object_id, items::character_looks(&guard, &c)));
+                c.equipment[from_slot] = None;
+                c.inventory[to_slot] = Some(temp);
+                if let Some(acc) = guard.accounts.get_mut(&account) {
+                    if let Some(ch) = acc.characters.iter_mut().find(|ch| ch.index == index) {
+                        ch.inventory = c.inventory;
+                        ch.equipment = c.equipment;
+                    }
+                }
+                push_log(logs, format!("[ItemMoved] {} RemoveItem {} -> {}", log_name, unique_id, to_slot));
+                out.push(ServerMessage::RemoveItem { grid, unique_id, to, success: true });
+            }
+        }
+        if let Some(c) = character_clone(&guard, session_id) {
+            out.push(ServerMessage::CharacterStats(items::stats_message(&guard, &c)));
+        }
+        guard.save();
+        if let Some((object_id, looks)) = looks {
+            items::broadcast_looks(&guard, session_id, object_id, looks);
+        }
+    }
+    for message in out {
+        send(state, session_id, message);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,7 +656,7 @@ mod tests {
     }
 
     fn item(unique_id: u64, item_index: i32) -> CharacterItem {
-        CharacterItem { unique_id, item_index, count: 1, current_dura: 10, max_dura: 10 }
+        CharacterItem { unique_id, item_index, count: 1, current_dura: 10, max_dura: 10, ..Default::default() }
     }
 
     #[test]
@@ -531,5 +705,51 @@ mod tests {
         assert_eq!(compare_bag_items(&guard, &None, &a), std::cmp::Ordering::Greater);
         assert_eq!(compare_bag_items(&guard, &a, &None), std::cmp::Ordering::Less);
         assert_eq!(compare_bag_items(&guard, &None, &None), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn equip_block_reason_follows_csharp_slot_and_weight_rules() {
+        let mut guard = test_state();
+        let entities = std::sync::Arc::make_mut(&mut guard.entities);
+        // 武器（kind=1，腕力 10）、护身符（kind=8）、头盔（kind=4）。
+        entities.items.insert(1, ItemInfo {
+            id: 1, kind: 1, name: "木剑".into(), weight: 200, ..Default::default()
+        });
+        entities.items.insert(2, ItemInfo {
+            id: 2, kind: 8, name: "护身符".into(), weight: 1, ..Default::default()
+        });
+        entities.items.insert(3, ItemInfo {
+            id: 3, kind: 4, name: "头盔".into(), weight: 1,
+            required_gender: 1, // 男
+            ..Default::default()
+        });
+        let mut c = crate::state::Character {
+            index: 1, gender: 1, class_id: 1, level: 10,
+            equipment: vec![None; 14],
+            inventory: vec![None; BAG_SLOTS as usize],
+            ..Default::default()
+        };
+        // C# HumanObject.CanEquipItem: 槽位类型先判；右手镯槽 6 允许护身符，左手镯槽 5 不允许。
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&1], 2, 200).is_some());
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&2], 5, 1).is_some());
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&2], 6, 1).is_none());
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&2], 9, 1).is_none());
+        // 性别限制（C# MirGender.Male=0 / Female=1；required_gender=1 仅男）。
+        c.gender = 1;
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&3], 2, 1).is_some());
+        c.gender = 0;
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&3], 2, 1).is_none());
+        // 腕力校验：武器 weight 200 超出默认腕力；原装备重 195 时差值 5 可通过。
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&1], 0, 200).is_some());
+        c.equipment[0] = Some(CharacterItem {
+            unique_id: 99, item_index: 1, count: 1, current_dura: 10, max_dura: 10,
+            ..Default::default()
+        });
+        let mut old = guard.entities.items[&1].clone();
+        old.weight = 195;
+        let entities = std::sync::Arc::make_mut(&mut guard.entities);
+        entities.items.insert(99, old);
+        c.equipment[0].as_mut().unwrap().item_index = 99;
+        assert!(guard.equip_block_reason(&c, &guard.entities.items[&1], 0, 5).is_none());
     }
 }

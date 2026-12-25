@@ -1346,18 +1346,28 @@ impl App {
                 self.game.inventory.retain(|v| v.count > 0);
                 if self.game.selected_item == Some(unique_id) { self.game.selected_item = None; }
             }
-            ServerMessage::EquipResult { unique_id, slot, success } => {
+            ServerMessage::EquipItem { unique_id, to, success, .. } => {
                 if success {
                     if let Some(pos) = self.game.inventory.iter().position(|v| v.unique_id == unique_id) {
                         let item = self.game.inventory.remove(pos);
-                        while self.game.equipment.len() <= slot as usize { self.game.equipment.push(None); }
-                        self.game.equipment[slot as usize] = Some((slot, item));
+                        while self.game.equipment.len() <= to as usize { self.game.equipment.push(None); }
+                        self.game.equipment[to as usize] = Some((to as u8, item));
                         self.game.selected_item = None;
                     }
-                } else if let Some(slot_entry) = self.game.equipment.get_mut(slot as usize) {
+                } else if let Some(slot_entry) = self.game.equipment.get_mut(to as usize) {
                     if let Some((_, item)) = slot_entry.take() { self.game.inventory.push(item); }
                 }
             }
+            ServerMessage::RemoveItem { unique_id, to, success, .. } => {
+                if success {
+                    if let Some(slot_entry) = self.game.equipment.get_mut(to as usize) {
+                        if let Some((_, item)) = slot_entry.take() {
+                            if item.unique_id == unique_id { self.game.inventory.push(item); }
+                        }
+                    }
+                }
+            }
+            ServerMessage::RefreshItem { .. } => {}
             ServerMessage::NewMagic(magic) => {
                 if !self.game.magics.iter().any(|m| m.spell == magic.spell) {
                     self.game.magics.push(magic);
@@ -4579,6 +4589,7 @@ mod tests {
             UserItemView {
                 unique_id, item_index, name: name.into(), image, count: 1,
                 current_dura, max_dura: 30, grade, shape, effect,
+                ..Default::default()
             }
         };
         app.handle_event(Ok(ServerMessage::EquippedItem {

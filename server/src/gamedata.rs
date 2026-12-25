@@ -162,7 +162,7 @@ mod tests {
                 visible: std::collections::HashSet::new(), world_ready: true,
                 allow_trade: true, trade_invite: None, trade_partner: None,
                 trade_items: vec![None; crate::state::TRADE_SLOTS], trade_gold: 0,
-                trade_locked: false, next_trade_at: None,
+                trade_locked: false, next_trade_at: None, unlock_curse: false,
                 tx,
             });
             id
