@@ -78,7 +78,12 @@ pub struct MapInfoEntry {
     pub music: u16,
     pub weather: u16,
     pub start: Option<(i32, i32)>,
-    pub safe_zones: Vec<(i32, i32)>,
+    /// C# `SAFEZONE(范围,X,Y)`：每项为 `(size, x, y)`，按切比雪夫距离 `max(|dx|,|dy|) <= size` 判定。
+    pub safe_zones: Vec<(i32, i32, i32)>,
+    /// C# `MapInfo.NoFight`：禁止玩家间与怪物战斗。
+    pub no_fight: bool,
+    /// C# `MapInfo.NoDropPlayer`：玩家死亡不掉落物品。
+    pub no_drop_player: bool,
     pub spawns: Vec<SpawnInfo>,
 }
 
@@ -250,6 +255,14 @@ fn parse_point_pair(raw: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+fn parse_safe_zone(raw: &str) -> Option<(i32, i32, i32)> {
+    let mut parts = raw.split(',');
+    let size = parts.next()?.trim().parse().ok()?;
+    let x = parts.next()?.trim().parse().ok()?;
+    let y = parts.next()?.trim().parse().ok()?;
+    Some((size, x, y))
+}
+
 pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
     let raw = fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
     let text = String::from_utf8_lossy(&raw);
@@ -283,6 +296,8 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 weather: weather_value(&param(rest, "WEATHER").unwrap_or_default()),
                 start: None,
                 safe_zones: Vec::new(),
+                no_fight: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOFIGHT")),
+                no_drop_player: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPPLAYER")),
                 spawns: Vec::new(),
             };
             if let Some(point) = param(rest, "STARTZONE").and_then(|v| parse_point_pair(&v)) {
@@ -297,8 +312,8 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 current.start = Some(point);
             }
         } else if let Some(raw) = line.strip_prefix("SAFEZONE(") {
-            if let Some(point) = raw.trim_end_matches(')').pipe(parse_point_pair) {
-                current.safe_zones.push(point);
+            if let Some(zone) = raw.trim_end_matches(')').pipe(parse_safe_zone) {
+                current.safe_zones.push(zone);
             }
         } else if let Some(raw) = line.strip_prefix("RESPAWN(") {
             let inside = raw.split(')').next().unwrap_or(raw);

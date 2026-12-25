@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 142 项测试全部通过（client 70、common 33、server 33、tools 6）。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace` 共 150 项测试全部通过（client 70、common 34、server 40、tools 6）。
 
 ## 目录结构
 
@@ -12,7 +12,7 @@ rustcrystal/
 ├── common/               # 共享库：协议、数据加载、Lib 图库、怪物枚举、NPC 脚本
 │   └── src/{lib,data,library,monster,protocol,scripts,ui}.rs
 ├── server/               # 服务端：egui 管理窗口 + TCP 服务 + 世界逻辑
-│   └── src/{main,state,net,world,items,inventory,trade,npc,social,rarity,mapinfo}.rs
+│   └── src/{main,state,net,world,items,inventory,trade,pk,npc,social,rarity,mapinfo}.rs
 ├── client/               # SDL3 客户端：登录/选人/游戏画面 + 原版资源纹理
 │   ├── src/{main,ui,gfx}.rs
 │   └── native/           # Windows MSVC 链接用 SDL3.lib 与运行用 SDL3.dll
@@ -113,6 +113,7 @@ cargo run -p rustcrystal-client -- \
 | 19 | 刷怪收尾：`SAVETIME` 跨重启保存 `TICKS` 刷怪进度（`Configs/RespawnSaves.txt`）；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步实体并移除视野外对象；读取 `MonsterRarity.ini` 掷稀有度（HP/防御/攻击/经验/掉落/金币倍率与名字颜色）；`Setup.ini` 的 `SpawnMultiplier` 作用于刷怪数量 |
 | 20 | 玩家交易：协议 `C.DepositTradeItem/RetrieveTradeItem/ChangeTrade/TradeRequest/TradeReply/TradeGold/TradeConfirm/TradeCancel` 与 `S.DepositTradeItem/RetrieveTradeItem/LoseGold/TradeRequest/TradeAccept/TradeGold/TradeItem/TradeConfirm/TradeCancel`；服务端按 C# `PlayerObject` 交易校验（相邻 1 格互相面对、2 秒发起冷却、允许交易开关、背包/交易栏 10 格、金币与背包容量校验、双方锁定后交换、取消/断线归还、背包满走系统邮件）；客户端 `TradeDialog`/`GuestTradeDialog` 原版窗口与交互 |
 | 21 | 服务端背包与交易栏格子操作（仅服务端）：背包改为定长 86 格槽位数组并保持存档向后兼容；按 C# `PlayerObject` 对齐 `C.MoveItem(14)`/`MergeItem(17)`/`SplitItem(21)`/`SortInventory(155)`/`RefreshInventory(158)` 与 `S.MoveItem(37)`/`MergeItem(39)`/`SplitItem(44)`/`SplitItem1(45)`/`InventoryRefresh(282)`，含快捷栏药品/护身符限制、堆叠上限与部分合并、拆分新唯一 ID 与找格顺序、`Type→Index→Name` 选择排序与逐次交换回包、交易栏变更同步对方 |
+| 22 | 服务端攻击模式、PK 与死亡复活（仅服务端）：`C.ChangeAMode(44)`/`ChangePMode(45)`/`TownRevive(68)` 与 `S.ChangeAMode(62)`/`ChangePMode(63)`/`ColourChanged(82)`/`ObjectColourChanged(83)`/`Revived(136)`/`ObjectRevived(137)`，修正 `S.Death(80)` 坐标与朝向；按 C# 对齐六分支 `IsAttackTarget`、`ACAgility` 玩家近战伤害、击杀 +100 PK、棕/黄/红名与 12 秒衰减、`SAFEZONE`/`NOFIGHT`/`NODROPPLAYER`、`DeathDrop`/`RedDeathDrop` 概率掉落、守卫攻击红名与红名 PK 监狱复活 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
 
@@ -126,6 +127,7 @@ cargo run -p rustcrystal-client -- \
 - 交易：与目标玩家相邻 1 格且互相面对，点击聊天控制条的交易按钮发起；对方在确认框同意后弹出双方交易窗口：左键选中背包物品再点自己交易栏格子放入（右键背包物品也可直接放入首个空格），右键交易栏物品取回，点击金币标签输入要放入的金币数；点确认按钮锁定（再点解锁），双方锁定后自动校验并交换物品与金币；关闭按钮或 `Esc` 取消并归还物品金币（背包满时邮件退回）；对方断线、离开范围或不再面对时自动取消
 - 大地图：左键在当前地图自动寻路（A*，逐格走并在地图显示路径点）；右键坐标传送需佩戴传送戒指（服务端校验可走格与 1 秒冷却），任意手动移动会中断自动寻路
 - 背包：`B` 键开关；背包内可使用、装备、丢弃；装备栏可卸下
+- PK（服务端已按 C# 对齐，客户端模式切换按钮/死亡界面未接入）：默认和平模式不可攻击其他玩家；可用协议 `C.ChangeAMode` 切换六模式（Peace/Group/Guild/EnemyGuild/RedBrown/All），安全区与 `NOFIGHT` 地图禁止战斗；击杀玩家 +100 PK 点（每 12 秒衰减 1 点），PK≥200 为红名并会被守卫攻击；死亡后按普通或红名规则掉落，回城复活发 `C.TownRevive`，红名会被送往 `[PKTown]` 地图 3 的 `(848,677)`
 - 技能：数字键 `1`–`8` 施放；技能栏 `F1`–`F8`（第二栏默认 `Ctrl+F1`–`F8`，可在设置中切换为按住 `~` + `F1`–`F8`）
 - 系统设置：主界面设置按钮或 `F12` / `O`（技能模式、技能栏/特效/掉落名/角色名/HP 文本开关、音量条、窗口缩放）
 - 主菜单：主界面菜单按钮（退出游戏 / 登出）
@@ -155,3 +157,4 @@ cargo run -p rustcrystal-client -- \
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
 - 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内互换/合并格子的 `MoveItem/MergeItem` 服务端已实现，客户端界面未接入（需先取回再重新放入）。
 - 背包与交易栏格子操作按 C# `PlayerObject` 在服务端完成（定长 86 格、交换、合并、拆分、整理、全量刷新）；客户端尚未接入拖拽交互，装备格 `MoveItem` 以及英雄/仓库/鱼竿/精炼网格未实现。玩家存档向后兼容旧紧凑背包格式。
+- 攻击模式、PK 与死亡复活在服务端按 C# 对齐（六分支目标判定、玩家近战伤害、PK 点/棕黄红名/12 秒衰减、安全区与 `NOFIGHT`、`DeathDrop`/`RedDeathDrop`、`TownRevive` 与红名监狱）；客户端未提供切换模式按钮与死亡界面，行会敌对/宠物模式 AI、武器诅咒与祝福油、绑定/不掉落/租赁/婚礼戒指/封印保护、掉落归属与组队分配均未实现。

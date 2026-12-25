@@ -36,6 +36,9 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(state: SharedState, logs: SharedLog, maps: Vec<MapInfoEntry>) -> Self {
+        if let Ok(mut guard) = state.lock() {
+            guard.maps = maps.clone();
+        }
         Self {
             state,
             logs,
@@ -449,6 +452,16 @@ fn handle(
                         exp: 0,
                         gold,
                         pk_points: 0,
+                        a_mode: crate::pk::attack_mode::PEACE,
+                        p_mode: crate::pk::pet_mode::BOTH,
+                        dead: false,
+                        brown_until_ms: 0,
+                        pk_point_at_ms: 0,
+                        last_hitter: 0,
+                        last_hit_at_ms: 0,
+                        bind_map: guard.start_map.clone(),
+                        bind_x: guard.start_pos.0,
+                        bind_y: guard.start_pos.1,
                         inventory,
                         equipment,
                         magics,
@@ -557,6 +570,15 @@ fn handle(
         }
         ClientMessage::RefreshInventory => {
             crate::inventory::send_inventory_refresh(state, session_id);
+        }
+        ClientMessage::ChangeAMode { mode } => {
+            crate::pk::change_a_mode(state, session_id, mode);
+        }
+        ClientMessage::ChangePMode { mode } => {
+            crate::pk::change_p_mode(state, session_id, mode);
+        }
+        ClientMessage::TownRevive => {
+            crate::pk::town_revive(state, logs, maps.clone(), session_id);
         }
         ClientMessage::DepositTradeItem { from, to } => {
             crate::trade::deposit(state, logs, session_id, from, to);
@@ -779,8 +801,15 @@ fn enter_game(
         credit: 0,
     }));
     send(state, session_id, ServerMessage::UserLocation { x, y, direction: character.direction });
-    // 原版进游戏下发 SwitchGroup（默认允许组队）。
+    // 原版进游戏下发 SwitchGroup（默认允许组队）与当前攻击/宠物模式（C# PlayerObject.cs:1310）。
     send(state, session_id, ServerMessage::SwitchGroup { allow: true });
+    send(state, session_id, ServerMessage::ChangeAMode { mode: character.a_mode });
+    send(state, session_id, ServerMessage::ChangePMode { mode: character.p_mode });
+    if character.dead {
+        send(state, session_id, ServerMessage::Death {
+            x, y, direction: character.direction,
+        });
+    }
 
     let (weapon, weapon_effect, armour, wing_effect) = {
         let guard = state.lock().unwrap();
@@ -860,6 +889,7 @@ pub fn teleport_player(
             let Some(character) = guard.accounts.get(&account_name)
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == session.char_index))
             else { return false };
+            if character.dead { return false; } // C# Dead 状态下不可传送，须先 TownRevive
             let (weapon, weapon_effect, armour, wing_effect) =
                 crate::items::character_looks(&guard, character);
             (character.map.clone(), session.object_id, account_name, session.char_index,
@@ -1022,6 +1052,7 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
         let Some(current) = account.as_ref()
             .and_then(|name| guard.accounts.get(name))
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index)) else { return };
+        if current.dead { return; } // C# CanMove：Dead 不可移动
         (current.x, current.y)
     };
     let mut moved = false;
@@ -1322,6 +1353,7 @@ mod tests {
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
                 | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 ServerMessage::EquipResult { .. }
                 | ServerMessage::EquippedItem { .. } => equip_count += 1,
@@ -1593,6 +1625,7 @@ mod tests {
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
                 ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => { done = true; }
                 other => panic!("期望进图包，收到 {other:?}"),
             }
@@ -1626,6 +1659,7 @@ mod tests {
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
                 | ServerMessage::StatusEffect { .. }
+                | ServerMessage::NewMagic(_)
                 | ServerMessage::ObjectTurn { .. } => {}
                 other => panic!("期望技能包，收到 {other:?}"),
             }
@@ -1752,6 +1786,7 @@ mod tests {
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望进图包，收到 {other:?}"),
             }
@@ -1836,6 +1871,7 @@ mod tests {
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
                 | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望治疗包，收到 {other:?}"),
             }
@@ -1861,6 +1897,7 @@ mod tests {
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
                 | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望中毒包，收到 {other:?}"),
             }
@@ -1954,6 +1991,7 @@ mod tests {
                 | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
                 | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望属性包，收到 {other:?}"),
             }
@@ -2140,6 +2178,7 @@ mod tests {
                 | ServerMessage::NewItemInfo(_) | ServerMessage::EquipResult { .. }
                 | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::SwitchGroup { .. } | ServerMessage::WorldMapSetupInfo { .. }
                 | ServerMessage::GuildStatus(_) | ServerMessage::GuildNoticeChange { .. }
                 | ServerMessage::GuildMemberChange { .. } | ServerMessage::LoverUpdate { .. }
@@ -2853,6 +2892,178 @@ mod tests {
         assert_eq!(c.inventory.len(), BAG_SLOTS as usize, "重载后背包应仍为 86 格定长数组");
         assert_eq!(c.inventory.iter().filter(|s| s.is_some()).count(), 6,
             "重载后物品数量应与整理前一致（金创药2 + 魔法药1 + 护身符1 + 木剑2）");
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    /// P0-2 服务端对齐验证：攻击模式切换、PK 击杀 +100、棕/黄/红名、死亡掉落、
+    /// `C.TownRevive` 与红名 PK 监狱传送，全部使用真实 Crystal 数据与双 TCP 连接。
+    #[test]
+    fn pk_mode_death_revive_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-pk-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0" || m.file == "3").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut a, a_index) = login_and_enter(port, "pk_a", "PK甲", 1);
+        let (mut b, b_index) = login_and_enter(port, "pk_b", "PK乙", 1);
+        a.discard_world_monsters();
+        b.discard_world_monsters();
+
+        // 1. ChangeAMode / ChangePMode 严格按 C# 包号与字节回环。
+        a.send(ClientMessage::ChangeAMode { mode: crate::pk::attack_mode::ALL });
+        assert!(matches!(
+            a.recv_where(|m| matches!(m, ServerMessage::ChangeAMode { mode: 5 })),
+            ServerMessage::ChangeAMode { mode: 5 }
+        ));
+        a.send(ClientMessage::ChangePMode { mode: crate::pk::pet_mode::NONE });
+        assert!(matches!(
+            a.recv_where(|m| matches!(m, ServerMessage::ChangePMode { mode: 3 })),
+            ServerMessage::ChangePMode { mode: 3 }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
+            assert_eq!(ca.a_mode, 5);
+            assert_eq!(ca.p_mode, 3);
+        }
+
+        // 2. 放到非安全区相邻可走格；清空乙的防御与装备，确保甲方必定命中。
+        let setup = {
+            let mut guard = state.lock().unwrap();
+            let grid = guard.grid.clone().unwrap();
+            assert!(grid.is_walkable(288, 616) && grid.is_walkable(289, 616), "测试格应可走");
+            assert!(!crate::pk::in_safe_zone(&guard, "0", 288, 616), "测试格应在安全区外");
+            let cb = guard.accounts.get_mut("pk_b").unwrap()
+                .characters.iter_mut().find(|c| c.index == b_index).unwrap();
+            cb.x = 289;
+            cb.y = 616;
+            cb.equipment = vec![None; 14];
+            cb.hp = 1;
+            let ca = guard.accounts.get_mut("pk_a").unwrap()
+                .characters.iter_mut().find(|c| c.index == a_index).unwrap();
+            ca.x = 288;
+            ca.y = 616;
+            (guard.sessions.values().find(|s| s.account.as_deref() == Some("pk_a")).unwrap().id,
+             guard.sessions.values().find(|s| s.account.as_deref() == Some("pk_b")).unwrap().id)
+        };
+        let (a_sid, b_sid) = setup;
+        // 3. 首次击杀：乙收到 S.Death，甲获得棕名（C# GetNameColour 中棕名优先于 100 PK 黄名）。
+        a.send(ClientMessage::Attack { direction: 2, spell: 0 });
+        assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
+                         ServerMessage::Death { x: 289, y: 616, .. }));
+        let colour = a.recv_where(|m| matches!(m, ServerMessage::ColourChanged { .. }));
+        assert!(matches!(colour, ServerMessage::ColourChanged { name_colour: crate::pk::name_colour::SADDLE_BROWN }),
+            "C# GetNameColour 中棕名优先于 100 PK 黄名");
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
+            let cb = guard.accounts.get("pk_b").unwrap().characters.iter().find(|c| c.index == b_index).unwrap();
+            assert_eq!(ca.pk_points, 100, "击杀玩家应加 100 PK 点");
+            assert!(cb.dead && cb.hp == 0, "被击杀玩家应进入死亡状态");
+        }
+        // 4. 乙回城复活：满血、dead=false、收到 S.Revived。
+        b.send(ClientMessage::TownRevive);
+        let revived = b.recv_where(|m| matches!(m, ServerMessage::Revived));
+        assert!(matches!(revived, ServerMessage::Revived));
+        {
+            let guard = state.lock().unwrap();
+            let cb = guard.accounts.get("pk_b").unwrap().characters.iter().find(|c| c.index == b_index).unwrap();
+            assert!(!cb.dead && cb.hp > 0, "TownRevive 后应复活并回满血");
+        }
+        // 5. 第二次击杀：甲 PK 达 200 变红名。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.sessions.get_mut(&a_sid).unwrap().next_attack_at = None;
+            let cb = guard.accounts.get_mut("pk_b").unwrap()
+                .characters.iter_mut().find(|c| c.index == b_index).unwrap();
+            cb.x = 289;
+            cb.y = 616;
+            cb.hp = 1;
+            // 跳过 C# 的 BrownTime 灰名保护窗口，验证连续击杀的 PK 累计。
+            cb.brown_until_ms = 0;
+        }
+        a.send(ClientMessage::Attack { direction: 2, spell: 0 });
+        assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
+                         ServerMessage::Death { .. }));
+        let red = a.recv_where(|m| matches!(m, ServerMessage::ColourChanged { name_colour: crate::pk::name_colour::RED }));
+        assert!(matches!(red, ServerMessage::ColourChanged { name_colour: crate::pk::name_colour::RED }));
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
+            assert_eq!(ca.pk_points, 200, "两次击杀后应为红名");
+        }
+        // 6. 乙切 All 反杀红名甲（PK > 200）：验证 RedDeathDrop 背包全掉与红名 PK 监狱复活。
+        b.send(ClientMessage::ChangeAMode { mode: crate::pk::attack_mode::ALL });
+        assert!(matches!(
+            b.recv_where(|m| matches!(m, ServerMessage::ChangeAMode { mode: 5 })),
+            ServerMessage::ChangeAMode { mode: 5 }
+        ));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.sessions.get_mut(&b_sid).unwrap().next_attack_at = None;
+            let template = guard.entities.items.keys().copied().next().unwrap_or(658);
+            let items: Vec<_> = (0..3).filter_map(|_| guard.make_item(template, 1)).collect();
+            let ca = guard.accounts.get_mut("pk_a").unwrap()
+                .characters.iter_mut().find(|c| c.index == a_index).unwrap();
+            ca.x = 288;
+            ca.y = 616;
+            ca.hp = 1;
+            ca.pk_points = 201; // 超过 C# Die 的 RedDeathDrop 阈值 200
+            ca.equipment = vec![None; 14];
+            for (slot, item) in items.into_iter().enumerate() {
+                ca.inventory[crate::state::BELT_SIZE + slot] = Some(item);
+            }
+            let cb = guard.accounts.get_mut("pk_b").unwrap()
+                .characters.iter_mut().find(|c| c.index == b_index).unwrap();
+            cb.x = 289;
+            cb.y = 616;
+            cb.equipment = vec![None; 14];
+        }
+        b.send(ClientMessage::Attack { direction: 6, spell: 0 });
+        assert!(matches!(a.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
+                         ServerMessage::Death { x: 288, y: 616, .. }));
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
+            assert!(ca.dead, "红名甲应进入死亡状态");
+            assert_eq!(crate::state::bag_items(&ca.inventory).count(), 0,
+                "C# RedDeathDrop 应掉光红名玩家背包所有未绑定物品");
+        }
+
+        // 7. 红名回城复活应被送往 [PKTown] 地图 3 的 (848,677)。
+        a.send(ClientMessage::TownRevive);
+        let map_changed = a.recv_where(|m| matches!(m, ServerMessage::MapChanged { .. }));
+        match map_changed {
+            ServerMessage::MapChanged { info, x, y, .. } => {
+                assert_eq!(info.file_name, "3", "红名复活应进入 PK 监狱地图");
+                assert_eq!((x, y), (848, 677), "红名复活坐标应取 Setup.ini [PKTown]");
+            }
+            other => panic!("期望 MapChanged，收到 {other:?}"),
+        }
+        assert!(matches!(a.recv_where(|m| matches!(m, ServerMessage::Revived)), ServerMessage::Revived));
+        {
+            let guard = state.lock().unwrap();
+            let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
+            assert_eq!(ca.map, "3");
+            assert!(!ca.dead && ca.hp > 0);
+        }
+        let _ = (a_sid, b_sid);
+
+        runtime.stop();
         let _ = std::fs::remove_file(&accounts);
     }
 

@@ -1,8 +1,9 @@
 //! 服务端内存状态与演示账号库。
 
 use rustcrystal_common::data::{
-    load_game_entities, load_map_grid, GameEntities, MapGrid, RoutePoint, SpawnInfo,
+    load_game_entities, load_map_grid, GameEntities, MapGrid, MapInfoEntry, RoutePoint, SpawnInfo,
 };
+use crate::pk::PkConfig;
 use crate::rarity::MonsterRarity;
 use rustcrystal_common::protocol::SelectInfo;
 use std::time::{Duration, Instant};
@@ -59,6 +60,24 @@ pub struct Character {
     pub gold: u32,
     /// PK 值：C# `PlayerObject.PKPoints`，达到 200 为红名，守卫才会攻击。
     pub pk_points: i32,
+    /// 攻击模式（C# `AttackMode`：0 Peace / 1 Group / 2 Guild / 3 EnemyGuild / 4 RedBrown / 5 All）。
+    pub a_mode: u8,
+    /// 宠物模式（C# `PetMode`：0 Both / 1 MoveOnly / 2 AttackOnly / 3 None / 4 FocusMasterTarget）。
+    pub p_mode: u8,
+    /// 是否死亡（C# `PlayerObject.Dead`），死后需 `C.TownRevive` 复活。
+    pub dead: bool,
+    /// 棕名截止时刻（C# `BrownTime`，基于 `RuntimeState.time_ms`）。
+    pub brown_until_ms: u64,
+    /// 上次 PK 点衰减时刻（C# `PKPointTime`）。
+    pub pk_point_at_ms: u64,
+    /// 最后击中自己的攻击者 object_id（C# `LastHitter`）。
+    pub last_hitter: u32,
+    /// `LastHitter` 失效时刻（C# `LastHitTime = now + 10000`）。
+    pub last_hit_at_ms: u64,
+    /// 绑定复活点（C# `BindMapIndex` / `BindLocation`）。
+    pub bind_map: String,
+    pub bind_x: i32,
+    pub bind_y: i32,
     pub inventory: Bag,
     pub equipment: Vec<Option<CharacterItem>>,
     pub magics: Vec<CharacterMagic>,
@@ -780,6 +799,12 @@ pub struct RuntimeState {
     pub monster_rarity: MonsterRarity,
     /// 刷怪数量倍率（C# `Envir.SpawnMultiplier`，`Setup.ini [Game] SpawnMultiplier`）。
     pub spawn_multiplier: i32,
+    /// 地图元数据（`Envir/MapInfo.txt`），提供安全区与 `NoFight` 判定。
+    pub maps: Vec<MapInfoEntry>,
+    /// 服务端逻辑时钟（毫秒，C# `Envir.Time`），每 world tick 递增 250ms。
+    pub time_ms: u64,
+    /// PK / 死亡掉落 / 红名监狱配置（C# `Setup.ini`）。
+    pub pk_config: PkConfig,
 }
 
 impl RuntimeState {
@@ -826,6 +851,9 @@ impl RuntimeState {
             respawn_saves,
             monster_rarity: MonsterRarity::load(root),
             spawn_multiplier: crate::rarity::load_spawn_multiplier(root),
+            maps: Vec::new(),
+            time_ms: 0,
+            pk_config: PkConfig::load(root),
         }
     }
 
@@ -1358,6 +1386,16 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     mentee_exp: parts.get(19).and_then(|v| v.parse().ok()).unwrap_or(0),
                     allow_marriage: parts.get(20).map(|v| *v == "1").unwrap_or(true),
                     allow_mentor: parts.get(21).map(|v| *v == "1").unwrap_or(true),
+                    a_mode: parts.get(23).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    p_mode: parts.get(24).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    dead: parts.get(25).map(|v| *v == "1").unwrap_or(false),
+                    bind_map: parts.get(26).copied().unwrap_or("0").to_string(),
+                    bind_x: parts.get(27).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    bind_y: parts.get(28).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    brown_until_ms: 0,
+                    pk_point_at_ms: 0,
+                    last_hitter: 0,
+                    last_hit_at_ms: 0,
                 });
             }
         }
@@ -1448,13 +1486,15 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
             let mag = c.magics.iter()
                 .map(|m| format!("{}:{}:{}:{}", m.spell, m.level, m.experience, m.key))
                 .collect::<Vec<_>>().join("|");
-            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
                 inv, equ, mag, c.gold,
                 c.lover_index, c.lover_date, c.mentor_index, c.mentee_exp,
                 if c.allow_marriage { 1 } else { 0 },
-                if c.allow_mentor { 1 } else { 0 }, c.pk_points)
+                if c.allow_mentor { 1 } else { 0 }, c.pk_points,
+                c.a_mode, c.p_mode, if c.dead { 1 } else { 0 },
+                c.bind_map, c.bind_x, c.bind_y)
         }).collect::<Vec<_>>().join(";");
         let friends = account.friends.iter().map(|f| {
             format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },

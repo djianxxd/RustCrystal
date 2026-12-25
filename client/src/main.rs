@@ -1295,7 +1295,7 @@ impl App {
                 // 服务端触发音效（NPC 脚本 / 等级提升等，对应 C# `S.PlaySound`）。
                 if let Some(engine) = &self.sound { engine.play(sound); }
             }
-            ServerMessage::Death => {
+            ServerMessage::Death { .. } => {
                 self.game.push_chat("你阵亡了，已在出生点复活".into(), 2);
                 let die = if self.game.gender == 1 { 10145 } else { 10144 };
                 if let Some(engine) = &self.sound { engine.play(die); }

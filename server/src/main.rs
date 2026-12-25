@@ -4,6 +4,7 @@ mod items;
 mod mapinfo;
 mod net;
 mod npc;
+mod pk;
 mod rarity;
 mod social;
 mod state;

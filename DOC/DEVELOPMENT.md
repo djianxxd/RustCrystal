@@ -195,3 +195,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
   - `send_inventory_refresh` 对照 `PlayerObject.cs:9126`：由 `C.RefreshInventory(158)` 触发，下发定长 86 项 `S.InventoryRefresh`（空格为 `exists=false`）。
 - 测试：`common` 协议布局回环测试；`inventory.rs` 单元测试 `sort_comparison_follows_csharp_type_index_name_and_empty_last`（空格排末尾、Type→Index→Name 排序、相同物品判等）；`net.rs` 真实 `GameData.db` + 双 TCP 端到端 `inventory_grid_operations_end_to_end`（交换、快捷栏非法放置拒绝、合并部分/全部、拆分生成新唯一 ID 与正确落位、整理交换包序列与 `S.InventoryRefresh` 全量槽位核对、跨会话持久化）。全量 142 项通过（client 70 / common 33 / server 33 / tools 6），`cargo build --workspace` 通过。
 - 未覆盖：客户端拖拽交互（本次按任务要求不做）、装备格 `Equipment` 的 `MoveItem` 与英雄/仓库/鱼竿/精炼网格（C# `PlayerObject.cs` 支持而本服务端尚无对应系统）、物品绑定/锁定、装备与交易栏之间的 `MergeItem` 完整边界用例。
+
+
+## 攻击模式、PK 与死亡复活（阶段 30）
+- 背景：按 `DOC/AI_STRICT_DEV_PROMPT.md` 的 P0 第 2 项推进服务端；此前 `Character.pk_points` 虽存在但从未变动，玩家死亡靠「瞬间满血传回出生点」纵切近似，六分支 `IsAttackTarget`、安全区、死亡掉落与 `TownRevive` 全缺。本次仅做服务端（含 `common` 协议层），**客户端不做**。
+- 协议（`common/src/protocol.rs`）：新增 `C.ChangeAMode(44)` / `C.ChangePMode(45)` / `C.TownRevive(68)`，新增 `S.ChangeAMode(62)` / `S.ChangePMode(63)` / `S.ColourChanged(82)` / `S.ObjectColourChanged(83)` / `S.Revived(136)` / `S.ObjectRevived(137)`，并修正原有 `S.Death(80)` 补齐 C# 的 `Location(X,Y)` + `Direction` 字段；新增 `pk_and_revive_packets_match_csharp_layout` 逐字节与回环校验。
+- 数据解析（`common/src/data.rs`）：`MapInfoEntry.safe_zones` 由 `(x,y)` 改为 `(size,x,y)` 解析 `SAFEZONE(范围,X,Y)`，新增 `no_fight` / `no_drop_player` 标志解析（真实 `MapInfo.txt` 中 `NOFIGHT` / `NODROPPLAYER` 地图）。
+- 状态与存档（`server/src/state.rs`）：`Character` 增加 `a_mode`/`p_mode`/`dead`/`brown_until_ms`/`pk_point_at_ms`/`last_hitter`/`last_hit_at_ms`/`bind_map`/`bind_x`/`bind_y`，账号存档末尾追加 6 个字段并保持旧档向后兼容；`RuntimeState` 增加 `maps`、`time_ms`（C# `Envir.Time`，每 250ms 主循环步进）、`pk_config`。
+- 服务端逻辑（新建 `server/src/pk.rs`，`main.rs` 注册，`net.rs` 分发 3 个包）：
+  - `is_attack_target` 对照 `PlayerObject.cs:5261`：Dead/同图/安全区/`NoFight` 前置拦截，`All`/`Group`/`Guild`/`EnemyGuild`/`Peace`/`RedBrown` 六分支；玩家间近战伤害对照 `HumanObject.Attack:2935` + `Attacked:7224` + `MapObject.GetArmour:476`（`ACAgility` 命中判定、`GetAttackPower`/`GetDefencePower`、暴击、`armour >= damage` 判 Miss）。
+  - `on_player_hit` / `handle_player_death` 对照 `HumanObject.cs:7331` 与 `PlayerObject.cs:642`：`LastHitter` 10 秒、攻击者棕名 60 秒、击杀玩家 +100 PK 点并发 `S.ColourChanged`/`S.ObjectColourChanged`；`name_colour` 按 C# `GetNameColour` 顺序（红 200 → 棕名 → 黄 100 → 白）。
+  - `process_pk_timers` 对照 `MapObject.cs:212`：`Setup.ini [Game] PKDelay=12` 秒衰减 1 点，`LastHitter` 到期清理。
+  - `death_drop` 对照 `HumanObject.cs:1427` / `PlayerObject.cs:732`：`DeathDrop`（装备堆叠 `RandomomRange(10,8)`、单件 1/30；背包堆叠 `RandomomRange(10,8)`、单件 1/10）与 `RedDeathDrop`（PK>200 装备 `RandomomRange(10,4)`/单件 1/10、背包全掉），按 `Settings.DropRange=4` 生成地面物品并给死者发 `S.DeleteItem`；`NODROPPLAYER` 地图与死亡状态不触发掉落。
+  - `town_revive` 对照 `PlayerObject.cs:1523`：PK>=200 送 `Setup.ini [PKTown]`（地图 `3` 盟重省 `(848,677)`），否则回绑定点；满血满蓝、发 `S.MapChanged`/`S.Revived`/`S.ObjectRevived{effect:true}`/`S.HealthChanged`；死亡状态下禁止移动/攻击/传送，怪物 AI 不再选中死亡或安全区玩家。
+- 测试：`common` 协议包布局回环；`pk.rs` 单元测试（`PkConfig` 读取真实 Setup.ini、`RandomomRange` 二项分布、`GetNameColour` 阈值、真实 MapInfo 安全区与 NOFIGHT、PK 衰减与 LastHitter 过期、六分支 `IsAttackTarget`）；`net.rs` 真实 `GameData.db` + 双 TCP 端到端 `pk_mode_death_revive_end_to_end`（模式切换、和平与全体模式、两次击杀 +100 PK 与棕/红名、`S.Death`、乙回城复活、乙反杀红名甲触发 `RedDeathDrop` 背包全掉、甲红名复活进地图 3 `(848,677)`）。全量 150 项通过（client 70 / common 34 / server 40 / tools 6），`cargo build --workspace` 通过。
+- 未覆盖：客户端攻击模式切换 UI 与死亡界面/原地复活选项、行会敌对战与 `WarZone`、宠物模式 AI、武器诅咒/祝福油/绑定/不掉落/租赁/婚礼戒指/封印保护、掉落归属与组队分配、非实体事件包按视野裁剪。

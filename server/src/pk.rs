@@ -1,0 +1,802 @@
+//! 攻击模式、PK 点、红名/棕名、死亡掉落与回城复活。
+//!
+//! 严格对照 C# `Crystal` 服务端：
+//! - `AttackMode` / `PetMode`：`Shared/Enums.cs:992,1002`
+//! - `ChangeAMode` / `ChangePMode`：`MirConnection.cs:2005,2013`
+//! - `PlayerObject.IsAttackTarget` / `IsFriendlyTarget`：`PlayerObject.cs:5261,5329`
+//! - `PlayerObject.Die` / `RedDeathDrop` / `TownRevive` / `GetNameColour`：
+//!   `PlayerObject.cs:642,732,1523,1528`
+//! - `HumanObject.DeathDrop` / `Attacked` / `GetArmour`：
+//!   `HumanObject.cs:1427,7224,7331`、`MapObject.cs:212,476`
+//! - 配置：`Setup.ini [Game] PKDelay / [PKTown] / [DropGold]`，`MapInfo.txt SAFEZONE/NOFIGHT/NODROPPLAYER`
+
+use crate::net::{push_log, send, send_now, SharedLog, SharedState};
+use crate::state::{Character, CharacterItem, RuntimeState, Stage};
+use rustcrystal_common::data::{IniConfig, MapInfoEntry};
+use rustcrystal_common::protocol::{ObjectItemPacket, ServerMessage};
+use std::path::Path;
+
+/// C# `AttackMode`（`Shared/Enums.cs:992`）。
+pub mod attack_mode {
+    pub const PEACE: u8 = 0;
+    pub const GROUP: u8 = 1;
+    pub const GUILD: u8 = 2;
+    pub const ENEMY_GUILD: u8 = 3;
+    pub const RED_BROWN: u8 = 4;
+    pub const ALL: u8 = 5;
+}
+
+/// C# `PetMode`（`Shared/Enums.cs:1002`）；完整枚举保留，宠物 AI 后续接入。
+#[allow(dead_code)]
+pub mod pet_mode {
+    pub const BOTH: u8 = 0;
+    pub const MOVE_ONLY: u8 = 1;
+    pub const ATTACK_ONLY: u8 = 2;
+    pub const NONE: u8 = 3;
+    pub const FOCUS_MASTER_TARGET: u8 = 4;
+}
+
+/// `.NET Color.ToArgb()`（`0xAARRGGBB`），与 `S.ColourChanged` / `S.ObjectColourChanged` 一致。
+pub mod name_colour {
+    pub const RED: u32 = 0xFFFF_0000;
+    pub const SADDLE_BROWN: u32 = 0xFF8B_4513;
+    pub const YELLOW: u32 = 0xFFFF_FF00;
+    pub const WHITE: u32 = 0xFFFF_FFFF;
+}
+
+/// C# `Settings.PKDelay`（秒）、`Settings.PKTownMapName/PositionX/Y`、`Settings.DropRange`。
+#[derive(Clone, Debug)]
+pub struct PkConfig {
+    pub pk_delay_ms: u64,
+    pub pk_town_map: String,
+    pub pk_town_x: i32,
+    pub pk_town_y: i32,
+    pub drop_range: i32,
+}
+
+impl Default for PkConfig {
+    fn default() -> Self {
+        Self {
+            pk_delay_ms: 12_000,
+            pk_town_map: "3".to_string(),
+            pk_town_x: 848,
+            pk_town_y: 677,
+            drop_range: 4,
+        }
+    }
+}
+
+impl PkConfig {
+    pub fn load(root: &Path) -> Self {
+        let mut config = Self::default();
+        let Ok(ini) = IniConfig::load(&root.join("Configs").join("Setup.ini")) else {
+            return config;
+        };
+        config.pk_delay_ms = (ini.i32("Game", "PKDelay", 12).max(1) as u64) * 1000;
+        config.pk_town_map = ini.get_or("PKTown", "PKTownMapName", &config.pk_town_map).to_string();
+        config.pk_town_x = ini.i32("PKTown", "PKTownPositionX", config.pk_town_x);
+        config.pk_town_y = ini.i32("PKTown", "PKTownPositionY", config.pk_town_y);
+        config.drop_range = ini.i32("Game", "DropRange", config.drop_range).clamp(0, 20);
+        config
+    }
+}
+
+/// 角色当前 `MapInfoEntry`（按地图文件名匹配，C# `CurrentMap.Info`）。
+pub fn map_entry<'a>(guard: &'a RuntimeState, map: &str) -> Option<&'a MapInfoEntry> {
+    guard.maps.iter().find(|m| m.file == map)
+}
+
+/// 是否位于安全区（C# `CurrentMap.GetSafeZone(CurrentLocation) != null`）：
+/// `SAFEZONE(size,x,y)` 按 `max(|dx|,|dy|) <= size` 判定。
+pub fn in_safe_zone(guard: &RuntimeState, map: &str, x: i32, y: i32) -> bool {
+    map_entry(guard, map)
+        .map(|m| m.safe_zones.iter().any(|(size, sx, sy)| (x - *sx).abs().max((y - *sy).abs()) <= *size))
+        .unwrap_or(false)
+}
+
+/// 地图是否禁止战斗（C# `Map.Info.NoFight`）。
+pub fn map_no_fight(guard: &RuntimeState, map: &str) -> bool {
+    map_entry(guard, map).map(|m| m.no_fight).unwrap_or(false)
+}
+
+fn character_of<'a>(guard: &'a RuntimeState, session_id: u64) -> Option<&'a Character> {
+    let session = guard.sessions.get(&session_id)?;
+    let account = session.account.as_ref()?;
+    guard.accounts.get(account)?
+        .characters.iter().find(|c| Some(c.index) == session.char_index)
+}
+
+fn character_of_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut Character> {
+    let session = guard.sessions.get(&session_id)?;
+    let account = session.account.clone()?;
+    let index = session.char_index?;
+    guard.accounts.get_mut(&account)?
+        .characters.iter_mut().find(|c| c.index == index)
+}
+
+fn same_group(guard: &RuntimeState, a: u64, b: u64) -> bool {
+    guard.groups.iter().any(|g| g.contains(&a) && g.contains(&b))
+}
+
+fn same_guild(guard: &RuntimeState, a: u64, b: u64) -> bool {
+    let name_a = character_of(guard, a).map(|c| c.name.as_str());
+    let name_b = character_of(guard, b).map(|c| c.name.as_str());
+    match (name_a, name_b) {
+        (Some(na), Some(nb)) => guard.guilds.iter().any(|guild| {
+            guild.members.iter().any(|m| m.name == na) && guild.members.iter().any(|m| m.name == nb)
+        }),
+        _ => false,
+    }
+}
+
+/// C# `PlayerObject.GetNameColour`（`PlayerObject.cs:1528`）。
+/// 行会战 / WarZone 分支尚无对应系统，只实现 PK 值、棕名与默认白色。
+pub fn name_colour(guard: &RuntimeState, character: &Character) -> u32 {
+    if character.pk_points >= 200 {
+        return name_colour::RED;
+    }
+    if guard.time_ms < character.brown_until_ms {
+        return name_colour::SADDLE_BROWN;
+    }
+    if character.pk_points >= 100 {
+        return name_colour::YELLOW;
+    }
+    name_colour::WHITE
+}
+
+/// C# `PlayerObject.IsAttackTarget(HumanObject attacker)`（`PlayerObject.cs:5261`）。
+pub fn is_attack_target(guard: &RuntimeState, attacker_sid: u64, victim_sid: u64) -> bool {
+    if attacker_sid == victim_sid {
+        return false;
+    }
+    let (Some(attacker), Some(victim)) = (character_of(guard, attacker_sid), character_of(guard, victim_sid)) else {
+        return false;
+    };
+    if victim.dead || attacker.dead {
+        return false;
+    }
+    let (Some(a_pos), Some(v_pos)) = (
+        crate::world::session_player_pos(guard, attacker_sid),
+        crate::world::session_player_pos(guard, victim_sid),
+    ) else { return false };
+    if a_pos.0 != v_pos.0 || map_no_fight(guard, &v_pos.0) {
+        return false;
+    }
+    if in_safe_zone(guard, &a_pos.0, a_pos.1, a_pos.2)
+        || in_safe_zone(guard, &v_pos.0, v_pos.1, v_pos.2)
+    {
+        return false;
+    }
+    match attacker.a_mode {
+        attack_mode::ALL => true,
+        attack_mode::GROUP => !same_group(guard, attacker_sid, victim_sid),
+        attack_mode::GUILD => !same_guild(guard, attacker_sid, victim_sid),
+        attack_mode::ENEMY_GUILD => false, // 无行会敌对关系表
+        attack_mode::PEACE => false,
+        attack_mode::RED_BROWN => victim.pk_points >= 200 || guard.time_ms < victim.brown_until_ms,
+        _ => true,
+    }
+}
+
+/// 若名字颜色变化，则给自己 `S.ColourChanged` 并广播 `S.ObjectColourChanged`（C# `UpdateNameColour`）。
+pub fn sync_name_colour(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    old_colour: u32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let Some(character) = character_of(guard, session_id) else { return };
+    let new_colour = name_colour(guard, character);
+    if new_colour == old_colour {
+        return;
+    }
+    let Some(object_id) = guard.sessions.get(&session_id).map(|s| s.object_id) else { return };
+    direct.push((session_id, ServerMessage::ColourChanged { name_colour: new_colour }));
+    broadcast.push(ServerMessage::ObjectColourChanged { object_id, name_colour: new_colour });
+}
+
+/// C# `HumanObject.Attacked(HumanObject)` 的 `LastHitter` 与棕名设置（`HumanObject.cs:7331`）。
+/// 返回攻击者旧名字颜色（供攻击者调用 `sync_name_colour`）。
+pub fn on_player_hit(
+    guard: &mut RuntimeState,
+    attacker_sid: u64,
+    victim_sid: u64,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) -> Option<u32> {
+    let attacker_oid = guard.sessions.get(&attacker_sid).map(|s| s.object_id).unwrap_or(0);
+    let victim_oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
+    let now = guard.time_ms;
+    if let Some(victim) = character_of_mut(guard, victim_sid) {
+        victim.last_hitter = attacker_oid;
+        victim.last_hit_at_ms = now + 10_000; // C# LastHitTime = Envir.Time + 10000
+    }
+    let old_colour = character_of(guard, attacker_sid).map(|c| name_colour(guard, c));
+    let brown = {
+        let victim = character_of(guard, victim_sid);
+        victim.map(|v| now > v.brown_until_ms && v.pk_points < 200).unwrap_or(false)
+    };
+    if brown {
+        if let Some(attacker) = character_of_mut(guard, attacker_sid) {
+            attacker.brown_until_ms = now + 60_000; // C# Settings.Minute
+        }
+    }
+    direct.push((victim_sid, ServerMessage::Struck { attacker_id: attacker_oid }));
+    broadcast.push(ServerMessage::ObjectStruck {
+        object_id: victim_oid,
+        attacker_id: attacker_oid,
+        x: character_of(guard, victim_sid).map(|c| c.x).unwrap_or(0),
+        y: character_of(guard, victim_sid).map(|c| c.y).unwrap_or(0),
+        direction: character_of(guard, victim_sid).map(|c| c.direction).unwrap_or(0),
+    });
+    old_colour
+}
+
+/// C# `MapObject.Process` 的 PK 点衰减与 `LastHitter` 超时（`MapObject.cs:212`）。
+pub fn process_pk_timers(
+    guard: &mut RuntimeState,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let now = guard.time_ms;
+    let delay = guard.pk_config.pk_delay_ms;
+    let sessions: Vec<u64> = guard.sessions.values()
+        .filter(|s| s.stage == Stage::Game)
+        .map(|s| s.id)
+        .collect();
+    for sid in sessions {
+        let old_colour = character_of(guard, sid).map(|c| name_colour(guard, c));
+        let changed = {
+            if let Some(c) = character_of_mut(guard, sid) {
+                let mut changed = false;
+                if c.pk_points > 0 && now >= c.pk_point_at_ms.saturating_add(delay) {
+                    c.pk_points -= 1;
+                    c.pk_point_at_ms = now;
+                    changed = true;
+                }
+                if c.last_hitter != 0 && now >= c.last_hit_at_ms {
+                    c.last_hitter = 0;
+                }
+                changed
+            } else { false }
+        };
+        if changed {
+            sync_name_colour(guard, sid, old_colour.unwrap_or(name_colour::WHITE), direct, broadcast);
+        }
+    }
+}
+
+/// C# `Envir.RandomomRange(count, rate)`（`Envir.cs:6104`）：做 `count` 次 `1/rate` 独立试验。
+pub fn randomom_range(guard: &mut RuntimeState, count: i32, rate: i32) -> i32 {
+    let rate = rate.max(1);
+    let mut hits = 0;
+    for _ in 0..count.max(0) {
+        if (guard.rand() as i32 % rate) == 0 {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// 计算死亡时某个堆叠格子应掉落的物品数量（C# `DeathDrop`/`RedDeathDrop` 的 `percent` 公式）。
+pub fn death_drop_count(guard: &mut RuntimeState, count: u16, red: bool, equipment: bool) -> u16 {
+    if count <= 1 {
+        return 0;
+    }
+    let (times, rate) = if red && equipment {
+        (10, 4) // RedDeathDrop 装备：RandomomRange(10, 4)
+    } else if !red && equipment {
+        (10, 8) // DeathDrop 装备：RandomomRange(10, 8)
+    } else if red {
+        return count; // RedDeathDrop 背包：整格掉落
+    } else {
+        (10, 8) // DeathDrop 背包：RandomomRange(10, 8)
+    };
+    let percent = randomom_range(guard, times, rate);
+    let dropped = ((count as f32 / 10.0) * percent as f32).ceil() as u16;
+    dropped.min(count)
+}
+
+/// 生成一件地面掉落物并广播（对应 C# `UserItem.Drop(Settings.DropRange)`）。
+pub fn drop_character_item(
+    guard: &mut RuntimeState,
+    mut item: CharacterItem,
+    x: i32,
+    y: i32,
+    range: i32,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    if item.count == 0 {
+        return;
+    }
+    let nx = x + (guard.rand() as i32 % (range * 2 + 1).max(1)) - range;
+    let ny = y + (guard.rand() as i32 % (range * 2 + 1).max(1)) - range;
+    let object_id = guard.world.next_object_id;
+    guard.world.next_object_id += 1;
+    let view = crate::items::item_view(guard, &item);
+    item.unique_id = guard.next_item_id();
+    guard.world.ground_items.insert(object_id, crate::state::GroundItem {
+        object_id,
+        item,
+        name: view.name.clone(),
+        image: view.image,
+        grade: view.grade,
+        x: nx,
+        y: ny,
+        from_monster: false,
+        is_gold: false,
+        gold_amount: 0,
+    });
+    broadcast.push(ServerMessage::ObjectItem(ObjectItemPacket {
+        object_id,
+        name: view.name.clone(),
+        name_colour: -1,
+        x: nx,
+        y: ny,
+        image: view.image,
+        grade: view.grade,
+        from_monster: false,
+    }));
+}
+
+/// C# `HumanObject.DeathDrop` / `PlayerObject.RedDeathDrop`（`HumanObject.cs:1427`、`PlayerObject.cs:732`）。
+/// 绑定/耐久/租赁/婚礼戒指尚未建模，严格按原版概率结算装备与背包。
+pub fn death_drop(
+    guard: &mut RuntimeState,
+    victim_sid: u64,
+    red: bool,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let Some((map, x, y, mut equipment, mut inventory)) = character_of(guard, victim_sid).map(|c| {
+        (c.map.clone(), c.x, c.y, c.equipment.clone(), c.inventory.clone())
+    }) else { return };
+    if map_entry(guard, &map).map(|m| m.no_drop_player).unwrap_or(false) {
+        return;
+    }
+    let range = guard.pk_config.drop_range;
+    let mut delete_items: Vec<(u64, u16)> = Vec::new();
+
+    for slot in equipment.iter_mut() {
+        let Some(item) = slot.as_mut() else { continue };
+        if item.count > 1 {
+            let drop = death_drop_count(guard, item.count, red, true);
+            if drop == 0 {
+                continue;
+            }
+            let mut dropped = item.clone();
+            dropped.count = drop;
+            drop_character_item(guard, dropped, x, y, range, broadcast);
+            item.count -= drop;
+            delete_items.push((item.unique_id, drop));
+            if item.count == 0 {
+                *slot = None;
+            }
+        } else {
+            let hit = if red { (guard.rand() as i32 % 10) == 0 } else { (guard.rand() as i32 % 30) == 0 };
+            if hit {
+                drop_character_item(guard, item.clone(), x, y, range, broadcast);
+                delete_items.push((item.unique_id, item.count));
+                *slot = None;
+            }
+        }
+    }
+
+    for slot in inventory.iter_mut() {
+        let Some(item) = slot.as_mut() else { continue };
+        if item.count > 1 {
+            let drop = death_drop_count(guard, item.count, red, false);
+            if drop == 0 {
+                continue;
+            }
+            let mut dropped = item.clone();
+            dropped.count = drop;
+            drop_character_item(guard, dropped, x, y, range, broadcast);
+            item.count -= drop;
+            delete_items.push((item.unique_id, drop));
+            if item.count == 0 {
+                *slot = None;
+            }
+        } else if red || (guard.rand() as i32 % 10) == 0 {
+            drop_character_item(guard, item.clone(), x, y, range, broadcast);
+            delete_items.push((item.unique_id, item.count));
+            *slot = None;
+        }
+    }
+
+    if let Some(character) = character_of_mut(guard, victim_sid) {
+        character.equipment = equipment;
+        character.inventory = inventory;
+    }
+    for (unique_id, count) in delete_items {
+        direct.push((victim_sid, ServerMessage::DeleteItem { unique_id, count }));
+    }
+}
+
+/// C# `PlayerObject.Die`（`PlayerObject.cs:642`）：PK 结算 + 掉落 + `S.Death` + `S.ObjectDied`。
+pub fn handle_player_death(
+    guard: &mut RuntimeState,
+    victim_sid: u64,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    let (victim_name, x, y, direction, victim_oid, last_hitter, last_hit_valid) = {
+        let Some(c) = character_of(guard, victim_sid) else { return };
+        let oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
+        (c.name.clone(), c.x, c.y, c.direction, oid, c.last_hitter, guard.time_ms < c.last_hit_at_ms)
+    };
+    let old_colour = character_of(guard, victim_sid).map(|c| name_colour(guard, c));
+
+    // 击杀者的 PK 点结算（C# PlayerObject.Die:662..687）。
+    if last_hit_valid && last_hitter != 0 {
+        let killer_sid = guard.sessions.values()
+            .find(|s| s.object_id == last_hitter && s.stage == Stage::Game)
+            .map(|s| s.id);
+        if let Some(killer_sid) = killer_sid {
+            let killer_old_colour = character_of(guard, killer_sid).map(|c| name_colour(guard, c));
+            let protected = {
+                let v = character_of(guard, victim_sid);
+                v.map(|c| guard.time_ms <= c.brown_until_ms || c.pk_points >= 200).unwrap_or(true)
+            };
+            if !protected {
+                let now = guard.time_ms;
+                if let Some(killer) = character_of_mut(guard, killer_sid) {
+                    killer.pk_points = killer.pk_points.saturating_add(100);
+                    killer.pk_point_at_ms = now;
+                }
+                let killer_name = character_of(guard, killer_sid).map(|c| c.name.clone()).unwrap_or_default();
+                direct.push((killer_sid, ServerMessage::Chat {
+                    message: format!("你杀了 {victim_name}"), chat_type: 1,
+                }));
+                direct.push((victim_sid, ServerMessage::Chat {
+                    message: format!("你被 {killer_name} 杀死"), chat_type: 1,
+                }));
+                logs.push(format!("[PK] {killer_name} 击杀了 {victim_name}（PK +100）"));
+                sync_name_colour(guard, killer_sid, killer_old_colour.unwrap_or(name_colour::WHITE), direct, broadcast);
+            }
+        }
+    }
+
+    let red = character_of(guard, victim_sid).map(|c| c.pk_points > 200).unwrap_or(false);
+    let in_safe = in_safe_zone(guard, &character_of(guard, victim_sid).map(|c| c.map.clone()).unwrap_or_default(), x, y);
+    if !in_safe {
+        death_drop(guard, victim_sid, red, direct, broadcast);
+    }
+
+    let now = guard.time_ms;
+    if let Some(character) = character_of_mut(guard, victim_sid) {
+        character.hp = 0;
+        character.dead = true;
+        character.brown_until_ms = now;
+        character.last_hitter = 0;
+    }
+    direct.push((victim_sid, ServerMessage::Death { x, y, direction }));
+    broadcast.push(ServerMessage::ObjectDied {
+        object_id: victim_oid, x, y, direction, kind: 0,
+    });
+    sync_name_colour(guard, victim_sid, old_colour.unwrap_or(name_colour::WHITE), direct, broadcast);
+}
+
+/// C# `MirConnection.ChangeAMode`（`MirConnection.cs:2005`）。
+pub fn change_a_mode(state: &SharedState, session_id: u64, mode: u8) {
+    if mode > attack_mode::ALL {
+        return;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(character) = character_of_mut(&mut guard, session_id) {
+            character.a_mode = mode;
+        } else { return; }
+        guard.save();
+    }
+    send(state, session_id, ServerMessage::ChangeAMode { mode });
+}
+
+/// C# `MirConnection.ChangePMode`（`MirConnection.cs:2013`）。
+pub fn change_p_mode(state: &SharedState, session_id: u64, mode: u8) {
+    if mode > pet_mode::FOCUS_MASTER_TARGET {
+        return;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(character) = character_of_mut(&mut guard, session_id) {
+            character.p_mode = mode;
+        } else { return; }
+        guard.save();
+    }
+    send(state, session_id, ServerMessage::ChangePMode { mode });
+}
+
+/// C# `PlayerObject.TownRevive`（`PlayerObject.cs:1523`）：
+/// 红名（PK >= 200）传送到 `[PKTown]`，否则回绑定点；满血满蓝、发 `MapChanged`/`Revived`/`ObjectRevived`。
+pub fn town_revive(state: &SharedState, logs: &SharedLog, maps: std::sync::Arc<Vec<MapInfoEntry>>, session_id: u64) {
+    let (target_map, tx, ty, object_id, dead) = {
+        let mut guard = state.lock().unwrap();
+        let Some(character) = character_of(&guard, session_id) else { return };
+        if !character.dead {
+            return;
+        }
+        let pk_town = character.pk_points >= 200;
+        let (map, x, y) = if pk_town {
+            (guard.pk_config.pk_town_map.clone(), guard.pk_config.pk_town_x, guard.pk_config.pk_town_y)
+        } else if !character.bind_map.is_empty() && (character.bind_x != 0 || character.bind_y != 0) {
+            (character.bind_map.clone(), character.bind_x, character.bind_y)
+        } else {
+            (guard.start_map.clone(), guard.start_pos.0, guard.start_pos.1)
+        };
+        let valid = guard.grid_for_map(&map).map(|g| g.is_walkable(x, y)).unwrap_or(false);
+        let (map, x, y) = if valid {
+            (map, x, y)
+        } else if pk_town {
+            // 找不到 PK 监狱时回绑定点（C# TownRevive 的 temp == null 分支）。
+            let c = character_of(&guard, session_id).unwrap();
+            (c.bind_map.clone(), c.bind_x, c.bind_y)
+        } else {
+            (guard.start_map.clone(), guard.start_pos.0, guard.start_pos.1)
+        };
+        let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+        (map, x, y, object_id, true)
+    };
+    if !dead {
+        return;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        let full = character_of(&guard, session_id)
+            .map(|c| {
+                let d = guard.derived_stats(c);
+                (d.max_hp, d.max_mp)
+            });
+        if let (Some((max_hp, max_mp)), Some(character)) =
+            (full, character_of_mut(&mut guard, session_id))
+        {
+            character.dead = false;
+            character.hp = max_hp;
+            character.mp = max_mp;
+            character.last_hitter = 0;
+        }
+    }
+    if !crate::net::teleport_player(state, logs, maps, session_id, &target_map, tx, ty) {
+        return;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        let (hp, mp) = character_of(&guard, session_id)
+            .map(|c| (c.hp, c.mp)).unwrap_or((0, 0));
+        send_now(&mut guard, session_id, ServerMessage::Revived);
+        crate::world::broadcast_locked(&mut guard, vec![ServerMessage::ObjectRevived {
+            object_id, effect: true,
+        }], Some(session_id));
+        send_now(&mut guard, session_id, ServerMessage::HealthChanged { hp, mp });
+    }
+    push_log(logs, format!("[复活] 玩家在 {target_map}({tx},{ty}) 复活"));
+}
+
+/// 供 `world.rs` 玩家攻击玩家时复用：C# `GetAttackPower` + `GetArmour(ACAgility)` 命中判定。
+/// 返回 `Some(伤害)` 或 `None`（未命中）。
+pub fn player_melee_damage(guard: &mut RuntimeState, attacker_sid: u64, victim_sid: u64) -> Option<i32> {
+    let a_stats = character_of(guard, attacker_sid).map(|c| guard.derived_stats(c))?;
+    let v_stats = character_of(guard, victim_sid).map(|c| guard.derived_stats(c))?;
+    // C# MapObject.GetArmour(DefenceType.ACAgility)：Random.Next(Agility + 1) > Accuracy → Miss
+    let dodge = (guard.rand() as i32 % (v_stats.agility.max(0) + 1)) > a_stats.accuracy;
+    if dodge {
+        return None;
+    }
+    let damage_base = if a_stats.min_dc > a_stats.max_dc {
+        a_stats.min_dc
+    } else if a_stats.min_dc == a_stats.max_dc {
+        a_stats.min_dc
+    } else {
+        guard.rand_between(a_stats.min_dc, a_stats.max_dc)
+    };
+    let armour = if v_stats.min_ac > v_stats.max_ac {
+        v_stats.min_ac
+    } else {
+        guard.rand_between(v_stats.min_ac, v_stats.max_ac)
+    };
+    // C# HumanObject.Attacked：先算暴击加成（基于传入伤害），再与护甲比较，
+    // armour >= damage 时广播 Miss 且 return 0（不扣血）。
+    let mut damage = damage_base;
+    if a_stats.crit > 0 && (guard.rand() as i32 % 100) < a_stats.crit {
+        damage += (damage as f64 * (a_stats.crit_damage.max(100) as f64 / 100.0)).floor() as i32;
+    }
+    let damage = damage - armour;
+    if damage <= 0 {
+        return None;
+    }
+    Some(damage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pk_config_loads_crystal_setup_ini() {
+        let cfg = PkConfig::load(Path::new("F:/code/Mir2/Crystal/Build/Server/Release"));
+        assert_eq!(cfg.pk_delay_ms, 12_000);
+        assert_eq!(cfg.pk_town_map, "3");
+        assert_eq!((cfg.pk_town_x, cfg.pk_town_y), (848, 677));
+        assert_eq!(cfg.drop_range, 4);
+    }
+
+    #[test]
+    fn randomom_range_follows_csharp_binomial() {
+        let mut state = RuntimeState::new(
+            Path::new("F:/code/Mir2/Crystal/Build/Server/Release"),
+            std::path::PathBuf::from("nonexistent-accounts.txt"),
+            false,
+        );
+        for _ in 0..1000 {
+            let v = randomom_range(&mut state, 10, 4);
+            assert!((0..=10).contains(&v));
+        }
+    }
+
+    #[test]
+    fn name_colour_thresholds_match_csharp_get_name_colour() {
+        let mut state = RuntimeState::new(
+            Path::new("F:/code/Mir2/Crystal/Build/Server/Release"),
+            std::path::PathBuf::from("nonexistent-accounts.txt"),
+            false,
+        );
+        let mut c = Character {
+            index: 1, name: "测试".into(), gender: 0, class_id: 0, level: 1,
+            x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
+            pk_points: 0, a_mode: 0, p_mode: 0, dead: false, brown_until_ms: 0,
+            pk_point_at_ms: 0, last_hitter: 0, last_hit_at_ms: 0,
+            bind_map: "0".into(), bind_x: 0, bind_y: 0,
+            inventory: crate::state::empty_bag(), equipment: vec![None; 14],
+            magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
+            mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+        };
+        assert_eq!(name_colour(&state, &c), name_colour::WHITE);
+        c.pk_points = 100;
+        assert_eq!(name_colour(&state, &c), name_colour::YELLOW);
+        c.brown_until_ms = 5000;
+        state.time_ms = 4000;
+        assert_eq!(name_colour(&state, &c), name_colour::SADDLE_BROWN);
+        c.pk_points = 200;
+        assert_eq!(name_colour(&state, &c), name_colour::RED);
+    }
+
+    #[test]
+    fn safe_zones_and_no_fight_parse_from_real_mapinfo() {
+        let maps = rustcrystal_common::data::parse_map_info(
+            Path::new("F:/code/Mir2/Crystal/Build/Server/Release/Envir/MapInfo.txt")
+        ).unwrap();
+        let mut state = RuntimeState::new(
+            Path::new("F:/code/Mir2/Crystal/Build/Server/Release"),
+            std::path::PathBuf::from("nonexistent-accounts.txt"),
+            false,
+        );
+        state.maps = maps;
+        assert!(in_safe_zone(&state, "0", 650, 629), "比奇安全区中心应为安全区");
+        assert!(in_safe_zone(&state, "0", 640, 619), "比奇安全区边界(10格)应为安全区");
+        assert!(!in_safe_zone(&state, "0", 639, 619), "安全区外一格不应是安全区");
+        assert!(!in_safe_zone(&state, "0", 288, 616), "野外出生点不应是安全区");
+        assert!(map_no_fight(&state, "0122"), "比奇皇宫应为 NOFIGHT 地图");
+    }
+
+    #[test]
+    fn pk_points_decay_every_pk_delay_and_last_hitter_expires() {
+        let mut state = RuntimeState::new(
+            Path::new("F:/code/Mir2/Crystal/Build/Server/Release"),
+            std::path::PathBuf::from("nonexistent-accounts.txt"),
+            false,
+        );
+        state.accounts.insert("a".into(), crate::state::Account {
+            password_hash: 0,
+            characters: vec![Character {
+                index: 1, name: "甲".into(), gender: 0, class_id: 0, level: 1,
+                x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
+                pk_points: 3, a_mode: 0, p_mode: 0, dead: false, brown_until_ms: 0,
+                pk_point_at_ms: 0, last_hitter: 99, last_hit_at_ms: 12_001,
+                bind_map: "0".into(), bind_x: 0, bind_y: 0,
+                inventory: crate::state::empty_bag(), equipment: vec![None; 14],
+                magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
+                mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+            }],
+            friends: vec![], mails: vec![],
+        });
+        state.sessions.insert(1, crate::state::Session {
+            id: 1, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+            account: Some("a".into()), char_index: Some(1), object_id: 7,
+            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
+            world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
+            visible: std::collections::HashSet::new(), world_ready: true,
+            allow_trade: true, trade_invite: None, trade_partner: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            tx: std::sync::mpsc::channel().0,
+        });
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        state.time_ms = 11_999;
+        process_pk_timers(&mut state, &mut direct, &mut broadcast);
+        assert_eq!(character_of(&state, 1).unwrap().pk_points, 3, "未到 12 秒不衰减");
+        assert_eq!(character_of(&state, 1).unwrap().last_hitter, 99);
+        state.time_ms = 12_000;
+        process_pk_timers(&mut state, &mut direct, &mut broadcast);
+        assert_eq!(character_of(&state, 1).unwrap().pk_points, 2, "每 12 秒衰减 1 点");
+        assert_eq!(character_of(&state, 1).unwrap().last_hitter, 99, "LastHitter 尚未到期");
+        state.time_ms = 12_001;
+        process_pk_timers(&mut state, &mut direct, &mut broadcast);
+        assert_eq!(character_of(&state, 1).unwrap().last_hitter, 0, "LastHitter 到期后失效");
+    }
+
+    #[test]
+    fn attack_mode_peace_blocks_player_target_and_all_allows() {
+        let root = Path::new("F:/code/Mir2/Crystal/Build/Server/Release");
+        let mut state = RuntimeState::new(root, std::path::PathBuf::from("nonexistent-accounts.txt"), false);
+        state.maps = rustcrystal_common::data::parse_map_info(&root.join("Envir/MapInfo.txt")).unwrap();
+        state.start_map = "0".into();
+        state.start_pos = (288, 616);
+        let mk = |index: i32, name: &str, a_mode: u8, dead: bool| Character {
+            index, name: name.into(), gender: 0, class_id: 0, level: 1,
+            x: 288 + index - 1, y: 616, direction: 0, map: "0".into(), hp: 100, mp: 100,
+            exp: 0, gold: 0, pk_points: 0, a_mode, p_mode: 0, dead, brown_until_ms: 0,
+            pk_point_at_ms: 0, last_hitter: 0, last_hit_at_ms: 0,
+            bind_map: "0".into(), bind_x: 288, bind_y: 616,
+            inventory: crate::state::empty_bag(), equipment: vec![None; 14],
+            magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
+            mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+        };
+        state.accounts.insert("a".into(), crate::state::Account {
+            password_hash: 0, characters: vec![mk(1, "甲", attack_mode::ALL, false)],
+            friends: vec![], mails: vec![],
+        });
+        state.accounts.insert("b".into(), crate::state::Account {
+            password_hash: 0, characters: vec![mk(1, "乙", attack_mode::PEACE, false)],
+            friends: vec![], mails: vec![],
+        });
+        let (tx1, _) = std::sync::mpsc::channel();
+        let (tx2, _) = std::sync::mpsc::channel();
+        state.sessions.insert(10, crate::state::Session {
+            id: 10, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+            account: Some("a".into()), char_index: Some(1), object_id: 100,
+            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
+            world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
+            visible: Default::default(), world_ready: true,
+            allow_trade: true, trade_invite: None, trade_partner: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            tx: tx1,
+        });
+        state.sessions.insert(20, crate::state::Session {
+            id: 20, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+            account: Some("b".into()), char_index: Some(1), object_id: 200,
+            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
+            world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
+            visible: Default::default(), world_ready: true,
+            allow_trade: true, trade_invite: None, trade_partner: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            tx: tx2,
+        });
+        assert!(is_attack_target(&state, 10, 20), "All 模式可攻击野外玩家");
+        assert!(!is_attack_target(&state, 20, 10), "Peace 模式不可攻击玩家");
+        assert!(!is_attack_target(&state, 10, 10), "不可攻击自己");
+
+        character_of_mut(&mut state, 10).unwrap().a_mode = attack_mode::RED_BROWN;
+        assert!(!is_attack_target(&state, 10, 20), "RedBrown 模式只打红名/棕名");
+        character_of_mut(&mut state, 20).unwrap().pk_points = 200;
+        assert!(is_attack_target(&state, 10, 20), "RedBrown 可打红名");
+
+        character_of_mut(&mut state, 10).unwrap().a_mode = attack_mode::ALL;
+        character_of_mut(&mut state, 10).unwrap().x = 650;
+        character_of_mut(&mut state, 10).unwrap().y = 629;
+        character_of_mut(&mut state, 20).unwrap().x = 651;
+        character_of_mut(&mut state, 20).unwrap().y = 629;
+        assert!(!is_attack_target(&state, 10, 20), "安全区内禁止 PK");
+
+        character_of_mut(&mut state, 10).unwrap().x = 288;
+        character_of_mut(&mut state, 10).unwrap().y = 616;
+        character_of_mut(&mut state, 20).unwrap().x = 289;
+        character_of_mut(&mut state, 20).unwrap().y = 616;
+        character_of_mut(&mut state, 20).unwrap().dead = true;
+        assert!(!is_attack_target(&state, 10, 20), "死亡玩家不可被攻击");
+    }
+}

@@ -95,6 +95,10 @@ pub mod ids {
         /// C# `ClientPacketIds.SortInventory` / `RefreshInventory`。
         pub const SORT_INVENTORY: i16 = 155;
         pub const REFRESH_INVENTORY: i16 = 158;
+        /// C# `ClientPacketIds.ChangeAMode / ChangePMode / TownRevive`（44 / 45 / 68）。
+        pub const CHANGE_A_MODE: i16 = 44;
+        pub const CHANGE_P_MODE: i16 = 45;
+        pub const TOWN_REVIVE: i16 = 68;
     }
 
     /// C# `MirGridType`（`Shared/Enums.cs:925`）。
@@ -197,6 +201,13 @@ pub mod ids {
         pub const SPLIT_ITEM: i16 = 44;
         pub const SPLIT_ITEM1: i16 = 45;
         pub const INVENTORY_REFRESH: i16 = 282;
+        /// PK / 复活（C# `ServerPacketIds` 62 / 63 / 80 / 82 / 83 / 136 / 137）。
+        pub const CHANGE_A_MODE: i16 = 62;
+        pub const CHANGE_P_MODE: i16 = 63;
+        pub const COLOUR_CHANGED: i16 = 82;
+        pub const OBJECT_COLOUR_CHANGED: i16 = 83;
+        pub const REVIVED: i16 = 136;
+        pub const OBJECT_REVIVED: i16 = 137;
         /// S.PlayerUpdate（C# 包号 56）：其他玩家外观（衣服/武器/特效）变化。
         pub const PLAYER_UPDATE: i16 = 56;
         /// 进图同步装备槽物品（C# 包号 199）：直接带完整 `UserItemView`。
@@ -1433,6 +1444,10 @@ pub enum ClientMessage {
     RepairItem { unique_id: u64 },
     SRepairItem { unique_id: u64 },
     BuyItemBack { unique_id: u64, count: u16 },
+    // ---- PK 与复活（字段与 C# 同名包一致）----
+    ChangeAMode { mode: u8 },
+    ChangePMode { mode: u8 },
+    TownRevive,
 }
 
 /// 服务端 -> 客户端。
@@ -1485,7 +1500,8 @@ pub enum ServerMessage {
     /// `kind` 取 `game_data_kind::{MONSTERS,ITEMS,SPAWNS}`；`chunk/chunks` 描述分批进度，
     /// 每批只有对应类型的 vec 非空。客户端收到后合并进本地数据表。
     GameData(GameData),
-    Death,
+    /// C# `S.Death`：`Location(X,Y)` + `Direction`（与 C# 字段一致）。
+    Death { x: i32, y: i32, direction: u8 },
     ObjectDied { object_id: u32, x: i32, y: i32, direction: u8, kind: u8 },
     GainExperience { amount: u32 },
     NpcResponse { lines: Vec<String> },
@@ -1582,6 +1598,13 @@ pub enum ServerMessage {
     ObjectLeveled { object_id: u32 },
     DuraChanged { unique_id: u64, current_dura: u16 },
     GainedGold { gold: u32 },
+    // ---- PK 与复活（字段与 C# 同名包一致）----
+    ChangeAMode { mode: u8 },
+    ChangePMode { mode: u8 },
+    ColourChanged { name_colour: u32 },
+    ObjectColourChanged { object_id: u32, name_colour: u32 },
+    Revived,
+    ObjectRevived { object_id: u32, effect: bool },
 }
 
 pub struct PacketWriter {
@@ -1960,6 +1983,9 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         },
         ids::c::SORT_INVENTORY => ClientMessage::SortInventory,
         ids::c::REFRESH_INVENTORY => ClientMessage::RefreshInventory,
+        ids::c::CHANGE_A_MODE => ClientMessage::ChangeAMode { mode: r.u8()? },
+        ids::c::CHANGE_P_MODE => ClientMessage::ChangePMode { mode: r.u8()? },
+        ids::c::TOWN_REVIVE => ClientMessage::TownRevive,
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2225,7 +2251,9 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             for _ in 0..scount { spawns.push(SpawnPointView::decode(&mut r)?); }
             ServerMessage::GameData(GameData { kind, chunk, chunks, monsters, items, spawns })
         }
-        ids::s::DEATH => ServerMessage::Death,
+        ids::s::DEATH => ServerMessage::Death {
+            x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
         ids::s::OBJECT_DIED => ServerMessage::ObjectDied {
             object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?, kind: r.u8()?,
         },
@@ -2530,6 +2558,16 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             }
             ServerMessage::InventoryRefresh { items }
         }
+        ids::s::CHANGE_A_MODE => ServerMessage::ChangeAMode { mode: r.u8()? },
+        ids::s::CHANGE_P_MODE => ServerMessage::ChangePMode { mode: r.u8()? },
+        ids::s::COLOUR_CHANGED => ServerMessage::ColourChanged { name_colour: r.u32()? },
+        ids::s::OBJECT_COLOUR_CHANGED => ServerMessage::ObjectColourChanged {
+            object_id: r.u32()?, name_colour: r.u32()?,
+        },
+        ids::s::REVIVED => ServerMessage::Revived,
+        ids::s::OBJECT_REVIVED => ServerMessage::ObjectRevived {
+            object_id: r.u32()?, effect: r.bool()?,
+        },
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2841,7 +2879,13 @@ impl ServerMessage {
                 for s in &data.spawns { w.bytes(&s.encode()); }
                 framed(ids::s::GAME_DATA, w.into_inner())
             }
-            ServerMessage::Death => framed(ids::s::DEATH, Vec::new()),
+            ServerMessage::Death { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x);
+                w.i32(*y);
+                w.u8(*direction);
+                framed(ids::s::DEATH, w.into_inner())
+            }
             ServerMessage::ObjectDied { object_id, x, y, direction, kind } => {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id);
@@ -3256,6 +3300,34 @@ impl ServerMessage {
                 }
                 framed(ids::s::INVENTORY_REFRESH, w.into_inner())
             }
+            ServerMessage::ChangeAMode { mode } => {
+                let mut w = PacketWriter::new();
+                w.u8(*mode);
+                framed(ids::s::CHANGE_A_MODE, w.into_inner())
+            }
+            ServerMessage::ChangePMode { mode } => {
+                let mut w = PacketWriter::new();
+                w.u8(*mode);
+                framed(ids::s::CHANGE_P_MODE, w.into_inner())
+            }
+            ServerMessage::ColourChanged { name_colour } => {
+                let mut w = PacketWriter::new();
+                w.u32(*name_colour);
+                framed(ids::s::COLOUR_CHANGED, w.into_inner())
+            }
+            ServerMessage::ObjectColourChanged { object_id, name_colour } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u32(*name_colour);
+                framed(ids::s::OBJECT_COLOUR_CHANGED, w.into_inner())
+            }
+            ServerMessage::Revived => framed(ids::s::REVIVED, Vec::new()),
+            ServerMessage::ObjectRevived { object_id, effect } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.bool(*effect);
+                framed(ids::s::OBJECT_REVIVED, w.into_inner())
+            }
         }
     }
 }
@@ -3611,6 +3683,17 @@ impl ClientMessage {
             }
             ClientMessage::SortInventory => framed(ids::c::SORT_INVENTORY, Vec::new()),
             ClientMessage::RefreshInventory => framed(ids::c::REFRESH_INVENTORY, Vec::new()),
+            ClientMessage::ChangeAMode { mode } => {
+                let mut w = PacketWriter::new();
+                w.u8(*mode);
+                framed(ids::c::CHANGE_A_MODE, w.into_inner())
+            }
+            ClientMessage::ChangePMode { mode } => {
+                let mut w = PacketWriter::new();
+                w.u8(*mode);
+                framed(ids::c::CHANGE_P_MODE, w.into_inner())
+            }
+            ClientMessage::TownRevive => framed(ids::c::TOWN_REVIVE, Vec::new()),
         }
     }
 }
@@ -4461,5 +4544,50 @@ mod tests {
             }
             other => panic!("S.InventoryRefresh 解析错误：{other:?}"),
         }
+    }
+
+    #[test]
+    fn pk_and_revive_packets_match_csharp_layout() {
+        // C# Shared/Enums.cs: ClientPacketIds 44/45/68, ServerPacketIds 62/63/80/82/83/136/137
+        let mut cbuf = Vec::new();
+        cbuf.extend(ClientMessage::ChangeAMode { mode: 5 }.encode());
+        cbuf.extend(ClientMessage::ChangePMode { mode: 0 }.encode());
+        cbuf.extend(ClientMessage::TownRevive.encode());
+        let cframes = take_frames(&mut cbuf).unwrap();
+        assert_eq!(cframes.iter().map(|f| f.0).collect::<Vec<_>>(), vec![44, 45, 68]);
+        assert_eq!(cframes[0].1, vec![5]);
+        assert_eq!(cframes[1].1, vec![0]);
+        assert!(cframes[2].1.is_empty());
+        let cdec: Vec<ClientMessage> = cframes.iter()
+            .map(|(id, body)| decode_client(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(cdec[0], ClientMessage::ChangeAMode { mode: 5 }));
+        assert!(matches!(cdec[1], ClientMessage::ChangePMode { mode: 0 }));
+        assert!(matches!(cdec[2], ClientMessage::TownRevive));
+
+        let mut sbuf = Vec::new();
+        sbuf.extend(ServerMessage::ChangeAMode { mode: 0 }.encode());
+        sbuf.extend(ServerMessage::ChangePMode { mode: 3 }.encode());
+        sbuf.extend(ServerMessage::Death { x: 848, y: 677, direction: 2 }.encode());
+        sbuf.extend(ServerMessage::ColourChanged { name_colour: 0xFFFF_0000 }.encode());
+        sbuf.extend(ServerMessage::ObjectColourChanged { object_id: 77, name_colour: 0xFF8B_4513 }.encode());
+        sbuf.extend(ServerMessage::Revived.encode());
+        sbuf.extend(ServerMessage::ObjectRevived { object_id: 77, effect: true }.encode());
+        let sframes = take_frames(&mut sbuf).unwrap();
+        assert_eq!(sframes.iter().map(|f| f.0).collect::<Vec<_>>(), vec![62, 63, 80, 82, 83, 136, 137]);
+        assert_eq!(sframes[2].1, 848i32.to_le_bytes().iter().chain(677i32.to_le_bytes().iter())
+            .copied().chain(std::iter::once(2u8)).collect::<Vec<_>>());
+        assert_eq!(sframes[3].1, 0xFFFF_0000u32.to_le_bytes());
+        assert_eq!(sframes[4].1.len(), 8);
+        assert!(sframes[5].1.is_empty());
+        assert_eq!(sframes[6].1, vec![77, 0, 0, 0, 1]);
+        let sdec: Vec<ServerMessage> = sframes.iter()
+            .map(|(id, body)| decode_server(*id, body).unwrap().unwrap()).collect();
+        assert!(matches!(sdec[0], ServerMessage::ChangeAMode { mode: 0 }));
+        assert!(matches!(sdec[1], ServerMessage::ChangePMode { mode: 3 }));
+        assert!(matches!(sdec[2], ServerMessage::Death { x: 848, y: 677, direction: 2 }));
+        assert!(matches!(sdec[3], ServerMessage::ColourChanged { name_colour: 0xFFFF_0000 }));
+        assert!(matches!(sdec[4], ServerMessage::ObjectColourChanged { object_id: 77, name_colour: 0xFF8B_4513 }));
+        assert!(matches!(sdec[5], ServerMessage::Revived));
+        assert!(matches!(sdec[6], ServerMessage::ObjectRevived { object_id: 77, effect: true }));
     }
 }

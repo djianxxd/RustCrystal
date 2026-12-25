@@ -1393,7 +1393,10 @@ mod tests {
         Character {
             index: 1, name: "外观测试".into(), gender: 1, class_id: 0, level: 20,
             x: 0, y: 0, direction: 0, map: "0".into(), hp: 100, mp: 100, exp: 0, gold: 0,
-            pk_points: 0, inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
+            pk_points: 0, a_mode: 0, p_mode: 0, dead: false, brown_until_ms: 0,
+            pk_point_at_ms: 0, last_hitter: 0, last_hit_at_ms: 0,
+            bind_map: "0".into(), bind_x: 0, bind_y: 0,
+            inventory: Vec::new(), equipment, magics: Vec::new(), buffs: Vec::new(),
             lover_index: 0, lover_date: 0, mentor_index: 0, mentee_exp: 0,
             allow_marriage: true, allow_mentor: true,
         }

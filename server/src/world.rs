@@ -470,8 +470,12 @@ fn speed_or(value: i32, default: i32) -> u32 {
     if value <= 0 { default as u32 } else { value.clamp(300, 8000) as u32 }
 }
 
-/// C# `PlayerObject.IsAttackTarget(MonsterObject)`：守卫只攻击 PK>=200 的红名玩家。
-fn monster_can_target_player(ai: u8, pk_points: i32) -> bool {
+/// C# `PlayerObject.IsAttackTarget(MonsterObject)` + `MapObject.IsAttackTarget`：
+/// 守卫只攻击 PK>=200 的红名玩家；安全区玩家不受任何怪物攻击（AI 56 训练怪除外）。
+fn monster_can_target_player(ai: u8, pk_points: i32, player_in_safe: bool) -> bool {
+    if ai != 56 && player_in_safe {
+        return false;
+    }
     !is_guard_ai(ai) || pk_points >= 200
 }
 
@@ -609,7 +613,7 @@ pub fn broadcast_locked(
 }
 
 /// 玩家所在角色坐标（地图, x, y）；未进游戏或角色不存在时返回 None。
-fn session_player_pos(guard: &RuntimeState, session_id: u64) -> Option<(String, i32, i32)> {
+pub(crate) fn session_player_pos(guard: &RuntimeState, session_id: u64) -> Option<(String, i32, i32)> {
     let session = guard.sessions.get(&session_id)?;
     if session.stage != Stage::Game {
         return None;
@@ -887,6 +891,7 @@ pub fn player_attack(
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
             else { return };
+            if character.dead { return; } // C# CanAttack：Dead 不可攻击
             let effects = guard.derived_stats(character);
             (character.x, character.y, character.level,
              (effects.min_dc, effects.max_dc), effects)
@@ -919,6 +924,15 @@ pub fn player_attack(
             // C# Guard/ArcherGuard 的 Attacked/Struck 不支持伤害；中立守卫不可被玩家攻击。
             .find(|(_, m)| m.x == tx && m.y == ty && !is_invulnerable_guard_ai(m.ai))
             .map(|(id, _)| *id);
+        let player_target = if target.is_none() {
+            guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.id != session_id)
+                .find(|s| {
+                    session_player_pos(&guard, s.id).map(|(_, x, y)| (x, y) == (tx, ty)).unwrap_or(false)
+                        && crate::pk::is_attack_target(&guard, session_id, s.id)
+                })
+                .map(|s| s.id)
+        } else { None };
         if let Some(target_id) = target {
             let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
                  monster_y, monster_level, monster_rarity, dead) = {
@@ -1013,6 +1027,63 @@ pub fn player_attack(
                         to_session.push((session_id, message));
                     }
                     broadcast.extend(outcome.broadcast);
+                }
+            }
+        } else if let Some(victim_sid) = player_target {
+            // C# HumanObject.Attack + HumanObject.Attacked(HumanObject)：命中/Agility 闪避/防御/PK 结算。
+            let victim_oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
+            let damage = crate::pk::player_melee_damage(&mut guard, session_id, victim_sid);
+            match damage {
+                None => {
+                    broadcast.push(ServerMessage::DamageIndicator {
+                        damage: 0, kind: 1, object_id: victim_oid,
+                    });
+                }
+                Some(damage) => {
+                    let attacker_old_colour = crate::pk::on_player_hit(
+                        &mut guard, session_id, victim_sid, &mut to_session, &mut broadcast,
+                    );
+                    broadcast.push(ServerMessage::DamageIndicator {
+                        damage, kind: 0, object_id: victim_oid,
+                    });
+                    let (victim_account, victim_index) = guard.sessions.get(&victim_sid)
+                        .map(|s| (s.account.clone(), s.char_index))
+                        .unwrap_or((None, None));
+                    let mut died = false;
+                    if let Some(character) = victim_account.as_ref()
+                        .and_then(|name| guard.accounts.get_mut(name))
+                        .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == victim_index))
+                    {
+                        character.hp -= damage;
+                        died = character.hp <= 0;
+                        if !died {
+                            to_session.push((victim_sid, ServerMessage::HealthChanged {
+                                hp: character.hp, mp: character.mp,
+                            }));
+                        }
+                    }
+                    if died {
+                        let mut death_logs = Vec::new();
+                        crate::pk::handle_player_death(
+                            &mut guard, victim_sid, &mut to_session, &mut broadcast, &mut death_logs,
+                        );
+                        for line in death_logs {
+                            push_log(logs, line);
+                        }
+                    } else if let Some(acc) = victim_account.as_deref() {
+                        if let Some((message, stats)) =
+                            crate::items::damage_armour(&mut guard, acc, victim_index.unwrap_or(0))
+                        {
+                            to_session.push((victim_sid, message));
+                            if let Some(stats) = stats {
+                                to_session.push((victim_sid, stats));
+                            }
+                        }
+                    }
+                    if let Some(old) = attacker_old_colour {
+                        crate::pk::sync_name_colour(&mut guard, session_id, old, &mut to_session, &mut broadcast);
+                    }
+                    hit_name = Some(format!("{player_name} 命中玩家，造成 {damage} 伤害"));
                 }
             }
         }
@@ -1189,6 +1260,16 @@ pub fn tick(state: &SharedState) -> Vec<String> {
     // 临时增益过期（归档不写账号库）。
     if let Ok(mut guard) = state.lock() {
         let now = Instant::now();
+        // C# `Envir.Time` 逻辑时钟（每 250ms 主循环一跳）与 PK 点衰减 / LastHitter 超时。
+        guard.time_ms = guard.time_ms.saturating_add(250);
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        crate::pk::process_pk_timers(&mut guard, &mut direct, &mut broadcast);
+        for (sid, message) in direct {
+            crate::net::send_now(&mut guard, sid, message);
+        }
+        broadcast_locked(&mut guard, broadcast, None);
+
         let player_count = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game)
             .count() as i32;
@@ -1233,6 +1314,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 let account = s.account.as_ref()?;
                 let character = guard.accounts.get(account)?
                     .characters.iter().find(|c| Some(c.index) == s.char_index)?;
+                if character.dead { return None; } // C# IsAttackTarget：Dead 不可被选中
                 Some((s.id, s.object_id, character.x, character.y, character.pk_points))
             })
             .collect();
@@ -1386,7 +1468,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
 
             let target = players.iter()
                 .filter(|(_, _, px, py, pk)| (mx - *px).abs().max((my - *py).abs()) <= view
-                    && monster_can_target_player(ai, *pk))
+                    && monster_can_target_player(
+                        ai, *pk, crate::pk::in_safe_zone(&guard, &current_map, *px, *py)))
                 .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
                 .copied();
             // 最近玩家距离：远处怪物不做无意义的空闲巡逻（节省全图几千只怪的 AI/广播）。
@@ -1472,51 +1555,32 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     damage, kind: 0, object_id: player_object_id,
                 });
                 direct.push((session_id, ServerMessage::Struck { attacker_id: id }));
-
-                let (account, char_index, start_pos, character_name) = {
+                let (account, char_index) = {
                     let Some(session) = guard.sessions.get(&session_id) else { continue };
-                    (session.account.clone(), session.char_index, guard.start_pos,
-                     session.account.clone().unwrap_or_default())
+                    (session.account.clone(), session.char_index)
                 };
-                let (respawn_hp, respawn_mp) = account.as_ref()
-                    .and_then(|name| guard.accounts.get(name))
-                    .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
-                    .map(|c| {
-                        let d = guard.derived_stats(c);
-                        (d.max_hp, d.max_mp)
-                    })
-                    .unwrap_or((1, 1));
                 let mut died = false;
                 if let Some(character) = account.as_ref()
                     .and_then(|name| guard.accounts.get_mut(name))
                     .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
                 {
                     character.hp -= damage;
-                    if character.hp <= 0 {
-                        died = true;
-                        character.hp = respawn_hp;
-                        character.mp = respawn_mp;
-                        character.x = start_pos.0;
-                        character.y = start_pos.1;
-                        logs.push(format!("[战斗] {character_name} 阵亡，已在出生点复活"));
-                        direct.push((session_id, ServerMessage::Death));
-                        direct.push((session_id, ServerMessage::UserLocation {
-                            x: start_pos.0, y: start_pos.1, direction: 0,
+                    died = character.hp <= 0;
+                    if !died {
+                        direct.push((session_id, ServerMessage::HealthChanged {
+                            hp: character.hp, mp: character.mp,
                         }));
                     }
-                    direct.push((session_id, ServerMessage::HealthChanged {
-                        hp: character.hp, mp: character.mp,
-                    }));
                 }
-                if !died {
-                    if let Some(acc) = account.as_deref() {
-                        if let Some((message, stats)) =
-                            crate::items::damage_armour(&mut guard, acc, char_index.unwrap_or(0))
-                        {
-                            direct.push((session_id, message));
-                            if let Some(stats) = stats {
-                                direct.push((session_id, stats));
-                            }
+                if died {
+                    crate::pk::handle_player_death(&mut guard, session_id, &mut direct, &mut broadcast, &mut logs);
+                } else if let Some(acc) = account.as_deref() {
+                    if let Some((message, stats)) =
+                        crate::items::damage_armour(&mut guard, acc, char_index.unwrap_or(0))
+                    {
+                        direct.push((session_id, message));
+                        if let Some(stats) = stats {
+                            direct.push((session_id, stats));
                         }
                     }
                 }
@@ -1667,8 +1731,9 @@ mod tests {
             let ServerMessage::ObjectMonster(packet) = monster_packet(monster) else { panic!("应下发怪物包") };
             assert_eq!(packet.name_colour, 0x87CEEB, "守卫名字为 C# Color.SkyBlue");
         }
-        assert!(!monster_can_target_player(6, 0), "普通玩家不是守卫目标");
-        assert!(monster_can_target_player(6, 200), "红名玩家应被守卫攻击");
+        assert!(!monster_can_target_player(6, 0, false), "普通玩家不是守卫目标");
+        assert!(monster_can_target_player(6, 200, false), "红名玩家应被守卫攻击");
+        assert!(!monster_can_target_player(6, 200, true), "安全区内红名玩家不受守卫攻击");
         assert!(is_invulnerable_guard_ai(57), "弓箭护卫按中立守卫展示且不可伤害");
     }
 
