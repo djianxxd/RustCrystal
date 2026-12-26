@@ -727,15 +727,14 @@ mod tests {
         guard.accounts.insert("merger".into(), Account {
             password_hash: 0,
             characters: vec![character],
-            friends: Vec::new(),
-            mails: Vec::new(),
+            ..Default::default()
         });
         let (tx, rx) = mpsc::sync_channel(256);
         let session_id = 1;
         guard.sessions.insert(session_id, Session {
             id: session_id, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("merger".into()), char_index: Some(1), object_id: 7,
-            npc_object_id: None, npc_page: String::new(), allow_group: true, group_invite: None,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true, group_invite: None,
             marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: HashSet::new(), world_ready: true, allow_trade: true, trade_invite: None,

@@ -21,6 +21,9 @@ pub mod ids {
         pub const RUN: i16 = 12;
         pub const CHAT: i16 = 13;
         pub const MOVE_ITEM: i16 = 14;
+        /// C# `ClientPacketIds.StoreItem / TakeBackItem`（15 / 16）：账号仓储存取。
+        pub const STORE_ITEM: i16 = 15;
+        pub const TAKE_BACK_ITEM: i16 = 16;
         pub const EQUIP_ITEM: i16 = 18;
         pub const REMOVE_ITEM: i16 = 19;
         pub const USE_ITEM: i16 = 22;
@@ -102,6 +105,8 @@ pub mod ids {
         /// C# `ClientPacketIds.AcceptReincarnation / CancelReincarnation`（108 / 109，空负载）。
         pub const ACCEPT_REINCARNATION: i16 = 108;
         pub const CANCEL_REINCARNATION: i16 = 109;
+        /// C# `ClientPacketIds.NPCConfirmInput`（132）：ObjectID(u32) + PageName + Value。
+        pub const NPC_CONFIRM_INPUT: i16 = 132;
     }
 
     /// C# `MirGridType`（`Shared/Enums.cs:925`）。
@@ -151,6 +156,7 @@ pub mod ids {
         pub const DISCONNECT: i16 = 2;
         pub const KEEP_ALIVE: i16 = 3;
         pub const NEW_ACCOUNT: i16 = 4;
+        pub const CHANGE_PASSWORD: i16 = 5;
         pub const LOGIN: i16 = 7;
         pub const LOGIN_SUCCESS: i16 = 9;
         pub const NEW_CHARACTER: i16 = 10;
@@ -216,6 +222,9 @@ pub mod ids {
         pub const SET_ELEMENTAL: i16 = 217;
         /// C# `S.ObjectHidden`（147）：ObjectID(u32) + Hidden(bool)。
         pub const OBJECT_HIDDEN: i16 = 147;
+        /// C# `S.Poisoned`（96）与 `S.ObjectPoisoned`（97）：毒状态位掩码。
+        pub const POISONED: i16 = 96;
+        pub const OBJECT_POISONED: i16 = 97;
         /// C# `S.CancelReincarnation`（207）与 `S.RequestReincarnation`（208），均空负载。
         pub const CANCEL_REINCARNATION: i16 = 207;
         pub const REQUEST_REINCARNATION: i16 = 208;
@@ -225,6 +234,12 @@ pub mod ids {
         pub const MOVE_ITEM: i16 = 37;
         pub const MERGE_ITEM: i16 = 39;
         pub const REMOVE_ITEM: i16 = 40;
+        /// C# `ServerPacketIds.TakeBackItem / StoreItem`（42 / 43）：仓储存取结果。
+        pub const TAKE_BACK_ITEM: i16 = 42;
+        pub const STORE_ITEM: i16 = 43;
+        /// C# `ServerPacketIds.NPCStorage`（110）：打开仓储面板；`UserStorage`（130）：仓储内容。
+        pub const NPC_STORAGE: i16 = 110;
+        pub const USER_STORAGE: i16 = 130;
         pub const REFRESH_ITEM: i16 = 148;
         pub const SPLIT_ITEM: i16 = 44;
         pub const SPLIT_ITEM1: i16 = 45;
@@ -303,6 +318,14 @@ pub mod ids {
         pub const REMOVE_MAGIC: i16 = 118;
         pub const MAGIC_LEVELED: i16 = 119;
         pub const MAGIC_DELAY: i16 = 121;
+        /// C# `ServerPacketIds.NPCRequestInput`（249）：NPCID(u32) + PageName。
+        pub const NPC_REQUEST_INPUT: i16 = 249;
+        /// C# `ServerPacketIds.NPCPearlGoods`（243）：珍珠商店商品列表。
+        pub const NPC_PEARL_GOODS: i16 = 243;
+        /// C# `ServerPacketIds.UpdateIntelligentCreatureList`（240）：宠物列表与珍珠余额。
+        pub const UPDATE_INTELLIGENT_CREATURE_LIST: i16 = 240;
+        /// [Rust 扩展] NPC 定义表（对应 C# `GameScene.NPCInfoList`，用于 `[NPC:idx]` 富链接提示）。
+        pub const NPC_INFO_LIST: i16 = 292;
     }
 }
 
@@ -644,6 +667,26 @@ pub struct MonsterDataView {
     pub max_hp: i32,
     pub attack_speed: i32,
     pub move_speed: i32,
+    /// 原版 `MonsterTooltipDC/MC/AC/MAC` 展示用属性（与 `MonsterInfo` 同源）。
+    pub min_ac: i32,
+    pub max_ac: i32,
+    pub min_mac: i32,
+    pub max_mac: i32,
+    pub min_dc: i32,
+    pub max_dc: i32,
+}
+
+/// 纵切扩展：服务端下发的 NPC 定义表（对应原版 `GameScene.NPCInfoList`，
+/// 供 NPC 对话框 `[NPC:idx]` / `<$NPC:idx>` 富链接显示名称与位置提示）。
+#[derive(Clone, Debug, Default)]
+pub struct NpcDataView {
+    pub id: i32,
+    pub name: String,
+    pub image: u16,
+    pub map_index: i32,
+    pub map_file: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 /// 纵切扩展：服务端下发的物品完整定义（客户端物品提示/穿戴需求展示用，对应原版 `ItemInfo`）。
@@ -720,6 +763,8 @@ impl MonsterDataView {
         w.u8(self.ai); w.u8(self.effect); w.u16(self.level);
         w.i32(self.view); w.u32(self.exp); w.i32(self.max_hp);
         w.i32(self.attack_speed); w.i32(self.move_speed);
+        w.i32(self.min_ac); w.i32(self.max_ac); w.i32(self.min_mac); w.i32(self.max_mac);
+        w.i32(self.min_dc); w.i32(self.max_dc);
         w.into_inner()
     }
     pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
@@ -728,6 +773,25 @@ impl MonsterDataView {
             ai: r.u8()?, effect: r.u8()?, level: r.u16()?,
             view: r.i32()?, exp: r.u32()?, max_hp: r.i32()?,
             attack_speed: r.i32()?, move_speed: r.i32()?,
+            min_ac: r.i32()?, max_ac: r.i32()?, min_mac: r.i32()?, max_mac: r.i32()?,
+            min_dc: r.i32()?, max_dc: r.i32()?,
+        })
+    }
+}
+
+impl NpcDataView {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.i32(self.id); w.string(&self.name); w.u16(self.image);
+        w.i32(self.map_index); w.string(&self.map_file);
+        w.i32(self.x); w.i32(self.y);
+        w.into_inner()
+    }
+    pub fn decode(r: &mut PacketReader) -> Result<Self, String> {
+        Ok(Self {
+            id: r.i32()?, name: r.string()?, image: r.u16()?,
+            map_index: r.i32()?, map_file: r.string()?,
+            x: r.i32()?, y: r.i32()?,
         })
     }
 }
@@ -1381,7 +1445,17 @@ pub enum ClientMessage {
     NewAccount {
         account: String,
         password: String,
+        /// .NET `DateTime.ToBinary()`；0 表示未填写。
+        birth_date: i64,
         user_name: String,
+        secret_question: String,
+        secret_answer: String,
+        email: String,
+    },
+    ChangePassword {
+        account: String,
+        current_password: String,
+        new_password: String,
     },
     Login {
         account: String,
@@ -1535,6 +1609,12 @@ pub enum ClientMessage {
     AcceptReincarnation,
     /// C# `C.CancelReincarnation`（109，空负载）：取消复生。
     CancelReincarnation,
+    /// C# `C.NPCConfirmInput`（132）：确认 NPC 输入框内容。
+    NpcConfirmInput { npc_id: u32, page_name: String, value: String },
+    /// C# `C.StoreItem`（15）：背包/快捷栏从 `from` 存入仓储第 `to` 格。
+    StoreItem { from: i32, to: i32 },
+    /// C# `C.TakeBackItem`（16）：仓储第 `from` 格取回背包/快捷栏第 `to` 格。
+    TakeBackItem { from: i32, to: i32 },
 }
 
 /// C# `ClientBuff`（`Shared/Data/ClientData.cs:575-633`）：`S.AddBuff` 的负载。
@@ -1612,6 +1692,7 @@ pub enum ServerMessage {
     KeepAlive { time: i64 },
     Login { result: u8 },
     NewAccount { result: u8 },
+    ChangePassword { result: u8 },
     LoginSuccess { characters: Vec<SelectInfo> },
     NewCharacter { result: u8 },
     NewCharacterSuccess { info: SelectInfo },
@@ -1800,6 +1881,14 @@ pub enum ServerMessage {
         panel_type: u8,
         hide_added_stats: bool,
     },
+    /// C# `S.NPCPearlGoods`（243）：{列表, 价格系数, 面板类型}，无 HideAddedStats 字段。
+    NpcPearlGoods {
+        items: Vec<UserItemView>,
+        rate: f32,
+        panel_type: u8,
+    },
+    /// C# `S.UpdateIntelligentCreatureList`（241）：宠物列表（本服务端为空）+ 珍珠余额。
+    UpdateIntelligentCreatureList { pearl_count: i32 },
     NpcSell,
     NpcRepair { rate: f32 },
     NpcSRepair { rate: f32 },
@@ -1820,10 +1909,26 @@ pub enum ServerMessage {
     ObjectRevived { object_id: u32, effect: bool },
     /// C# `S.ObjectHidden`（147）：ObjectID + Hidden。
     ObjectHidden { object_id: u32, hidden: bool },
+    /// C# `S.Poisoned`（96）：当前毒状态位掩码（仅发本人）。
+    Poisoned { poison: u16 },
+    /// C# `S.ObjectPoisoned`（97）：对象毒状态位掩码变化广播。
+    ObjectPoisoned { object_id: u32, poison: u16 },
     /// C# `S.CancelReincarnation`（207，空负载）。
     CancelReincarnation,
     /// C# `S.RequestReincarnation`（208，空负载）。
     RequestReincarnation,
+    /// C# `S.NPCRequestInput`（249）：请求玩家在 MirInputBox 输入信息。
+    NpcRequestInput { npc_id: u32, page_name: String },
+    /// [Rust 扩展] NPC 定义表（292）：供 `[NPC:idx]` 富链接显示名称与位置。
+    NpcInfoList { npcs: Vec<NpcDataView> },
+    /// C# `S.NPCStorage`（110，空负载）：通知客户端打开仓储面板。
+    NpcStorage,
+    /// C# `S.UserStorage`（130）：仓储槽位内容（`None` 表示空格）。
+    UserStorage { items: Vec<Option<UserItemView>> },
+    /// C# `S.StoreItem`（43）：存入结果。
+    StoreItem { from: i32, to: i32, success: bool },
+    /// C# `S.TakeBackItem`（42）：取回结果。
+    TakeBackItem { from: i32, to: i32, success: bool },
 }
 
 pub struct PacketWriter {
@@ -2034,12 +2139,16 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::NEW_ACCOUNT => ClientMessage::NewAccount {
             account: r.string()?,
             password: r.string()?,
-            // 原协议还有 BirthDate(i64)、UserName、SecretQuestion、SecretAnswer、EMail。
-            // 这里只取用户名；其余字段按长度跳过即可保持兼容。
-            user_name: {
-                let _birth = r.i64()?;
-                r.string()?
-            },
+            birth_date: r.i64()?,
+            user_name: r.string()?,
+            secret_question: r.string()?,
+            secret_answer: r.string()?,
+            email: r.string()?,
+        },
+        ids::c::CHANGE_PASSWORD => ClientMessage::ChangePassword {
+            account: r.string()?,
+            current_password: r.string()?,
+            new_password: r.string()?,
         },
         ids::c::LOGIN => ClientMessage::Login {
             account: r.string()?,
@@ -2065,6 +2174,19 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         }
         ids::c::ACCEPT_REINCARNATION => ClientMessage::AcceptReincarnation,
         ids::c::CANCEL_REINCARNATION => ClientMessage::CancelReincarnation,
+        ids::c::NPC_CONFIRM_INPUT => ClientMessage::NpcConfirmInput {
+            npc_id: r.u32()?,
+            page_name: r.string()?,
+            value: r.string()?,
+        },
+        ids::c::STORE_ITEM => ClientMessage::StoreItem {
+            from: r.i32()?,
+            to: r.i32()?,
+        },
+        ids::c::TAKE_BACK_ITEM => ClientMessage::TakeBackItem {
+            from: r.i32()?,
+            to: r.i32()?,
+        },
         ids::c::ATTACK => ClientMessage::Attack {
             direction: r.u8()?,
             spell: r.u8()?,
@@ -2235,6 +2357,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::KEEP_ALIVE => ServerMessage::KeepAlive { time: r.i64()? },
         ids::s::LOGIN => ServerMessage::Login { result: r.u8()? },
         ids::s::NEW_ACCOUNT => ServerMessage::NewAccount { result: r.u8()? },
+        ids::s::CHANGE_PASSWORD => ServerMessage::ChangePassword { result: r.u8()? },
         ids::s::LOGIN_SUCCESS => {
             let count = r.i32()?;
             if count < 0 || count > 512 {
@@ -2691,6 +2814,22 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         },
         ids::s::CANCEL_REINCARNATION => ServerMessage::CancelReincarnation,
         ids::s::REQUEST_REINCARNATION => ServerMessage::RequestReincarnation,
+        ids::s::POISONED => ServerMessage::Poisoned { poison: r.u16()? },
+        ids::s::OBJECT_POISONED => ServerMessage::ObjectPoisoned {
+            object_id: r.u32()?,
+            poison: r.u16()?,
+        },
+        ids::s::NPC_REQUEST_INPUT => ServerMessage::NpcRequestInput {
+            npc_id: r.u32()?,
+            page_name: r.string()?,
+        },
+        ids::s::NPC_INFO_LIST => {
+            let count = r.i32()?;
+            if !(0..=4096).contains(&count) { return Err("NPC 定义数量非法".into()); }
+            let mut npcs = Vec::with_capacity(count as usize);
+            for _ in 0..count { npcs.push(NpcDataView::decode(&mut r)?); }
+            ServerMessage::NpcInfoList { npcs }
+        }
         ids::s::SWITCH_GROUP => ServerMessage::SwitchGroup { allow: r.bool()? },
         ids::s::DELETE_GROUP => ServerMessage::DeleteGroup,
         ids::s::DELETE_MEMBER => ServerMessage::DeleteMember { name: r.string()? },
@@ -2837,6 +2976,42 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
                 hide_added_stats: r.bool()?,
             }
         }
+        ids::s::NPC_PEARL_GOODS => {
+            let count = r.i32()?;
+            if !(0..=256).contains(&count) {
+                return Err("珍珠商店商品数量非法".into());
+            }
+            let mut items = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                items.push(UserItemView::decode(&mut r)?);
+            }
+            ServerMessage::NpcPearlGoods {
+                items,
+                rate: r.f32()?,
+                panel_type: r.u8()?,
+            }
+        }
+        ids::s::UPDATE_INTELLIGENT_CREATURE_LIST => {
+            let count = r.i32()?;
+            if !(0..=64).contains(&count) {
+                return Err("宠物列表数量非法".into());
+            }
+            for _ in 0..count {
+                let _pet_type = r.u8()?;
+                let _icon = r.i32()?;
+                let _custom_name = r.string()?;
+                let _fullness = r.i32()?;
+                let _slot_index = r.i32()?;
+                let _expire = r.i64()?;
+                let _blackstone_time = r.i64()?;
+                let _pet_mode = r.u8()?;
+                // 后续 CreatureRules / Filter 在 C# 中还有额外字段；本服务端只下发空列表。
+                return Err("暂不支持非空宠物列表".into());
+            }
+            let _summoned = r.bool()?;
+            let _summoned_type = r.u8()?;
+            ServerMessage::UpdateIntelligentCreatureList { pearl_count: r.i32()? }
+        }
         ids::s::NPC_SELL => ServerMessage::NpcSell,
         ids::s::NPC_REPAIR => ServerMessage::NpcRepair { rate: r.f32()? },
         ids::s::NPC_S_REPAIR => ServerMessage::NpcSRepair { rate: r.f32()? },
@@ -2901,6 +3076,33 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::OBJECT_REVIVED => ServerMessage::ObjectRevived {
             object_id: r.u32()?, effect: r.bool()?,
         },
+        ids::s::NPC_STORAGE => ServerMessage::NpcStorage,
+        ids::s::USER_STORAGE => {
+            // C# `UserStorage.ReadPacket`：bool Storage != null + int Length + 每格(bool Present + UserItem.Save)。
+            if !r.bool()? {
+                ServerMessage::UserStorage { items: Vec::new() }
+            } else {
+                let count = r.i32()?;
+                if !(0..=256).contains(&count) {
+                    return Err("仓储格数量非法".into());
+                }
+                let mut items = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    items.push(if r.bool()? { Some(decode_csharp_user_item(&mut r)?) } else { None });
+                }
+                ServerMessage::UserStorage { items }
+            }
+        }
+        ids::s::STORE_ITEM => ServerMessage::StoreItem {
+            from: r.i32()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
+        ids::s::TAKE_BACK_ITEM => ServerMessage::TakeBackItem {
+            from: r.i32()?,
+            to: r.i32()?,
+            success: r.bool()?,
+        },
         _ => return Ok(None),
     };
     Ok(Some(msg))
@@ -2938,6 +3140,11 @@ impl ServerMessage {
                 let mut w = PacketWriter::new();
                 w.u8(*result);
                 framed(ids::s::NEW_ACCOUNT, w.into_inner())
+            }
+            ServerMessage::ChangePassword { result } => {
+                let mut w = PacketWriter::new();
+                w.u8(*result);
+                framed(ids::s::CHANGE_PASSWORD, w.into_inner())
             }
             ServerMessage::LoginSuccess { characters } => {
                 let mut w = PacketWriter::new();
@@ -3453,6 +3660,29 @@ impl ServerMessage {
             ServerMessage::RequestReincarnation => {
                 framed(ids::s::REQUEST_REINCARNATION, Vec::new())
             }
+            ServerMessage::Poisoned { poison } => {
+                let mut w = PacketWriter::new();
+                w.u16(*poison);
+                framed(ids::s::POISONED, w.into_inner())
+            }
+            ServerMessage::ObjectPoisoned { object_id, poison } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.u16(*poison);
+                framed(ids::s::OBJECT_POISONED, w.into_inner())
+            }
+            ServerMessage::NpcRequestInput { npc_id, page_name } => {
+                let mut w = PacketWriter::new();
+                w.u32(*npc_id);
+                w.string(page_name);
+                framed(ids::s::NPC_REQUEST_INPUT, w.into_inner())
+            }
+            ServerMessage::NpcInfoList { npcs } => {
+                let mut w = PacketWriter::new();
+                w.i32(npcs.len() as i32);
+                for npc in npcs { w.bytes(&npc.encode()); }
+                framed(ids::s::NPC_INFO_LIST, w.into_inner())
+            }
             ServerMessage::SwitchGroup { allow } => {
                 let mut w = PacketWriter::new();
                 w.bool(*allow);
@@ -3655,6 +3885,24 @@ impl ServerMessage {
                 w.bool(*hide_added_stats);
                 framed(ids::s::NPC_GOODS, w.into_inner())
             }
+            ServerMessage::NpcPearlGoods { items, rate, panel_type } => {
+                let mut w = PacketWriter::new();
+                w.i32(items.len() as i32);
+                for item in items {
+                    w.bytes(&item.encode());
+                }
+                w.f32(*rate);
+                w.u8(*panel_type);
+                framed(ids::s::NPC_PEARL_GOODS, w.into_inner())
+            }
+            ServerMessage::UpdateIntelligentCreatureList { pearl_count } => {
+                let mut w = PacketWriter::new();
+                w.i32(0); // CreatureList.Count
+                w.bool(false); // CreatureSummoned
+                w.u8(0); // SummonedCreatureType = None
+                w.i32(*pearl_count);
+                framed(ids::s::UPDATE_INTELLIGENT_CREATURE_LIST, w.into_inner())
+            }
             ServerMessage::NpcSell => framed(ids::s::NPC_SELL, Vec::new()),
             ServerMessage::NpcRepair { rate } => {
                 let mut w = PacketWriter::new();
@@ -3766,6 +4014,33 @@ impl ServerMessage {
                 w.bool(*effect);
                 framed(ids::s::OBJECT_REVIVED, w.into_inner())
             }
+            ServerMessage::NpcStorage => framed(ids::s::NPC_STORAGE, Vec::new()),
+            ServerMessage::UserStorage { items } => {
+                let mut w = PacketWriter::new();
+                w.bool(true);
+                w.i32(items.len() as i32);
+                for item in items {
+                    w.bool(item.is_some());
+                    if let Some(item) = item {
+                        w.bytes(&encode_csharp_user_item(item, 0));
+                    }
+                }
+                framed(ids::s::USER_STORAGE, w.into_inner())
+            }
+            ServerMessage::StoreItem { from, to, success } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::STORE_ITEM, w.into_inner())
+            }
+            ServerMessage::TakeBackItem { from, to, success } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                w.bool(*success);
+                framed(ids::s::TAKE_BACK_ITEM, w.into_inner())
+            }
         }
     }
 }
@@ -3785,16 +4060,25 @@ impl ClientMessage {
                 w.i64(*time);
                 framed(ids::c::KEEP_ALIVE, w.into_inner())
             }
-            ClientMessage::NewAccount { account, password, user_name } => {
+            ClientMessage::NewAccount {
+                account, password, birth_date, user_name, secret_question, secret_answer, email,
+            } => {
                 let mut w = PacketWriter::new();
                 w.string(account);
                 w.string(password);
-                w.i64(0);
+                w.i64(*birth_date);
                 w.string(user_name);
-                w.string("");
-                w.string("");
-                w.string("");
+                w.string(secret_question);
+                w.string(secret_answer);
+                w.string(email);
                 framed(ids::c::NEW_ACCOUNT, w.into_inner())
+            }
+            ClientMessage::ChangePassword { account, current_password, new_password } => {
+                let mut w = PacketWriter::new();
+                w.string(account);
+                w.string(current_password);
+                w.string(new_password);
+                framed(ids::c::CHANGE_PASSWORD, w.into_inner())
             }
             ClientMessage::Login { account, password, nonce } => {
                 let mut w = PacketWriter::new();
@@ -3838,6 +4122,13 @@ impl ClientMessage {
             }
             ClientMessage::CancelReincarnation => {
                 framed(ids::c::CANCEL_REINCARNATION, Vec::new())
+            }
+            ClientMessage::NpcConfirmInput { npc_id, page_name, value } => {
+                let mut w = PacketWriter::new();
+                w.u32(*npc_id);
+                w.string(page_name);
+                w.string(value);
+                framed(ids::c::NPC_CONFIRM_INPUT, w.into_inner())
             }
             ClientMessage::Chat { message } => {
                 let mut w = PacketWriter::new();
@@ -4154,6 +4445,18 @@ impl ClientMessage {
                 framed(ids::c::CHANGE_P_MODE, w.into_inner())
             }
             ClientMessage::TownRevive => framed(ids::c::TOWN_REVIVE, Vec::new()),
+            ClientMessage::StoreItem { from, to } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                framed(ids::c::STORE_ITEM, w.into_inner())
+            }
+            ClientMessage::TakeBackItem { from, to } => {
+                let mut w = PacketWriter::new();
+                w.i32(*from);
+                w.i32(*to);
+                framed(ids::c::TAKE_BACK_ITEM, w.into_inner())
+            }
         }
     }
 }
@@ -4299,6 +4602,7 @@ mod tests {
         let monster = MonsterDataView {
             id: 101, name: "稻草人".into(), image: 101, ai: 11, effect: 0,
             level: 7, view: 9, exp: 120, max_hp: 260, attack_speed: 2500, move_speed: 1800,
+            min_ac: 1, max_ac: 3, min_mac: 0, max_mac: 1, min_dc: 2, max_dc: 5,
         };
         let monster_frame = ServerMessage::GameData(GameData {
             kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
@@ -5361,5 +5665,221 @@ mod tests {
             let decoded = decode_client(id, &frames[0].1).unwrap().unwrap();
             assert_eq!(std::mem::discriminant(&decoded), std::mem::discriminant(&msg));
         }
+    }
+
+    #[test]
+    fn poison_state_packets_match_csharp_layout() {
+        // 包号：C# `ServerPacketIds.Poisoned = 96`、`ObjectPoisoned = 97`。
+        assert_eq!(ids::s::POISONED, 96);
+        assert_eq!(ids::s::OBJECT_POISONED, 97);
+
+        // S.Poisoned：Poison(ushort) 2 字节小端。
+        let msg = ServerMessage::Poisoned { poison: 0x0102 };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::POISONED);
+        assert_eq!(frames[0].1, vec![0x02, 0x01]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::Poisoned { poison: 0x0102 })
+        ));
+
+        // S.ObjectPoisoned：ObjectID(u32) + Poison(ushort) 共 6 字节。
+        let msg = ServerMessage::ObjectPoisoned { object_id: 0x0102_0304, poison: 0x0A0B };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::OBJECT_POISONED);
+        assert_eq!(frames[0].1, vec![0x04, 0x03, 0x02, 0x01, 0x0B, 0x0A]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::ObjectPoisoned { object_id: 0x0102_0304, poison: 0x0A0B })
+        ));
+    }
+
+    #[test]
+    fn npc_input_packets_match_csharp_layout() {
+        assert_eq!(ids::s::NPC_REQUEST_INPUT, 249);
+        assert_eq!(ids::c::NPC_CONFIRM_INPUT, 132);
+
+        let msg = ServerMessage::NpcRequestInput { npc_id: 0x0102_0304, page_name: "@@BWWEP".into() };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::NPC_REQUEST_INPUT);
+        let mut expected = vec![0x04, 0x03, 0x02, 0x01, 7];
+        expected.extend_from_slice(b"@@BWWEP");
+        assert_eq!(frames[0].1, expected);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::NpcRequestInput { npc_id: 0x0102_0304, page_name })
+                if page_name == "@@BWWEP"
+        ));
+
+        let msg = ClientMessage::NpcConfirmInput {
+            npc_id: 0x0102_0304, page_name: "@@summon_one".into(), value: "张三".into(),
+        };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::c::NPC_CONFIRM_INPUT);
+        let mut expected = vec![0x04, 0x03, 0x02, 0x01, 12];
+        expected.extend_from_slice(b"@@summon_one");
+        expected.push(6);
+        expected.extend_from_slice("张三".as_bytes());
+        assert_eq!(frames[0].1, expected);
+        assert!(matches!(
+            decode_client(frames[0].0, &frames[0].1).unwrap(),
+            Some(ClientMessage::NpcConfirmInput { npc_id: 0x0102_0304, page_name, value })
+                if page_name == "@@summon_one" && value == "张三"
+        ));
+    }
+
+    #[test]
+    fn npc_pearl_goods_and_pearl_count_match_csharp_layout() {
+        assert_eq!(ids::s::NPC_PEARL_GOODS, 243);
+        assert_eq!(ids::s::UPDATE_INTELLIGENT_CREATURE_LIST, 240);
+
+        let item = UserItemView {
+            unique_id: 7, item_index: 1256, name: "神奇的盒子(大)".into(), image: 100,
+            count: 1, current_dura: 10, max_dura: 10, grade: 0, shape: 0, effect: 0,
+            ..Default::default()
+        };
+        let msg = ServerMessage::NpcPearlGoods {
+            items: vec![item.clone()],
+            rate: 1.5,
+            panel_type: ids::panel_type::BUY,
+        };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::NPC_PEARL_GOODS);
+        assert_eq!(&frames[0].1[..4], &1i32.to_le_bytes());
+        // 无 HideAddedStats 尾字节：i32 count + UserItem + f32 rate + u8 type 正好结束。
+        assert_eq!(frames[0].1.len(), 4 + item.encode().len() + 4 + 1);
+        let mut expected_tail = 1.5f32.to_le_bytes().to_vec();
+        expected_tail.push(ids::panel_type::BUY);
+        assert_eq!(&frames[0].1[frames[0].1.len() - 5..], expected_tail.as_slice());
+        match decode_server(frames[0].0, &frames[0].1).unwrap() {
+            Some(ServerMessage::NpcPearlGoods { items, rate, panel_type: pt }) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].name, "神奇的盒子(大)");
+                assert_eq!(rate, 1.5);
+                assert_eq!(pt, ids::panel_type::BUY);
+            }
+            other => panic!("NPCPearlGoods 解析错误：{other:?}"),
+        }
+
+        let msg = ServerMessage::UpdateIntelligentCreatureList { pearl_count: 42 };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::s::UPDATE_INTELLIGENT_CREATURE_LIST);
+        // CreatureList.Count(4) + CreatureSummoned(1) + SummonedCreatureType(1) + PearlCount(4)
+        assert_eq!(frames[0].1, vec![0, 0, 0, 0, 0, 0, 42, 0, 0, 0]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::UpdateIntelligentCreatureList { pearl_count: 42 })
+        ));
+    }
+
+    #[test]
+    fn npc_info_list_packet_roundtrips() {
+        assert_eq!(ids::s::NPC_INFO_LIST, 292);
+        let msg = ServerMessage::NpcInfoList { npcs: vec![NpcDataView {
+            id: 5, name: "商人_史密斯".into(), image: 12,
+            map_index: 0, map_file: "0".into(), x: 288, y: 616,
+        }] };
+        let mut buf = msg.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::NPC_INFO_LIST);
+        match decode_server(frames[0].0, &frames[0].1).unwrap() {
+            Some(ServerMessage::NpcInfoList { npcs }) => {
+                assert_eq!(npcs.len(), 1);
+                assert_eq!(npcs[0].id, 5);
+                assert_eq!(npcs[0].name, "商人_史密斯");
+                assert_eq!((npcs[0].map_index, npcs[0].x, npcs[0].y), (0, 288, 616));
+            }
+            other => panic!("期望 NpcInfoList，收到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn storage_packets_match_csharp_layout() {
+        assert_eq!(ids::c::STORE_ITEM, 15);
+        assert_eq!(ids::c::TAKE_BACK_ITEM, 16);
+        assert_eq!(ids::s::TAKE_BACK_ITEM, 42);
+        assert_eq!(ids::s::STORE_ITEM, 43);
+        assert_eq!(ids::s::NPC_STORAGE, 110);
+        assert_eq!(ids::s::USER_STORAGE, 130);
+
+        let mut buf = ClientMessage::StoreItem { from: 3, to: 7 }.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::c::STORE_ITEM);
+        assert_eq!(frames[0].1, vec![3, 0, 0, 0, 7, 0, 0, 0]);
+        assert!(matches!(
+            decode_client(frames[0].0, &frames[0].1).unwrap(),
+            Some(ClientMessage::StoreItem { from: 3, to: 7 })
+        ));
+
+        let mut buf = ClientMessage::TakeBackItem { from: 7, to: 3 }.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::c::TAKE_BACK_ITEM);
+        assert_eq!(frames[0].1, vec![7, 0, 0, 0, 3, 0, 0, 0]);
+        assert!(matches!(
+            decode_client(frames[0].0, &frames[0].1).unwrap(),
+            Some(ClientMessage::TakeBackItem { from: 7, to: 3 })
+        ));
+
+        // S.NPCStorage 是空负载包。
+        let mut buf = ServerMessage::NpcStorage.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0], (ids::s::NPC_STORAGE, Vec::new()));
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::NpcStorage)
+        ));
+
+        let item = UserItemView {
+            unique_id: 99, item_index: 1256, current_dura: 12, max_dura: 20,
+            count: 3, soul_bound_id: -1, identified: true, cursed: false, wedding_ring: -1,
+            ..Default::default()
+        };
+        let mut buf = ServerMessage::UserStorage { items: vec![None, Some(item.clone())] }.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::s::USER_STORAGE);
+        assert_eq!(frames[0].1[0], 1); // Storage != null
+        assert_eq!(&frames[0].1[1..5], &2i32.to_le_bytes());
+        assert_eq!(frames[0].1[5], 0); // Storage[0] == null
+        assert_eq!(frames[0].1[6], 1); // Storage[1] != null
+        assert_eq!(&frames[0].1[7..], encode_csharp_user_item(&item, 0).as_slice());
+        match decode_server(frames[0].0, &frames[0].1).unwrap() {
+            Some(ServerMessage::UserStorage { items }) => {
+                assert_eq!(items.len(), 2);
+                assert!(items[0].is_none());
+                assert_eq!(items[1].as_ref().unwrap().unique_id, 99);
+                assert_eq!(items[1].as_ref().unwrap().item_index, 1256);
+            }
+            other => panic!("期望 UserStorage，收到 {other:?}"),
+        }
+
+        let mut buf = ServerMessage::StoreItem { from: 3, to: 7, success: true }.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::s::STORE_ITEM);
+        assert_eq!(frames[0].1, vec![3, 0, 0, 0, 7, 0, 0, 0, 1]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::StoreItem { from: 3, to: 7, success: true })
+        ));
+
+        let mut buf = ServerMessage::TakeBackItem { from: 7, to: 3, success: false }.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames[0].0, ids::s::TAKE_BACK_ITEM);
+        assert_eq!(frames[0].1, vec![7, 0, 0, 0, 3, 0, 0, 0, 0]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::TakeBackItem { from: 7, to: 3, success: false })
+        ));
     }
 }

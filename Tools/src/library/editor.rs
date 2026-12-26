@@ -1,4 +1,4 @@
-//! `LibraryEditor` 的 Rust 重写（现代化 eframe/egui 窗体）。
+//! 图库资源编辑器（图像、遮罩与动作帧）。
 
 use super::codec::{
     action_name, default_monster_frames, default_npc_frames, LibFile, ACTION_STANDING,
@@ -104,6 +104,287 @@ struct ConvertProgress {
     running: bool,
 }
 
+/// 双击缩略图后弹出的独立预览窗口状态。
+///
+/// 预览的是双击瞬间的图像快照，不依赖主窗口的选中帧、遮罩页签、参考图或偏移，
+/// 因此主界面右侧的预览面板仍保持原有行为。
+struct ImagePreviewWindow {
+    frame_index: usize,
+    library_name: String,
+    library_path: String,
+    image_size: [usize; 2],
+    texture: egui::TextureHandle,
+    checker: egui::TextureHandle,
+    background: PreviewBg,
+    zoom: f32,
+    fit: bool,
+    pan: egui::Vec2,
+    fit_zoom: f32,
+}
+
+impl ImagePreviewWindow {
+    const MIN_ZOOM: f32 = 0.05;
+    const MAX_ZOOM: f32 = 16.0;
+
+    fn title(&self) -> String {
+        format!(
+            "图片预览 · 帧 #{} · {}",
+            self.frame_index, self.library_name
+        )
+    }
+
+    fn display_zoom(&self) -> f32 {
+        if self.fit {
+            self.fit_zoom
+        } else {
+            self.zoom
+        }
+    }
+
+    /// 原生立即视口：一个可以独立移动、缩放和关闭的顶层窗口。
+    fn ui_native(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("standalone_preview_toolbar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(color::BG_DEEP)
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ctx, |ui| self.ui_toolbar(ui));
+        egui::TopBottomPanel::bottom("standalone_preview_status")
+            .frame(theme::bottom_bar_frame())
+            .show(ctx, |ui| self.ui_status(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(color::BG_DEEP)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| self.ui_canvas(ui));
+    }
+
+    /// 后端不支持多视口时退化为模态窗口，保证功能仍然可用。
+    fn ui_embedded(&mut self, ctx: &egui::Context, open: &mut bool) {
+        egui::Window::new(self.title())
+            .id(egui::Id::new("standalone_preview_embedded"))
+            .open(open)
+            .default_size([920.0, 660.0])
+            .min_width(520.0)
+            .min_height(420.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                self.ui_toolbar(ui);
+                ui.separator();
+                let canvas_h = (ui.available_height() - 34.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), canvas_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| self.ui_canvas(ui),
+                );
+                ui.separator();
+                self.ui_status(ui);
+            });
+    }
+
+    fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("帧 #{}", self.frame_index))
+                    .strong()
+                    .color(color::CYAN),
+            );
+            ui.label(egui::RichText::new(&self.library_name).strong());
+            ui.separator();
+            ui.label("背景");
+            for (bg, name) in [
+                (PreviewBg::Checker, "棋盘"),
+                (PreviewBg::Black, "黑色"),
+                (PreviewBg::White, "白色"),
+            ] {
+                let selected = self.background == bg;
+                if ui
+                    .selectable_label(selected, name)
+                    .on_hover_text("切换预览背景")
+                    .clicked()
+                {
+                    self.background = bg;
+                }
+            }
+            ui.separator();
+            if ui
+                .selectable_label(self.fit, "适应窗口")
+                .on_hover_text("完整显示整张图片")
+                .clicked()
+            {
+                self.fit = true;
+                self.pan = egui::Vec2::ZERO;
+            }
+            if ui
+                .button("100%")
+                .on_hover_text("按原始像素尺寸显示")
+                .clicked()
+            {
+                self.fit = false;
+                self.zoom = 1.0;
+                self.pan = egui::Vec2::ZERO;
+            }
+            ui.separator();
+            ui.label("缩放");
+            let mut zoom = self.display_zoom();
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut zoom,
+                        Self::MIN_ZOOM..=Self::MAX_ZOOM,
+                    )
+                    .logarithmic(true)
+                    .show_value(false),
+                )
+                .changed()
+            {
+                self.fit = false;
+                self.zoom = zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+            }
+            ui.label(format!("{:.0}%", self.display_zoom() * 100.0));
+        });
+    }
+
+    fn ui_status(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} × {} 像素",
+                    self.image_size[0], self.image_size[1]
+                ))
+                .size(12.0)
+                .color(color::TEXT_MUTED),
+            );
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("缩放 {:.0}%", self.display_zoom() * 100.0))
+                    .size(12.0)
+                    .color(color::CYAN),
+            );
+            ui.separator();
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&self.library_path)
+                        .size(12.0)
+                        .color(color::TEXT_DIM),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.library_path);
+        });
+    }
+
+    fn ui_canvas(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(
+            ui.available_size().max(egui::vec2(1.0, 1.0)),
+            egui::Sense::click_and_drag(),
+        );
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return;
+        }
+
+        let tex_size = self.texture.size_vec2();
+        let fit_zoom = ((rect.width() - 24.0).max(1.0) / tex_size.x.max(1.0))
+            .min((rect.height() - 24.0).max(1.0) / tex_size.y.max(1.0))
+            .clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.fit_zoom = fit_zoom;
+
+        let old_zoom = self.display_zoom();
+        let (pointer_pos, scroll_y, zoom_delta) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
+            )
+        });
+        if resp.hovered() && (zoom_delta != 1.0 || scroll_y.abs() > 0.0) {
+            let factor = if zoom_delta != 1.0 {
+                zoom_delta
+            } else {
+                (scroll_y * 0.002).exp()
+            };
+            let new_zoom = (old_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+            if (new_zoom - old_zoom).abs() > 1e-4 {
+                // 以鼠标所在位置为锚点缩放，避免放大后目标跑出视野。
+                let pointer = pointer_pos.unwrap_or(rect.center());
+                let old_center = rect.center() + self.pan;
+                let rel = (pointer - old_center) / old_zoom.max(1e-4);
+                self.pan = pointer - rect.center() - rel * new_zoom;
+                self.zoom = new_zoom;
+                self.fit = false;
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            self.pan += resp.drag_delta();
+        }
+        if resp.double_clicked() {
+            self.pan = egui::Vec2::ZERO;
+            if self.fit {
+                self.fit = false;
+                self.zoom = 1.0;
+            } else {
+                self.fit = true;
+            }
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        let zoom = self.display_zoom();
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 8.0, color::BG_INPUT);
+        match self.background {
+            PreviewBg::Checker => {
+                let mut x = rect.left();
+                while x < rect.right() {
+                    let mut y = rect.top();
+                    while y < rect.bottom() {
+                        let w = 32.0f32.min(rect.right() - x);
+                        let h = 32.0f32.min(rect.bottom() - y);
+                        painter.image(
+                            self.checker.id(),
+                            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(w / 32.0, h / 32.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                        y += 32.0;
+                    }
+                    x += 32.0;
+                }
+            }
+            PreviewBg::Black => {
+                painter.rect_filled(rect, 8.0, egui::Color32::BLACK);
+            }
+            PreviewBg::White => {
+                painter.rect_filled(rect, 8.0, egui::Color32::WHITE);
+            }
+        }
+        let image_rect =
+            egui::Rect::from_center_size(rect.center() + self.pan, tex_size * zoom);
+        painter.image(
+            self.texture.id(),
+            image_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        painter.rect(
+            rect,
+            8.0,
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(1.0_f32, color::BORDER),
+            egui::epaint::StrokeKind::Inside,
+        );
+    }
+}
+
 pub struct EditorApp {
     lib: Option<LibFile>,
     reference_lib: Option<LibFile>,
@@ -138,6 +419,8 @@ pub struct EditorApp {
     anim_frame: usize,
     anim_last: Instant,
     convert_progress: Arc<Mutex<ConvertProgress>>,
+    image_preview: Option<ImagePreviewWindow>,
+    preview_window_seq: u64,
 }
 
 impl Default for EditorApp {
@@ -176,13 +459,15 @@ impl Default for EditorApp {
             anim_frame: 0,
             anim_last: Instant::now(),
             convert_progress: Arc::new(Mutex::new(ConvertProgress::default())),
+            image_preview: None,
+            preview_window_seq: 0,
         }
     }
 }
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open_file: Option<PathBuf>) -> Self {
-        theme::setup(&cc.egui_ctx, "Legend of Mir 资源库编辑器 · Rust");
+        theme::setup(&cc.egui_ctx, "Legend of Mir 资源库编辑器");
         let mut app = Self::default();
         if let Some(path) = open_file {
             app.open_library(path);
@@ -209,6 +494,143 @@ impl EditorApp {
         self.thumb_gen = self.thumb_gen.wrapping_add(1);
         self.preview_tex = None;
         self.preview_key.clear();
+    }
+
+    /// 将指定帧的完整合成图（含遮罩）放入独立预览窗口；主界面预览状态不变。
+    fn open_image_preview(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(lib) = self.lib.as_mut() else { return };
+        let Some(image) = lib.frame_rgba(index, true) else {
+            self.err(format!("无法预览第 {index} 帧"));
+            return;
+        };
+        let library_name = lib
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名.Lib".into());
+        let library_path = lib.path.display().to_string();
+        let serial = self.preview_window_seq;
+        self.preview_window_seq = self.preview_window_seq.wrapping_add(1);
+        let texture = tool_ui::rgba_to_texture(
+            ctx,
+            &format!("editor_image_preview_{serial}"),
+            &image,
+        );
+        let checker = make_checker_texture(ctx, &format!("editor_image_preview_checker_{serial}"));
+        self.image_preview = Some(ImagePreviewWindow {
+            frame_index: index,
+            library_name,
+            library_path,
+            image_size: [image.width() as usize, image.height() as usize],
+            texture,
+            checker,
+            background: self.background,
+            zoom: 1.0,
+            fit: true,
+            pan: egui::Vec2::ZERO,
+            fit_zoom: 1.0,
+        });
+    }
+
+    /// 绘制独立图片预览窗口，并响应窗口关闭请求。
+    fn show_image_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.image_preview.as_mut() else {
+            return;
+        };
+        let viewport_id = egui::ViewportId::from_hash_of("library_editor_image_preview");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(preview.title())
+            .with_inner_size([960.0, 720.0])
+            .with_min_inner_size([560.0, 440.0]);
+        let mut keep_open = true;
+        ctx.show_viewport_immediate(viewport_id, builder, |view_ctx, class| {
+            if view_ctx.input(|i| i.viewport().close_requested()) {
+                keep_open = false;
+            }
+            match class {
+                egui::ViewportClass::Embedded => {
+                    let mut embedded_open = true;
+                    preview.ui_embedded(view_ctx, &mut embedded_open);
+                    if !embedded_open {
+                        keep_open = false;
+                    }
+                }
+                _ => preview.ui_native(view_ctx),
+            }
+        });
+        if !keep_open {
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);
+            self.image_preview = None;
+        }
+    }
+
+    /// 窗口底部信息条：固定显示当前打开的文件名、完整路径与操作状态。
+    fn ui_bottom_status(&self, ui: &mut egui::Ui, status: &str, tone: egui::Color32) {
+        let (file_name, file_path) = match &self.lib {
+            Some(lib) => (
+                lib.path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "未命名.Lib".into()),
+                lib.path.display().to_string(),
+            ),
+            None => ("未打开文件".to_string(), "—".to_string()),
+        };
+        egui::Frame::NONE
+            .fill(color::BG_PANEL)
+            .stroke(egui::Stroke::new(1.0_f32, color::BORDER_SOFT))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("当前文件")
+                            .size(12.0)
+                            .color(color::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&file_name)
+                                .size(12.5)
+                                .strong()
+                                .color(color::CYAN),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&file_name);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("路径")
+                            .size(12.0)
+                            .color(color::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&file_path)
+                                .monospace()
+                                .size(11.5)
+                                .color(color::TEXT_MUTED),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&file_path);
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("●").size(10.0).color(tone));
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(status)
+                                .size(12.0)
+                                .color(color::TEXT_MUTED),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(status);
+                });
+            });
     }
 
     fn open_library(&mut self, path: PathBuf) {
@@ -705,6 +1127,7 @@ impl EditorApp {
         }
 
         let mut clicked_frame: Option<usize> = None;
+        let mut preview_frame: Option<usize> = None;
         egui::ScrollArea::vertical()
             .id_salt("thumb_grid")
             .auto_shrink([false, false])
@@ -740,8 +1163,16 @@ impl EditorApp {
                             if resp.clicked() {
                                 clicked_frame = Some(i);
                             }
+                            if resp.double_clicked() {
+                                preview_frame = Some(i);
+                            }
                             resp.on_hover_ui(|ui| {
                                 ui.label(format!("帧 #{i}"));
+                                ui.label(
+                                    egui::RichText::new("双击在独立窗口预览")
+                                        .size(11.0)
+                                        .color(color::TEXT_MUTED),
+                                );
                             });
                         }
                     });
@@ -752,6 +1183,9 @@ impl EditorApp {
             self.selected = Some(i);
             self.jump_to = i;
             self.multi_selected.clear();
+        }
+        if let Some(i) = preview_frame {
+            self.open_image_preview(ctx, i);
         }
     }
 
@@ -1436,7 +1870,7 @@ impl eframe::App for EditorApp {
         egui::TopBottomPanel::bottom("editor_status")
             .frame(theme::bottom_bar_frame())
             .show(ctx, |ui| {
-                theme::status_bar(ui, &status, status_tone);
+                self.ui_bottom_status(ui, &status, status_tone);
             });
 
         // 底部标签区固定为可拖动高度的面板：无论窗口多小或界面缩放多大，标签与内容始终可见。
@@ -1500,7 +1934,7 @@ impl eframe::App for EditorApp {
                     ui,
                     "◈",
                     "Legend of Mir 资源库编辑器",
-                    "LibraryEditor · Rust 重写版",
+                    "",
                     &badge,
                 );
                 theme::card(ui, |ui| self.ui_toolbar(ui));
@@ -1532,8 +1966,25 @@ impl eframe::App for EditorApp {
                 });
             });
         });
+        self.show_image_preview(ctx);
         self.ui_dialogs(ctx);
     }
+}
+
+fn make_checker_texture(ctx: &egui::Context, name: &str) -> egui::TextureHandle {
+    let mut tile = RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            let even = ((x / 8) + (y / 8)) % 2 == 0;
+            let px = if even {
+                image::Rgba([28, 38, 60, 255])
+            } else {
+                image::Rgba([38, 50, 76, 255])
+            };
+            tile.put_pixel(x, y, px);
+        }
+    }
+    tool_ui::rgba_to_texture(ctx, name, &tile)
 }
 
 fn read_placement(image_path: &PathBuf) -> (i16, i16) {

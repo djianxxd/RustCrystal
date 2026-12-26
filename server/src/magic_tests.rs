@@ -55,6 +55,9 @@
             active_reincarnation: false,
             reincarnation_target: None,
             reincarnation_expire_time_ms: 0,
+            current_poison: 0,
+            last_access: 0,
+            pearl_count: 0,
         }
     }
 
@@ -67,12 +70,12 @@
     ) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::sync_channel(256);
         guard.accounts.insert(account.into(), Account {
-            password_hash: 0, characters: vec![character], friends: Vec::new(), mails: Vec::new(),
+            password_hash: 0, characters: vec![character], ..Default::default()
         });
         guard.sessions.insert(session_id, Session {
             id: session_id, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some(account.into()), char_index: Some(1), object_id,
-            npc_object_id: None, npc_page: String::new(), allow_group: true, group_invite: None,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true, group_invite: None,
             marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: HashSet::new(), world_ready: true, allow_trade: true, trade_invite: None,
@@ -149,6 +152,102 @@
         ch.spell_time_ms = 0;
         ch.attack_time_ms = 0;
         let _ = now;
+    }
+
+    /// 阶段 36 测试用独立内存态（不与其他测试共享账号存档文件）。
+    fn local_shared(name: &str) -> Arc<Mutex<RuntimeState>> {
+        let root = crystal_root();
+        let accounts = PathBuf::from("target").join(format!("rustcrystal-magic36-{name}.txt"));
+        let _ = std::fs::remove_file(&accounts);
+        let mut guard = RuntimeState::new(&root, accounts, true);
+        guard.maps = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt"),
+        ).unwrap();
+        guard.start_map = "0".into();
+        guard.start_pos = (288, 616);
+        Arc::new(Mutex::new(guard))
+    }
+
+    /// 重置施法动作/施法冷却与 MP，便于同一角色在测试中多次施法。
+    fn ready_caster(guard: &mut RuntimeState, account: &str, mp: i32) {
+        if let Some(ch) = guard.accounts.get_mut(account)
+            .and_then(|a| a.characters.first_mut())
+        {
+            ch.action_time_ms = 0;
+            ch.spell_time_ms = 0;
+            ch.attack_time_ms = 0;
+            ch.mp = mp;
+            for m in ch.magics.iter_mut() {
+                m.cast_time_ms = 0;
+                m.experience = 0;
+            }
+        }
+    }
+
+    /// 真实物品表：按 `kind`/`shape` 取模板 id（护身符类为 `kind=8`，shape 0/1/2/3）。
+    fn item_template(guard: &RuntimeState, kind: u8, shape: u16) -> i32 {
+        guard.entities.items.values()
+            .find(|i| i.kind == kind && i.shape == shape)
+            .map(|i| i.id)
+            .unwrap_or_else(|| panic!("真实物品表缺少 kind={kind} shape={shape}"))
+    }
+
+    /// 给账号首个角色的装备槽放入 `count` 个指定模板物品，返回 unique_id。
+    fn equip_item(
+        guard: &mut RuntimeState, account: &str, slot: usize, template: i32, count: u16,
+    ) -> u64 {
+        let item = guard.make_item(template, count).expect("创建物品失败");
+        let uid = item.unique_id;
+        let ch = guard.accounts.get_mut(account).unwrap()
+            .characters.first_mut().unwrap();
+        ch.equipment[slot] = Some(item);
+        uid
+    }
+
+    /// 角色某项 Buff 的引用。
+    fn find_buff(ch: &Character, buff_type: u8) -> Option<&crate::state::CharacterBuff> {
+        ch.buffs.iter().find(|b| b.buff_type == buff_type)
+    }
+
+    /// 按属性键取 Buff 数值。
+    fn find_stat(stats: &[(u8, i32)], key: u8) -> Option<i32> {
+        stats.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    /// xorshift64 单步（与 `RuntimeState::rand` 一致），用于把概率分支固定到期望结果。
+    fn peek_rand(seed: u64) -> (u64, u32) {
+        let mut x = seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x, (x >> 16) as u32)
+    }
+
+    /// 种子 `seed` 下第 `index` 次（0 起）`rand()` 的返回值。
+    fn peek_rand_n(seed: u64, index: usize) -> u32 {
+        let mut x = seed;
+        let mut out = 0;
+        for _ in 0..=index {
+            let (nx, r) = peek_rand(x);
+            x = nx;
+            out = r;
+        }
+        out
+    }
+
+    /// 找一个种子，使第 `index` 次 `next_int(bound)` 落在 `accept` 接受的范围内。
+    fn seed_for_mod_at(bound: u32, index: usize, accept: impl Fn(u32) -> bool) -> u64 {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        loop {
+            if accept(peek_rand_n(seed, index) % bound) {
+                return seed;
+            }
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn seed_for_mod(bound: u32, accept: impl Fn(u32) -> bool) -> u64 {
+        seed_for_mod_at(bound, 0, accept)
     }
 
     #[test]
@@ -1822,4 +1921,1792 @@
         reset_operate_time(&mut guard, MagicTargetRef::Monster(600));
         assert_eq!(guard.world.monsters.get(&600).unwrap().operate_time_ms, 0);
     }
+
+    // ==================== 阶段 36：道士 21 技能 / 中毒 / 宠物 / 复生 ====================
+
+    /// 阶段 36：施毒术消耗绿毒/红毒，并按 C# `HumanObject.CompleteMagic` 生成 `PoisonList`。
+    #[test]
+    fn poisoning_consumes_green_and_red_poisons_and_applies_poison() {
+        let state = local_shared("poisoning");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_green, red_template);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "施毒道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(63, 1));
+            rx = add_character(&mut guard, "tao63", c, 1, 7);
+            let amulet = item_template(&guard, 8, 0);
+            let green = item_template(&guard, 8, 1);
+            red_template = item_template(&guard, 8, 2);
+            let _ = equip_item(&mut guard, "tao63", 9, amulet, 5);
+            uid_green = equip_item(&mut guard, "tao63", 10, green, 3);
+            guard.world.monsters.insert(900, test_monster(900, 21, 20, 5000, 0));
+            guard.time_ms = 10_000;
+        }
+
+        // 1. 装备绿毒（shape 1）：cast=true、扣 1 个绿毒、500ms 后施加 GREEN。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 63, direction: 2, target_id: 900, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 63, target_id: 900, cast: true, .. })),
+            "施毒术应回 S.Magic cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_green)),
+            "应扣 1 个绿毒：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { count: 5, .. })),
+            "施毒术不应扣护身符：{msgs:?}");
+        let green_value;
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao63").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[10].as_ref().unwrap().count, 2, "绿毒应扣 1");
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 5, "护身符不应被消耗");
+            assert_eq!(guard.pending_magic.len(), 1);
+            let pending = &guard.pending_magic[0];
+            assert_eq!(pending.due_ms, 10_500, "施毒术延时 500ms");
+            match &pending.kind {
+                PendingMagicKind::Poisoning { target, value, shape } => {
+                    assert_eq!(*target, MagicTargetRef::Monster(900));
+                    assert_eq!(*value, 5, "威力 = GetDamage(SC 5) = 5");
+                    assert_eq!(*shape, 1);
+                    green_value = *value;
+                }
+                other => panic!("应生成 Poisoning 延时结算，实际 {other:?}"),
+            }
+        }
+        let broadcast;
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, b) = pump(&mut guard, 10_500);
+            broadcast = b;
+            let m = guard.world.monsters.get(&900).unwrap();
+            assert_eq!(m.poisons.len(), 1, "目标应获得 1 条绿毒");
+            let p = &m.poisons[0];
+            assert_eq!(p.ptype, poison_type::GREEN);
+            assert_eq!(p.value, green_value / 15 + 1 + 1, "绿毒强度 = value/15 + level + 1");
+            assert_eq!(p.duration, (green_value * 2 + (1 + 1) * 7) as i64,
+                "绿毒持续 = value*2 + (level+1)*7");
+            assert_eq!(p.tick_speed, 2000);
+            assert_eq!(p.owner_session, Some(1));
+            assert_eq!(p.owner_object_id, 7);
+            // 同一 tick 的 `process_poisons` 已结算首跳。
+            assert_eq!(m.hp, 5000 - p.value, "首跳绿毒扣血");
+        }
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectPoisoned { object_id: 900, poison } if *poison == poison_type::GREEN)),
+            "施加新毒应广播 ObjectPoisoned(GREEN)：{broadcast:?}");
+
+        // 2. 把槽位换成红毒（shape 2）：C# `GetPoison(1)` 按槽位顺序取第一份毒药，RED 强度为 0。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao63", 1000);
+            guard.time_ms = 12_000;
+            let red_item = guard.make_item(red_template, 2).unwrap();
+            let ch = guard.accounts.get_mut("tao63").unwrap().characters.first_mut().unwrap();
+            ch.equipment[10] = Some(red_item);
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 63, direction: 2, target_id: 900, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 63, target_id: 900, cast: true, .. })));
+        let red_uid = {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao63").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[10].as_ref().unwrap().count, 1, "红毒应扣 1");
+            ch.equipment[10].as_ref().unwrap().unique_id
+        };
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == red_uid)),
+            "应扣 1 份红毒：{msgs:?}");
+        let red_value;
+        {
+            let guard = state.lock().unwrap();
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::Poisoning { target, value, shape } => {
+                    assert_eq!(*target, MagicTargetRef::Monster(900));
+                    assert_eq!(*shape, 2);
+                    red_value = *value;
+                }
+                other => panic!("应生成 Poisoning(红毒)，实际 {other:?}"),
+            }
+            assert_eq!(guard.pending_magic[0].due_ms, 12_500);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, b) = pump(&mut guard, 12_500);
+            let m = guard.world.monsters.get(&900).unwrap();
+            let red = m.poisons.iter().find(|p| p.ptype == poison_type::RED)
+                .expect("应追加红毒");
+            assert_eq!(red.value, 0);
+            assert_eq!(red.duration, (red_value * 2 + (1 + 1) * 7) as i64);
+            assert_eq!(red.tick_speed, 2000);
+            assert_eq!(m.poisons.len(), 2, "绿毒仍在，追加红毒");
+            assert!(b.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 900, poison }
+                    if *poison == (poison_type::GREEN | poison_type::RED))),
+                "毒掩码应变为 GREEN|RED：{b:?}");
+        }
+
+        // 3. 无目标：cast=false，不扣物品、不入队。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao63", 1000);
+            guard.time_ms = 14_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 63, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 63, target_id: 0, cast: false, .. })),
+            "无目标应回 cast=false：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty());
+        }
+
+        // 4. 没有毒药道具（只剩护身符）：cast=false，不扣护身符。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao63", 1000);
+            guard.time_ms = 16_000;
+            let ch = guard.accounts.get_mut("tao63").unwrap().characters.first_mut().unwrap();
+            ch.equipment[10] = None;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 63, direction: 2, target_id: 900, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 63, cast: false, .. })), "无毒药应 cast=false：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty());
+            let ch = guard.accounts.get("tao63").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 5);
+        }
+    }
+
+    /// 阶段 36：`process_poisons` 玩家/怪物逐跳扣血、红毒降防、减速、掩码与 S.Poisoned 广播。
+    #[test]
+    fn poison_processor_ticks_rates_slow_and_broadcasts_state() {
+        let state = local_shared("poison_proc");
+        let _rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "中毒者", 2, 40, 20, 20);
+            c.mp = 200;
+            _rx = add_character(&mut guard, "victimp", c, 1, 7);
+            guard.time_ms = 0;
+        }
+
+        // ---- 玩家绿毒：每 2000ms 扣 7，共 3 跳，到期清除掩码 ----
+        {
+            let mut guard = state.lock().unwrap();
+            let ch = guard.accounts.get_mut("victimp").unwrap().characters.first_mut().unwrap();
+            ch.poisons = vec![Poison {
+                owner_session: Some(1), owner_object_id: 7, ptype: poison_type::GREEN,
+                value: 7, duration: 3, time: 0, tick_time: 0, tick_speed: 2000,
+            }];
+            let (direct, broadcast) = pump(&mut guard, 1_000);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::Poisoned { poison } if *poison == poison_type::GREEN)),
+                "首次中毒应下发 S.Poisoned：{direct:?}");
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::HealthChanged { hp: 93, mp: 200 })),
+                "绿毒首跳应扣 7 血：{direct:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 7, poison }
+                    if *poison == poison_type::GREEN)),
+                "应广播 ObjectPoisoned：{broadcast:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::DamageIndicator { damage: 7, kind: 0, object_id: 7 })),
+                "应广播伤害飘字：{broadcast:?}");
+            let ch = guard.accounts.get("victimp").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, 93);
+            assert_eq!(ch.current_poison, poison_type::GREEN);
+            assert_eq!(ch.last_hitter, 7);
+            assert_eq!(ch.last_hit_at_ms, 11_000);
+            assert_eq!(ch.poisons[0].time, 1);
+            assert_eq!(ch.poisons[0].tick_time, 3_000);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, _) = pump(&mut guard, 3_001);
+            assert!(!direct.iter().any(|(_, m)| matches!(m, ServerMessage::Poisoned { .. })),
+                "掩码不变不应重发 S.Poisoned：{direct:?}");
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::HealthChanged { hp: 86, .. })));
+            let ch = guard.accounts.get("victimp").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, 86);
+            assert_eq!(ch.poisons[0].time, 2);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 5_002);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::Poisoned { poison } if *poison == 0)),
+                "毒到期应下发 S.Poisoned(0)：{direct:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 7, poison } if *poison == 0)),
+                "毒到期应广播 ObjectPoisoned(0)：{broadcast:?}");
+            let ch = guard.accounts.get("victimp").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, 79);
+            assert!(ch.poisons.is_empty());
+            assert_eq!(ch.current_poison, 0);
+        }
+
+        // ---- 红毒降甲 / 麻痹增伤（玩家与怪物系数） ----
+        let flag = |ptype: u16| Poison {
+            owner_session: None, owner_object_id: 0, ptype,
+            value: 0, duration: 100, time: 0, tick_time: i64::MAX / 2, tick_speed: 1000,
+        };
+        assert!((player_armour_rate(&[flag(poison_type::RED)]) - 0.9).abs() < 1e-6);
+        assert!((player_armour_rate(&[flag(poison_type::RED), flag(poison_type::RED)]) - 0.8).abs() < 1e-6);
+        assert!((player_damage_rate(&[flag(poison_type::STUN)]) - 1.2).abs() < 1e-6);
+        assert!((monster_armour_rate(&[flag(poison_type::RED)]) - 0.5).abs() < 1e-6);
+        assert!((monster_damage_rate(&[flag(poison_type::STUN)]) - 1.5).abs() < 1e-6);
+        assert_eq!(player_armour_rate(&[]), 1.0);
+        assert_eq!(player_damage_rate(&[]), 1.0);
+
+        // ---- C# CanMove / CanCast 状态位 ----
+        {
+            let mut guard = state.lock().unwrap();
+            for (ptype, want_move, want_cast) in [
+                (poison_type::FROZEN, true, true),
+                (poison_type::PARALYSIS, true, true),
+                (poison_type::LR_PARALYSIS, true, false),
+                (poison_type::STUN, false, true),
+                (poison_type::DAZED, false, true),
+                (poison_type::GREEN, false, false),
+            ] {
+                guard.accounts.get_mut("victimp").unwrap()
+                    .characters.first_mut().unwrap().poisons = vec![flag(ptype)];
+                assert_eq!(player_blocked_move(&guard, 1), want_move,
+                    "ptype={ptype} 的 CanMove 判定不符");
+                assert_eq!(player_blocked_cast(&guard, 1), want_cast,
+                    "ptype={ptype} 的 CanCast 判定不符");
+            }
+            guard.accounts.get_mut("victimp").unwrap()
+                .characters.first_mut().unwrap().poisons.clear();
+        }
+
+        // ---- 怪物：绿毒逐跳扣血 + 减速提高攻/移速，到期恢复基础速度 ----
+        {
+            let mut guard = state.lock().unwrap();
+            let mut m = test_monster(901, 30, 30, 100, 0);
+            m.move_speed_ms = 600;
+            m.base_move_speed_ms = 600;
+            m.attack_speed_ms = 1300;
+            m.base_attack_speed_ms = 1300;
+            m.poisons = vec![
+                Poison { owner_session: None, owner_object_id: 0, ptype: poison_type::SLOW,
+                    value: 0, duration: 2, time: 0, tick_time: 0, tick_speed: 1000 },
+                Poison { owner_session: None, owner_object_id: 0, ptype: poison_type::GREEN,
+                    value: 5, duration: 3, time: 0, tick_time: 0, tick_speed: 1000 },
+            ];
+            guard.world.monsters.insert(901, m);
+            let (_, broadcast) = pump(&mut guard, 10_000);
+            let m = guard.world.monsters.get(&901).unwrap();
+            assert_eq!(m.hp, 95, "绿毒每跳扣 5");
+            assert_eq!(m.move_speed_ms, 700, "SLOW 每跳移速 +100");
+            assert_eq!(m.attack_speed_ms, 1400, "SLOW 每跳攻速 +100");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::DamageIndicator { damage: 5, kind: 0, object_id: 901 })),
+                "怪物中毒扣血应广播飘字：{broadcast:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectHealth { object_id: 901, percent: 95, .. })));
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 12_000);
+            let m = guard.world.monsters.get(&901).unwrap();
+            assert_eq!(m.hp, 90);
+            assert_eq!(m.poisons.len(), 1, "SLOW 到期移除");
+            assert_eq!(m.poisons[0].ptype, poison_type::GREEN);
+            assert_eq!(m.move_speed_ms, 600, "SLOW 到期恢复基础移速");
+            assert_eq!(m.attack_speed_ms, 1300, "SLOW 到期恢复基础攻速");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 901, poison }
+                    if *poison == poison_type::GREEN)),
+                "掩码由 SLOW|GREEN 变为 GREEN 应广播：{broadcast:?}");
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 14_000);
+            let m = guard.world.monsters.get(&901).unwrap();
+            assert_eq!(m.hp, 90, "怪物毒到期分支先移除再 continue，不再结算当跳伤害");
+            assert!(m.poisons.is_empty(), "绿毒 3 跳后到期");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 901, poison } if *poison == 0)),
+                "绿毒到期应广播 ObjectPoisoned(0)：{broadcast:?}");
+        }
+
+        // ---- `monster_incapacitated`：ShockTime / HallucinationTime / 阻断毒 ----
+        let mut m = test_monster(910, 35, 35, 100, 0);
+        m.shock_time_ms = 20_000;
+        assert!(monster_incapacitated(&m, 19_999));
+        assert!(!monster_incapacitated(&m, 20_000), "ShockTime 到点即恢复");
+        m.hallucination_time_ms = 30_000;
+        assert!(monster_incapacitated(&m, 25_000));
+        m.hallucination_time_ms = 0;
+        m.poisons = vec![flag(poison_type::PARALYSIS)];
+        assert!(monster_incapacitated(&m, 25_000));
+        m.poisons = vec![flag(poison_type::GREEN)];
+        assert!(!monster_incapacitated(&m, 25_000));
+    }
+
+    /// 阶段 36：召唤骷髅/神兽/精灵使用真实怪物表、扣护身符、同名召回、2 只上限与 NoPets。
+    #[test]
+    fn summon_pets_use_real_monster_table_consume_amulets_and_enforce_caps() {
+        let state = local_shared("summon");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_amulet);
+        let (skel_info, shinsu_info, angel_info);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "召唤道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(65, 3));
+            c.magics.push(learned(78, 1));
+            c.magics.push(learned(80, 1));
+            rx = add_character(&mut guard, "tao65", c, 1, 7);
+            let amulet = item_template(&guard, 8, 0);
+            uid_amulet = equip_item(&mut guard, "tao65", 9, amulet, 12);
+            skel_info = guard.entities.monsters.values().find(|m| m.name == "变异骷髅")
+                .cloned().expect("真实怪物表应含变异骷髅");
+            shinsu_info = guard.entities.monsters.values().find(|m| m.name == "神兽")
+                .cloned().expect("真实怪物表应含神兽");
+            angel_info = guard.entities.monsters.values().find(|m| m.name == "精灵")
+                .cloned().expect("真实怪物表应含精灵");
+            guard.time_ms = 10_000;
+        }
+
+        // 1. 召唤骷髅：扣 1 个护身符，500ms 后出现在朝向格 (21,20)。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 65, cast: true, .. })), "召唤骷髅应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)),
+            "应扣 1 个护身符：{msgs:?}");
+        let pet_id;
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao65").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 11);
+            assert_eq!(guard.pending_magic.len(), 1);
+            let pending = &guard.pending_magic[0];
+            assert_eq!(pending.due_ms, 10_500);
+            match &pending.kind {
+                PendingMagicKind::SummonPet { pet, front_x, front_y } => {
+                    assert_eq!((*front_x, *front_y), (21, 20));
+                    assert_eq!(pet.name, "变异骷髅");
+                    assert!(pet.is_pet);
+                    assert_eq!(pet.owner_session, Some(1));
+                    assert_eq!(pet.pet_level, 3);
+                    assert_eq!(pet.max_pet_level, 7, "骷髅 max_pet_level = 4 + level");
+                    assert_eq!(pet.max_hp, skel_info.max_hp + 3 * 20);
+                    assert_eq!(pet.hp, pet.max_hp);
+                    assert_eq!((pet.min_ac, pet.max_ac), (skel_info.min_ac + 6, skel_info.max_ac + 6));
+                    assert_eq!((pet.min_mac, pet.max_mac), (skel_info.min_mac + 6, skel_info.max_mac + 6));
+                    assert_eq!((pet.min_dc, pet.max_dc), (skel_info.min_dc + 3, skel_info.max_dc + 3));
+                    assert_eq!(pet.move_speed_ms,
+                        pet_speed(skel_info.move_speed, 1800).saturating_sub(7 * 130).max(400));
+                    assert_eq!(pet.attack_speed_ms,
+                        pet_speed(skel_info.attack_speed, 2500).saturating_sub(7 * 70).max(400));
+                }
+                other => panic!("应生成 SummonPet，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 10_500);
+            let pets: Vec<crate::state::Monster> = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(1)).cloned().collect();
+            assert_eq!(pets.len(), 1, "应生成 1 只宠物");
+            pet_id = pets[0].object_id;
+            assert_eq!(pets[0].name, "变异骷髅");
+            assert_eq!((pets[0].x, pets[0].y), (21, 20));
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectMonster(_))),
+                "召唤成功应广播怪物实体：{broadcast:?}");
+        }
+
+        // 2. 同名召唤兽在场：转为 `RecallPet`，不扣护身符。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao65", 1000);
+            guard.time_ms = 15_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 65, cast: true, .. })), "同名召回应 cast=true：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })),
+            "召回不应扣护身符：{msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao65").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 11);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 15_500);
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::RecallPet { pet_id: id } if id == pet_id),
+                "应生成 RecallPet: {:?}", guard.pending_magic[0].kind);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 15_500);
+            let pet = guard.world.monsters.get(&pet_id).unwrap();
+            assert_eq!((pet.x, pet.y), (19, 20), "召回后站在主人朝向反方向");
+            assert_eq!(pet.direction, 2);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectRemove { object_id } if *object_id == pet_id)));
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectMonster(_))));
+        }
+
+        // 3. 已有 2 只宠物：不再召唤、不扣护身符，也不入队。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.remove(&pet_id);
+            for (id, name, x) in [(960u32, "神兽", 30), (961, "精灵", 31)] {
+                let mut m = test_monster(id, x, 30, 100, 0);
+                m.name = name.into();
+                m.is_pet = true;
+                m.owner_session = Some(1);
+                guard.world.monsters.insert(id, m);
+            }
+            ready_caster(&mut guard, "tao65", 1000);
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 65, cast: true, .. })), "达到上限仍回 cast=true：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty(), "达到 2 只上限不应排入延时");
+            assert_eq!(guard.accounts.get("tao65").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 11);
+        }
+
+        // 4. 召唤神兽：扣 5 个护身符，max_pet_level = 1 + level*2。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.remove(&960);
+            guard.world.monsters.remove(&961);
+            ready_caster(&mut guard, "tao65", 1000);
+            guard.time_ms = 25_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 78, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 5 } if *unique_id == uid_amulet)),
+            "召唤神兽应扣 5 个护身符：{msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao65").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 6);
+            assert_eq!(guard.pending_magic[0].due_ms, 25_500);
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::SummonPet { pet, .. } => {
+                    assert_eq!(pet.name, "神兽");
+                    assert_eq!(pet.pet_level, 1);
+                    assert_eq!(pet.max_pet_level, 3);
+                    assert_eq!(pet.max_hp, shinsu_info.max_hp + 20);
+                    assert_eq!((pet.min_ac, pet.max_ac),
+                        (shinsu_info.min_ac + 2, shinsu_info.max_ac + 2));
+                    assert_eq!((pet.min_dc, pet.max_dc),
+                        (shinsu_info.min_dc + 1, shinsu_info.max_dc + 1));
+                    assert_eq!(pet.move_speed_ms,
+                        pet_speed(shinsu_info.move_speed, 1800).saturating_sub(3 * 130).max(400));
+                    assert_eq!(pet.attack_speed_ms,
+                        pet_speed(shinsu_info.attack_speed, 2500).saturating_sub(3 * 70).max(400));
+                }
+                other => panic!("应生成 SummonPet(神兽)，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 25_500);
+            assert!(guard.world.monsters.values().any(|m| m.is_pet && m.name == "神兽"));
+        }
+
+        // 5. 召唤精灵：扣 2 个护身符、延时 1500ms。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao65", 1000);
+            guard.time_ms = 30_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 80, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 2 } if *unique_id == uid_amulet)),
+            "召唤精灵应扣 2 个护身符：{msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao65").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 4);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 31_500, "精灵延时 1500ms");
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::SummonPet { pet, .. } => {
+                    assert_eq!(pet.name, "精灵");
+                    assert_eq!(pet.max_pet_level, 3);
+                    assert_eq!(pet.max_hp, angel_info.max_hp + 20);
+                    assert_eq!((pet.min_ac, pet.max_ac),
+                        (angel_info.min_ac + 2, angel_info.max_ac + 2));
+                    assert_eq!(pet.move_speed_ms,
+                        pet_speed(angel_info.move_speed, 1800).saturating_sub(3 * 130).max(400));
+                    assert_eq!(pet.attack_speed_ms,
+                        pet_speed(angel_info.attack_speed, 2500).saturating_sub(3 * 70).max(400));
+                }
+                other => panic!("应生成 SummonPet(精灵)，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 31_500);
+            let pets = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(1)).count();
+            assert_eq!(pets, 2, "神兽 + 精灵共 2 只");
+        }
+
+        // 6. NoPets 地图：直接提示，不扣护身符、cast=false。
+        {
+            let mut guard = state.lock().unwrap();
+            for m in guard.maps.iter_mut().filter(|m| m.file == "0") {
+                m.no_pets = true;
+            }
+            ready_caster(&mut guard, "tao65", 1000);
+            guard.time_ms = 40_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 65, cast: false, .. })), "NoPets 应 cast=false：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Chat { message, chat_type: 1 } if message == "无法在此地图召唤宠物。")),
+            "NoPets 应提示无法召唤：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty());
+            assert_eq!(guard.accounts.get("tao65").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 4);
+        }
+    }
+
+    /// 阶段 36：隐身/群体隐身/灵魂护盾/祝福铠甲的范围、扣符与 Buff 数值。
+    #[test]
+    fn hiding_mass_hiding_and_shield_buffs() {
+        let state = local_shared("buffs");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx1, _rx2, uid_amulet);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "护盾道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(67, 1));
+            c.magics.push(learned(68, 1));
+            c.magics.push(learned(69, 1));
+            c.magics.push(learned(71, 1));
+            rx1 = add_character(&mut guard, "tao67", c, 1, 7);
+            let ally = base_character(1, "友方队友", 2, 28, 21, 20);
+            _rx2 = add_character(&mut guard, "ally67", ally, 2, 8);
+            let amulet = item_template(&guard, 8, 0);
+            uid_amulet = equip_item(&mut guard, "tao67", 9, amulet, 10);
+            guard.time_ms = 10_000;
+        }
+        let base = {
+            let mut guard = state.lock().unwrap();
+            let stats = {
+                let ch = guard.accounts.get("tao67").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch)
+            };
+            attack_power_sc(&mut guard, &stats)
+        };
+
+        // 1. 隐身术：扣 1 个护身符 → 500ms 后加 HIDING Buff 并广播 ObjectHidden。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 67, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 67, cast: true, .. })), "隐身术应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        let hiding_value;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao67").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 9);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 10_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::Hiding { value } => {
+                    hiding_value = value;
+                    assert_eq!(value, base + (1 + 1) * 5, "隐身时长 = 攻击力 + (level+1)*5");
+                }
+                ref other => panic!("应生成 Hiding，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 10_500);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectHidden { object_id: 7, hidden: true })),
+                "隐身应广播 ObjectHidden(true)：{broadcast:?}");
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::AddBuff(v) if v.buff_type == buff_type::HIDING)),
+                "本人应收到 AddBuff(HIDING)：{direct:?}");
+            let ch = guard.accounts.get("tao67").unwrap().characters.first().unwrap();
+            assert!(ch.hidden);
+            let b = find_buff(ch, buff_type::HIDING).expect("应有 HIDING Buff");
+            assert_eq!(b.expire_time_ms, hiding_value as i64 * 1000);
+            assert_eq!(b.object_id, 7);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 10_500 + hiding_value as u64 * 1000);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::RemoveBuff { buff_type, object_id }
+                    if *buff_type == buff_type::HIDING && *object_id == 7)),
+                "隐身到期应收到 RemoveBuff：{direct:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectHidden { object_id: 7, hidden: false })),
+                "隐身结束应广播 ObjectHidden(false)：{broadcast:?}");
+            let ch = guard.accounts.get("tao67").unwrap().characters.first().unwrap();
+            assert!(!ch.hidden);
+            assert!(find_buff(ch, buff_type::HIDING).is_none());
+        }
+
+        // 2. 群体隐身术：只检查护身符、不扣符；3×3 内友方（施法者 + 队友）获得 HIDING。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao67", 1000);
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 68, direction: 2, target_id: 0, x: 20, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 68, cast: true, .. })), "群体隐身应 cast=true：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })),
+            "群体隐身不扣护身符：{msgs:?}");
+        let mass_value;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao67").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 9, "群体隐身不扣符");
+            assert_eq!(guard.pending_magic[0].due_ms, 20_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::MassHiding { x, y, value } => {
+                    assert_eq!((x, y), (20, 20));
+                    mass_value = value;
+                    assert_eq!(value, base / 2 + (1 + 1) * 2);
+                }
+                ref other => panic!("应生成 MassHiding，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 20_500);
+            for sid in [1u64, 2u64] {
+                assert!(direct.iter().any(|(s, m)| *s == sid
+                    && matches!(m, ServerMessage::AddBuff(v) if v.buff_type == buff_type::HIDING)),
+                    "sid {sid} 应收到 AddBuff(HIDING)：{direct:?}");
+            }
+            for oid in [7u32, 8u32] {
+                assert!(broadcast.iter().any(|m| matches!(m,
+                    ServerMessage::ObjectHidden { object_id, hidden: true } if *object_id == oid)),
+                    "对象 {oid} 应广播 ObjectHidden(true)：{broadcast:?}");
+            }
+            for account in ["tao67", "ally67"] {
+                let ch = guard.accounts.get(account).unwrap().characters.first().unwrap();
+                assert!(ch.hidden, "{account} 应隐身");
+                let b = find_buff(ch, buff_type::HIDING).expect("应有 HIDING Buff");
+                assert_eq!(b.expire_time_ms, mass_value as i64 * 1000);
+            }
+        }
+
+        // 3. 灵魂护盾：7×7 友方 +MAX_MAC(level/7+4)，扣 1 个护身符。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao67", 1000);
+            guard.time_ms = 30_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 69, direction: 2, target_id: 0, x: 20, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 69, cast: true, .. })));
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        let shield_value;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao67").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 8);
+            assert_eq!(guard.pending_magic[0].due_ms, 30_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::ShieldBuff { spell, x, y, value } => {
+                    assert_eq!((spell, x, y), (69, 20, 20));
+                    shield_value = value;
+                    assert_eq!(value, base * 4 + (1 + 1) * 50);
+                }
+                ref other => panic!("应生成 ShieldBuff，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, _) = pump(&mut guard, 30_500);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::AddBuff(v) if v.buff_type == buff_type::SOUL_SHIELD)));
+            assert!(direct.iter().any(|(sid, m)| *sid == 2
+                && matches!(m, ServerMessage::AddBuff(v) if v.buff_type == buff_type::SOUL_SHIELD)));
+            let ch = guard.accounts.get("tao67").unwrap().characters.first().unwrap();
+            let b = find_buff(ch, buff_type::SOUL_SHIELD).expect("施法者应有 SOUL_SHIELD");
+            assert_eq!(b.stats, vec![(stat::MAX_MAC, 40 / 7 + 4)]);
+            assert_eq!(b.expire_time_ms, shield_value as i64 * 1000);
+            let ally = guard.accounts.get("ally67").unwrap().characters.first().unwrap();
+            let b = find_buff(ally, buff_type::SOUL_SHIELD).expect("队友应有 SOUL_SHIELD");
+            assert_eq!(b.stats, vec![(stat::MAX_MAC, 28 / 7 + 4)]);
+        }
+
+        // 4. 祝福铠甲：7×7 友方 +MAX_AC(level/7+4)，扣 1 个护身符。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao67", 1000);
+            guard.time_ms = 40_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 71, direction: 2, target_id: 0, x: 20, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 71, cast: true, .. })));
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        let bless_value;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("tao67").unwrap().characters[0].equipment[9]
+                .as_ref().unwrap().count, 7);
+            assert_eq!(guard.pending_magic[0].due_ms, 40_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::ShieldBuff { spell, value, .. } => {
+                    assert_eq!(spell, 71);
+                    bless_value = value;
+                    assert_eq!(value, base * 4 + (1 + 1) * 50);
+                }
+                ref other => panic!("应生成 ShieldBuff(祝福铠甲)，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 40_500);
+            let ch = guard.accounts.get("tao67").unwrap().characters.first().unwrap();
+            let b = find_buff(ch, buff_type::BLESSED_ARMOUR).expect("施法者应有 BLESSED_ARMOUR");
+            assert_eq!(b.stats, vec![(stat::MAX_AC, 40 / 7 + 4)]);
+            assert_eq!(b.expire_time_ms, bless_value as i64 * 1000);
+            let ally = guard.accounts.get("ally67").unwrap().characters.first().unwrap();
+            let b = find_buff(ally, buff_type::BLESSED_ARMOUR).expect("队友应有 BLESSED_ARMOUR");
+            assert_eq!(b.stats, vec![(stat::MAX_AC, 28 / 7 + 4)]);
+        }
+    }
+
+    /// 阶段 36：净化术/心灵启示/能量护盾（含受击回血）。
+    #[test]
+    fn purification_revelation_and_energy_shield() {
+        let state = local_shared("utility");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx1, _rx2);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "辅助道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(74, 3));
+            c.magics.push(learned(70, 3));
+            c.magics.push(learned(84, 3));
+            rx1 = add_character(&mut guard, "tao74", c, 1, 7);
+            let ally = base_character(1, "显形目标", 2, 40, 22, 20);
+            _rx2 = add_character(&mut guard, "ally74", ally, 2, 8);
+            guard.time_ms = 5_000;
+        }
+
+        // 1. 净化术：清空自身 Debuff Buff 与 PoisonList（3 级必定成功）。
+        {
+            let mut guard = state.lock().unwrap();
+            let mut d = Vec::new();
+            let mut b = Vec::new();
+            add_buff_player(&mut guard, "tao74", 1, "诅咒者", 99, buff_type::CURSE,
+                60_000, vec![(stat::MAX_DC_RATE_PERCENT, -8)], vec![], &mut d, &mut b);
+            let ch = guard.accounts.get_mut("tao74").unwrap().characters.first_mut().unwrap();
+            ch.poisons = vec![Poison {
+                owner_session: None, owner_object_id: 0, ptype: poison_type::GREEN,
+                value: 9, duration: 50, time: 0, tick_time: i64::MAX / 2, tick_speed: 2000,
+            }];
+            assert!(find_buff(ch, buff_type::CURSE).is_some());
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 74, direction: 0, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 74, cast: true, .. })), "净化术应 cast=true：{msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_500);
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::Purification { target: MagicTargetRef::Player(1) }));
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, _) = pump(&mut guard, 5_500);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::RemoveBuff { buff_type, .. }
+                    if *buff_type == buff_type::CURSE)),
+                "净化应下发 RemoveBuff(CURSE)：{direct:?}");
+            let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+            assert!(ch.poisons.is_empty(), "净化应清空 PoisonList");
+            assert!(find_buff(ch, buff_type::CURSE).is_none(), "净化应移除 Debuff");
+        }
+
+        // 2. 心灵启示：对友方玩家写入 `RevTime = now + value * 1000`。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao74", 1000);
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 70, direction: 2, target_id: 8, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 70, cast: true, target_id: 8, .. })));
+        let rev_value;
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic[0].due_ms, 10_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::Revelation { target, value } => {
+                    assert_eq!(target, MagicTargetRef::Player(2));
+                    rev_value = value;
+                }
+                ref other => panic!("应生成 Revelation，实际 {other:?}"),
+            }
+            let stats = {
+                let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch)
+            };
+            let info70 = guard.entities.magics.get(&70).unwrap().clone();
+            let base = attack_power_sc(&mut guard, &stats);
+            assert_eq!(rev_value, base + magic_power(&mut guard, &info70, 3));
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 10_500);
+            let ally = guard.accounts.get("ally74").unwrap().characters.first().unwrap();
+            assert_eq!(ally.rev_time_ms, 10_500 + rev_value as u64 * 1000);
+        }
+
+        // 3. 能量护盾：给自己加 ENERGY_SHIELD Buff（触发概率与回血量）。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao74", 1000);
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 84, direction: 0, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx1);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 84, cast: true, .. })), "能量护盾应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::AddBuff(v) if v.buff_type == buff_type::ENERGY_SHIELD)),
+            "应下发 AddBuff(ENERGY_SHIELD)：{msgs:?}");
+        let (percent, gain);
+        {
+            let mut guard = state.lock().unwrap();
+            let stats = {
+                let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch)
+            };
+            let info84 = guard.entities.magics.get(&84).unwrap().clone();
+            let base = attack_power_sc(&mut guard, &stats);
+            let chance = (10 - (stats.luck / 3 + 3 + 1)).max(2);
+            let want_percent = round_half_even(100.0 / chance as f32);
+            let want_gain = magic_power_with(&mut guard, &info84, 3, base);
+            let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+            let b = find_buff(ch, buff_type::ENERGY_SHIELD).expect("应有 ENERGY_SHIELD Buff");
+            assert_eq!(find_stat(&b.stats, stat::ENERGY_SHIELD_PERCENT), Some(want_percent));
+            assert_eq!(find_stat(&b.stats, stat::ENERGY_SHIELD_HP_GAIN), Some(want_gain));
+            assert_eq!(b.expire_time_ms, (30 + 50 * 3) as i64 * 1000);
+            percent = want_percent;
+            gain = want_gain;
+        }
+        assert!(percent > 0 && gain > 0);
+
+        // 受击回血：把概率设为 100% 后必定回复 gain（不超上限），0% 时永不回复。
+        {
+            let mut guard = state.lock().unwrap();
+            let max_hp = {
+                let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch).max_hp
+            };
+            let set_stats = |guard: &mut RuntimeState, pct: i32, g: i32| {
+                let ch = guard.accounts.get_mut("tao74").unwrap().characters.first_mut().unwrap();
+                let b = ch.buffs.iter_mut()
+                    .find(|b| b.buff_type == buff_type::ENERGY_SHIELD).unwrap();
+                b.stats = vec![(stat::ENERGY_SHIELD_PERCENT, pct), (stat::ENERGY_SHIELD_HP_GAIN, g)];
+            };
+            {
+                let ch = guard.accounts.get_mut("tao74").unwrap().characters.first_mut().unwrap();
+                ch.hp = 10;
+            }
+            set_stats(&mut guard, 100, 30);
+            apply_energy_shield_heal(&mut guard, 1);
+            let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, (10 + 30).min(max_hp), "100% 触发应回复 30 点");
+            assert_eq!(ch.hp, 40);
+            {
+                let ch = guard.accounts.get_mut("tao74").unwrap().characters.first_mut().unwrap();
+                ch.hp = max_hp;
+            }
+            apply_energy_shield_heal(&mut guard, 1);
+            let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, max_hp, "回血不应超过上限");
+            {
+                let ch = guard.accounts.get_mut("tao74").unwrap().characters.first_mut().unwrap();
+                ch.hp = 10;
+            }
+            set_stats(&mut guard, 0, 30);
+            apply_energy_shield_heal(&mut guard, 1);
+            let ch = guard.accounts.get("tao74").unwrap().characters.first().unwrap();
+            assert_eq!(ch.hp, 10, "0% 概率不应回血");
+        }
+    }
+
+    /// 阶段 36：终极强化（按职业属性键）与宠物强化（攻防加成与到期恢复）。
+    #[test]
+    fn enhancers_ultimate_and_pet_enhancer() {
+        let state = local_shared("enhance");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_amulet);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "强化道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(77, 3));
+            c.magics.push(learned(85, 2));
+            rx = add_character(&mut guard, "tao77", c, 1, 7);
+            let amulet = item_template(&guard, 8, 0);
+            uid_amulet = equip_item(&mut guard, "tao77", 9, amulet, 3);
+            let mut pet = test_monster(950, 21, 20, 100, 0);
+            pet.is_pet = true;
+            pet.owner_session = Some(1);
+            guard.world.monsters.insert(950, pet);
+            guard.time_ms = 10_000;
+        }
+        let base = {
+            let mut guard = state.lock().unwrap();
+            let stats = {
+                let ch = guard.accounts.get("tao77").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch)
+            };
+            attack_power_sc(&mut guard, &stats)
+        };
+        // 1. 终极强化：道士目标 → MAX_SC + (max_sc/5).min(8)，扣 1 个护身符。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 77, direction: 0, target_id: 7, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 77, cast: true, .. })), "终极强化应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty(), "终极强化是即时 Buff");
+            let ch = guard.accounts.get("tao77").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 2);
+            let b = find_buff(ch, buff_type::ULTIMATE_ENHANCER).expect("应有 ULTIMATE_ENHANCER");
+            assert_eq!(find_stat(&b.stats, stat::MAX_SC), Some(1),
+                "道士 max_sc=5 → (5/5).min(8)=1");
+            assert_eq!(b.expire_time_ms, (base * 4 + (3 + 1) * 50) as i64 * 1000);
+            assert_eq!(b.caster_object_id, 7);
+        }
+
+        // 2. 宠物强化：友方怪物 +攻防（2+lv*2 / 4+lv），到期恢复。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "tao77", 1000);
+            guard.time_ms = 20_000;
+        }
+        let info85 = {
+            let mut guard = state.lock().unwrap();
+            let stats = {
+                let ch = guard.accounts.get("tao77").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch)
+            };
+            let info = guard.entities.magics.get(&85).unwrap().clone();
+            // 终极强化已生效：道士 MAX_SC +1，基础攻击力随之 +1。
+            attack_power_sc(&mut guard, &stats) + magic_power(&mut guard, &info, 2)
+        };
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 85, direction: 2, target_id: 950, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 85, cast: true, target_id: 950, .. })),
+            "宠物强化应 cast=true：{msgs:?}");
+        let duration;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic[0].due_ms, 20_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::PetEnhancer { target, duration: d } => {
+                    assert_eq!(target, MagicTargetRef::Monster(950));
+                    duration = d;
+                    assert_eq!(d, info85, "强化时长 = 攻击力 + 技能威力");
+                }
+                ref other => panic!("应生成 PetEnhancer，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 20_500);
+            let m = guard.world.monsters.get(&950).unwrap();
+            // 5 级怪：DC +2+5*2=12，AC +4+5=9。
+            assert_eq!((m.min_dc, m.max_dc), (1 + 12, 5 + 12));
+            assert_eq!((m.min_ac, m.max_ac), (0 + 9, 0 + 9));
+            let b = m.monster_buffs.iter()
+                .find(|b| b.buff_type == buff_type::PET_ENHANCER).expect("应有 PET_ENHANCER");
+            assert_eq!(b.expire_time_ms, duration as i64 * 1000);
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::AddBuff(v)
+                if v.buff_type == buff_type::PET_ENHANCER && v.object_id == 950)),
+                "宠物强化应广播 AddBuff：{broadcast:?}");
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 20_500 + duration as u64 * 1000);
+            let m = guard.world.monsters.get(&950).unwrap();
+            assert_eq!((m.min_dc, m.max_dc), (1, 5), "到期应恢复 DC");
+            assert_eq!((m.min_ac, m.max_ac), (0, 0), "到期应恢复 AC");
+            assert!(m.monster_buffs.is_empty());
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::RemoveBuff {
+                buff_type, object_id
+            } if *buff_type == buff_type::PET_ENHANCER && *object_id == 950)),
+                "到期应广播 RemoveBuff：{broadcast:?}");
+        }
+    }
+
+    /// 阶段 36：毒雾消耗 5 护身符 + 5 绿毒，3×3 地面法术逐格结算并施加绿毒。
+    #[test]
+    fn poison_cloud_spawns_3x3_objects_and_applies_green_poison() {
+        let state = local_shared("cloud");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_amulet, uid_poison);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "毒雾道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(83, 3));
+            rx = add_character(&mut guard, "tao83", c, 1, 7);
+            let amulet = item_template(&guard, 8, 0);
+            let poison = item_template(&guard, 8, 1);
+            uid_amulet = equip_item(&mut guard, "tao83", 9, amulet, 10);
+            uid_poison = equip_item(&mut guard, "tao83", 10, poison, 10);
+            guard.world.monsters.insert(900, test_monster(900, 22, 20, 2000, 0));
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 83, direction: 2, target_id: 0, x: 21, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 83, cast: true, .. })), "毒雾应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 5 } if *unique_id == uid_amulet)),
+            "应扣 5 个护身符：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 5 } if *unique_id == uid_poison)),
+            "应扣 5 份绿毒：{msgs:?}");
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao83").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 5);
+            assert_eq!(ch.equipment[10].as_ref().unwrap().count, 5);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 10_550, "延时 = MaxDistance*50+500");
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::PoisonCloud { x, y, damage: d, bonus } => {
+                    assert_eq!((*x, *y), (21, 20));
+                    assert_eq!(*bonus, 0, "poison_attack=0");
+                    assert_eq!(*d, 65, "威力 = SC5 + round(40/4*4)+20 = 65");
+                    damage = *d;
+                }
+                other => panic!("应生成 PoisonCloud，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 10_550);
+            let clouds: Vec<&crate::state::SpellObject> =
+                guard.spell_objects.iter().filter(|s| s.spell == 83).collect();
+            assert_eq!(clouds.len(), 9, "3×3 应生成 9 个地面法术对象");
+            assert_eq!(clouds.iter().filter(|s| s.show).count(), 1, "仅首格 show=true");
+            for s in &clouds {
+                assert_eq!((s.cast_x, s.cast_y), (21, 20));
+                assert_eq!(s.tick_speed_ms, 1000);
+                assert_eq!(s.expire_time_ms, 10_550 + 6000);
+                assert_eq!(s.value, damage);
+                assert_eq!(s.bonus_dmg, 0);
+                assert!(!s.param);
+            }
+            let spell_packets = broadcast.iter().filter(|m| matches!(m,
+                ServerMessage::ObjectSpell { spell: 83, x: 21, y: 20, .. })).count();
+            assert_eq!(spell_packets, 9, "应广播 9 个 S.ObjectSpell：{broadcast:?}");
+            let m = guard.world.monsters.get(&900).unwrap();
+            assert_eq!(m.poisons.len(), 1, "毒雾应施加绿毒");
+            let p = &m.poisons[0];
+            assert_eq!(p.ptype, poison_type::GREEN);
+            assert_eq!(p.value, 5, "(MinSC+MaxSC)/2 + bonus = 5");
+            assert_eq!(p.duration, 12);
+            assert_eq!(p.tick_speed, 1000);
+            assert_eq!(p.owner_session, Some(1));
+            // 同一 tick：毒雾先 Attacked(damage)，随后 `process_poisons` 结算首跳绿毒 5。
+            assert_eq!(m.hp, 2000 - damage - 5);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 900, poison }
+                    if *poison == poison_type::GREEN)),
+                "中毒应广播 ObjectPoisoned：{broadcast:?}");
+        }
+    }
+
+    /// 阶段 36：治愈圈 3×3 地面法术治疗友方（HealAmount=25）、伤害敌人并附加 SLOW。
+    #[test]
+    fn healing_circle_heals_allies_damages_enemies_and_regens_over_time() {
+        let state = local_shared("circle");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        let max_hp;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "治愈道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(86, 3));
+            rx = add_character(&mut guard, "tao86", c, 1, 7);
+            max_hp = {
+                let ch = guard.accounts.get("tao86").unwrap().characters.first().unwrap();
+                guard.derived_stats(ch).max_hp
+            };
+            assert!(max_hp > 100, "40 级道士最大生命应大于 100，实际 {max_hp}");
+            guard.accounts.get_mut("tao86").unwrap().characters.first_mut().unwrap().hp = max_hp - 60;
+            guard.world.monsters.insert(901, test_monster(901, 21, 20, 500, 0));
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 86, direction: 0, target_id: 0, x: 20, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 86, cast: true, .. })), "治愈圈应 cast=true：{msgs:?}");
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 21_700, "延时 = 500 + 1200");
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::HealingCircle { x, y, damage: d } => {
+                    assert_eq!((*x, *y), (20, 20));
+                    assert_eq!(*d, 5, "威力 = SC5 + 0");
+                    damage = *d;
+                }
+                other => panic!("应生成 HealingCircle，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 21_700);
+            let circles: Vec<&crate::state::SpellObject> =
+                guard.spell_objects.iter().filter(|s| s.spell == 86).collect();
+            assert_eq!(circles.len(), 9, "3×3 应生成 9 个治愈圈对象");
+            assert_eq!(circles.iter().filter(|s| s.show).count(), 1);
+            for s in &circles {
+                assert_eq!((s.cast_x, s.cast_y), (20, 20));
+                assert_eq!(s.tick_speed_ms, 400);
+                assert_eq!(s.expire_time_ms, 21_700 + 10_000 + 5_000 * 3);
+                assert_eq!(s.value, damage);
+            }
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectEffect { object_id: 7, effect, .. }
+                    if *effect == spell_effect::HEALING)),
+                "友方治疗应广播 ObjectEffect(Healing)：{broadcast:?}");
+            let ch = guard.accounts.get("tao86").unwrap().characters.first().unwrap();
+            // 同一 tick 的 `process_heal_regen` 立即结算一跳：5 + 40/10 + 25/10 = 11。
+            assert_eq!(ch.heal_amount, 25 - 11);
+            assert_eq!(ch.hp, max_hp - 60 + 11);
+            assert_eq!(ch.heal_time_ms, 21_700 + HEAL_DELAY);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::HealthChanged { hp, .. } if *hp == max_hp - 49)),
+                "回血应下发 HealthChanged：{direct:?}");
+            let m = guard.world.monsters.get(&901).unwrap();
+            assert_eq!(m.hp, 500 - damage, "敌对目标承受治愈圈伤害");
+            assert_eq!(m.poisons.len(), 1);
+            assert_eq!(m.poisons[0].ptype, poison_type::SLOW);
+            assert!((5..=9).contains(&m.poisons[0].duration), "SLOW 持续 5+next_int(5)");
+            assert_eq!(m.move_speed_ms, 700, "SLOW 首跳提速 +100");
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, _) = pump(&mut guard, 22_301);
+            let ch = guard.accounts.get("tao86").unwrap().characters.first().unwrap();
+            // 第二跳：5 + 4 + 14/10(1) = 10。
+            assert_eq!(ch.heal_amount, 14 - 10);
+            assert_eq!(ch.hp, max_hp - 49 + 10);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, _) = pump(&mut guard, 22_902);
+            let ch = guard.accounts.get("tao86").unwrap().characters.first().unwrap();
+            // 第三跳：余量 4 <= 5 + 4，全部结算。
+            assert_eq!(ch.heal_amount, 0);
+            assert_eq!(ch.hp, max_hp - 60 + 25, "三次结算合计回满 25 点");
+            assert!(ch.heal_time_ms == 22_902 + HEAL_DELAY);
+        }
+    }
+
+    /// 阶段 36：困魔咒只扫描两行（Y-1 与 Y），命中怪物 ShockTime 并生成 8 个法术对象。
+    #[test]
+    fn trap_hexagon_scans_two_rows_and_spawns_eight_objects() {
+        let state = local_shared("hex");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_amulet);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "困魔道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(73, 2));
+            rx = add_character(&mut guard, "tao73", c, 1, 7);
+            let amulet_tpl = item_template(&guard, 8, 0);
+            uid_amulet = equip_item(&mut guard, "tao73", 9, amulet_tpl, 3);
+            guard.world.monsters.insert(900, test_monster(900, 22, 21, 500, 0));
+            guard.time_ms = 10_000;
+        }
+        // 1. 中心 (22,20) 时怪物在 (22,21)（第 3 行）：C# 两行扫描不命中 → cast=false、不扣符。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 73, direction: 2, target_id: 0, x: 22, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 73, cast: false, .. })), "只扫两行应 cast=false：{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMessage::DeleteItem { .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty());
+            let ch = guard.accounts.get("tao73").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 3, "失败不扣护身符");
+        }
+
+        // 2. 把怪物移到 (22,20)（扫描的第 2 行）→ 命中并消耗 1 个护身符。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.get_mut(&900).unwrap().y = 20;
+            ready_caster(&mut guard, "tao73", 1000);
+            guard.time_ms = 15_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 73, direction: 2, target_id: 0, x: 22, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 73, cast: true, .. })), "命中应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao73").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 2);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 15_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::TrapHexagon { x, y, value } => {
+                    assert_eq!((x, y), (22, 20));
+                    assert_eq!(value, (2 * 5 + 10) * 1000, "(level*5+10)*1000");
+                }
+                ref other => panic!("应生成 TrapHexagon，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 15_500);
+            let m = guard.world.monsters.get(&900).unwrap();
+            assert_eq!(m.shock_time_ms, 15_500 + 20_000, "ShockTime = now + value");
+            assert!(monster_incapacitated(m, 35_499));
+            assert!(!monster_incapacitated(m, 35_500), "ShockTime 到点恢复");
+            assert_eq!(guard.spell_objects.len(), 8, "应生成 8 个困魔咒法术对象");
+            let mut coords: Vec<(i32, i32)> = guard.spell_objects.iter()
+                .map(|s| (s.x, s.y)).collect();
+            coords.sort();
+            let mut expected = vec![
+                (23, 18), (21, 18), (24, 19), (24, 21),
+                (23, 22), (21, 22), (20, 19), (20, 21),
+            ];
+            expected.sort();
+            assert_eq!(coords, expected, "8 个对象位置应按 PointMove 规则分布");
+            for s in &guard.spell_objects {
+                assert_eq!(s.spell, 73);
+                assert_eq!(s.tick_speed_ms, 100);
+                assert_eq!(s.expire_time_ms, 15_500 + 20_000);
+                assert_eq!(s.target_object_id, 900);
+                assert!(!s.show);
+            }
+            let spell_packets = broadcast.iter().filter(|m| matches!(m,
+                ServerMessage::ObjectSpell { spell: 73, .. })).count();
+            assert_eq!(spell_packets, 8, "应广播 8 个 S.ObjectSpell：{broadcast:?}");
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 35_501);
+            assert!(guard.spell_objects.is_empty(), "到期/解除后应移除全部困魔咒对象");
+            let removes = broadcast.iter().filter(|m| matches!(m,
+                ServerMessage::ObjectRemove { .. })).count();
+            assert!(removes >= 8, "应广播 ObjectRemove：{broadcast:?}");
+        }
+    }
+
+    /// 阶段 36：诅咒术命中判定、7×7 减速毒与负属性 Buff，未命中时不生效。
+    #[test]
+    fn curse_applies_slow_poison_and_stat_debuff_when_roll_passes() {
+        let state = local_shared("curse");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx, uid_amulet);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "诅咒道士", 2, 40, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(81, 3));
+            rx = add_character(&mut guard, "tao81", c, 1, 7);
+            let amulet_tpl = item_template(&guard, 8, 0);
+            uid_amulet = equip_item(&mut guard, "tao81", 9, amulet_tpl, 4);
+            guard.world.monsters.insert(902, test_monster(902, 24, 20, 500, 0));
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 81, direction: 2, target_id: 0, x: 24, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 81, cast: true, .. })), "诅咒术应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao81").unwrap().characters.first().unwrap();
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 3);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 10_700, "延时 = 4*50+500");
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::Curse { x, y, value, value2 } => {
+                    assert_eq!((x, y), (24, 20));
+                    assert_eq!(value, 25, "伤害 = SC5 + round(20/4*4)");
+                    assert_eq!(value2, 1 + (3 + 1) * 2);
+                    damage = value;
+                }
+                ref other => panic!("应生成 Curse，实际 {other:?}"),
+            }
+        }
+        // 7×7 内只有怪物 902：让第一次 `next_int(10)` 落在 0..=3（命中）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.rng = seed_for_mod(10, |r| r < 4);
+            let (_, broadcast) = pump(&mut guard, 10_700);
+            let m = guard.world.monsters.get(&902).unwrap();
+            assert_eq!(m.poisons.len(), 1, "命中后应施加 SLOW 毒");
+            let p = &m.poisons[0];
+            assert_eq!(p.ptype, poison_type::SLOW);
+            assert_eq!(p.value, 9);
+            assert_eq!(p.duration, damage as i64);
+            assert_eq!(p.tick_speed, 1000);
+            assert_eq!(m.monster_buffs.len(), 1, "命中后应加 CURSE Buff");
+            let b = &m.monster_buffs[0];
+            assert_eq!(b.buff_type, buff_type::CURSE);
+            assert_eq!(find_stat(&b.stats, stat::MAX_DC_RATE_PERCENT), Some(-9));
+            assert_eq!(find_stat(&b.stats, stat::MAX_MC_RATE_PERCENT), Some(-9));
+            assert_eq!(find_stat(&b.stats, stat::MAX_SC_RATE_PERCENT), Some(-9));
+            assert_eq!(find_stat(&b.stats, stat::ATTACK_SPEED_RATE_PERCENT), Some(0),
+                "怪物不扣攻速");
+            assert_eq!(b.expire_time_ms, damage as i64 * 1000);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 902, poison }
+                    if *poison == poison_type::SLOW)),
+                "SLOW 应广播 ObjectPoisoned：{broadcast:?}");
+            // 同 tick 的 `process_poisons` 对 SLOW 首跳提速 +100。
+            assert_eq!(m.move_speed_ms, 700);
+            assert_eq!(m.attack_speed_ms, 1400);
+        }
+
+        // 未命中：`next_int(10) >= 4` → 不加毒、不加 Buff、不扣血。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.insert(903, test_monster(903, 24, 24, 500, 0));
+            ready_caster(&mut guard, "tao81", 1000);
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 81, direction: 2, target_id: 0, x: 24, y: 24, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 81, cast: true, .. })));
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.last().unwrap().due_ms, 20_700);
+            guard.rng = seed_for_mod(10, |r| r >= 4);
+            let _ = pump(&mut guard, 20_700);
+            let m = guard.world.monsters.get(&903).unwrap();
+            assert!(m.poisons.is_empty(), "判定失败不施加 SLOW");
+            assert!(m.monster_buffs.is_empty(), "判定失败不加 CURSE Buff");
+            assert_eq!(m.hp, 500);
+        }
+    }
+
+    /// 阶段 36：瘟疫术 3×3 按 next_int(15) 选毒、怪物受伤、玩家扣 MP。
+    #[test]
+    fn plague_poisons_monsters_and_drains_player_mp() {
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        // ---- 怪物目标：next_int(15) 落在 5..=9 → 使用所带绿毒（GREEN） ----
+        let state = local_shared("plague");
+        let (rx, uid_amulet, uid_poison);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "瘟疫道士", 2, 40, 20, 20);
+            c.mp = 500;
+            c.magics.push(learned(82, 3));
+            rx = add_character(&mut guard, "tao82", c, 1, 7);
+            let amulet = item_template(&guard, 8, 0);
+            let poison = item_template(&guard, 8, 1);
+            uid_amulet = equip_item(&mut guard, "tao82", 9, amulet, 3);
+            uid_poison = equip_item(&mut guard, "tao82", 10, poison, 3);
+            guard.world.monsters.insert(904, test_monster(904, 19, 20, 500, 0));
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 82, direction: 2, target_id: 0, x: 19, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 82, cast: true, .. })), "瘟疫术应 cast=true：{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_amulet)));
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_poison)),
+            "应消耗 1 份绿毒：{msgs:?}");
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("tao82").unwrap().characters.first().unwrap();
+            assert_eq!(ch.mp, 490, "瘟疫蓝耗 = max_sc + min_sc");
+            assert_eq!(ch.equipment[9].as_ref().unwrap().count, 2);
+            assert_eq!(ch.equipment[10].as_ref().unwrap().count, 2);
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 10_550);
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::Plague { x, y, damage: d, ptype } => {
+                    assert_eq!((*x, *y), (19, 20));
+                    assert_eq!(*ptype, poison_type::GREEN);
+                    assert_eq!(*d, 5, "魔法威力 0 → 伤害 = SC5");
+                    damage = *d;
+                }
+                other => panic!("应生成 Plague，实际 {other:?}"),
+            }
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            guard.rng = seed_for_mod(15, |r| (5..=9).contains(&r));
+            let (_, broadcast) = pump(&mut guard, 10_550);
+            let m = guard.world.monsters.get(&904).unwrap();
+            assert_eq!(m.poisons.len(), 1);
+            let p = &m.poisons[0];
+            assert_eq!(p.ptype, poison_type::GREEN);
+            assert_eq!(p.value, damage + (3 + 1) * 2, "毒值 = damage + (level+1)*2");
+            assert_eq!(p.duration, (2 * (3 + 1) + damage / 10) as i64);
+            assert_eq!(p.tick_speed, 1000);
+            // 同 tick：先 Attacked(max_sc*2 = 10)，再 `process_poisons` 首跳 green value。
+            assert_eq!(m.hp, 500 - 10 - (damage + (3 + 1) * 2));
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectPoisoned { object_id: 904, poison }
+                    if *poison == poison_type::GREEN)),
+                "应广播 ObjectPoisoned(GREEN)：{broadcast:?}");
+        }
+
+        // ---- 玩家目标：next_int(15) 落在 10..=14 → NONE 不施毒，但仍吸蓝 + 伤害 ----
+        let state2 = local_shared("plaguep");
+        let (rx2, victim_hp);
+        {
+            let mut guard = state2.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "瘟疫道士2", 2, 40, 20, 20);
+            c.mp = 500;
+            c.a_mode = pk::attack_mode::ALL;
+            c.magics.push(learned(82, 3));
+            rx2 = add_character(&mut guard, "tao82p", c, 1, 7);
+            let amulet_tpl = item_template(&guard, 8, 0);
+            let green_tpl = item_template(&guard, 8, 1);
+            equip_item(&mut guard, "tao82p", 9, amulet_tpl, 3);
+            equip_item(&mut guard, "tao82p", 10, green_tpl, 3);
+            let mut v = base_character(1, "受术者", 0, 40, 20, 22);
+            v.mp = 1000;
+            victim_hp = v.hp;
+            add_character(&mut guard, "victim82", v, 2, 8);
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state2, &logs, 1, CastRequest {
+            spell: 82, direction: 2, target_id: 0, x: 20, y: 21, spell_target_lock: false,
+        });
+        let msgs = drain(&rx2);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 82, cast: true, .. })), "瘟疫术(玩家)应 cast=true：{msgs:?}");
+        {
+            let mut guard = state2.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 10_550);
+            guard.rng = seed_for_mod(15, |r| r >= 10);
+            let (direct, _) = pump(&mut guard, 10_550);
+            let drain_mp = damage + (3 + 1) * 2;
+            let want_mp = 1000 - (damage + (3 + 1) * 2);
+            assert!(direct.iter().any(|(sid, m)| *sid == 2
+                && matches!(m, ServerMessage::HealthChanged { mp, .. } if *mp == want_mp)),
+                "玩家目标应扣 {} 点 MP 并下发 HealthChanged：{direct:?}", drain_mp);
+            let victim = guard.accounts.get("victim82").unwrap().characters.first().unwrap();
+            assert_eq!(victim.mp, want_mp);
+            assert!(victim.poisons.is_empty(), "NONE 毒分支不应施毒");
+            assert!(victim.hp <= victim_hp, "玩家目标应承受 max_sc*2 伤害或被闪避");
+        }
+    }
+
+    /// 阶段 36：复生术完整时间线（施法 → 到期 RequestReincarnation → 接受复活 → 取消/超时）。
+    #[test]
+    fn reincarnation_timeline_accept_cancel_and_timeout() {
+        let state = local_shared("reinc");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let (rx1, rx2, uid_charm, maps);
+        {
+            let mut guard = state.lock().unwrap();
+            let grid = test_grid(60, 60, &[]);
+            guard.grid = Some(grid.clone());
+            guard.grids.insert("0".into(), grid);
+            // 避免 `teleport_player` 重新构建整张比奇省世界。
+            guard.world.built = true;
+            guard.world.map_file = "0".into();
+            let mut c1 = base_character(1, "复活道士", 2, 20, 20, 20);
+            c1.mp = 1000;
+            c1.magics.push(learned(79, 3));
+            rx1 = add_character(&mut guard, "priest", c1, 1, 7);
+            let mut c2 = base_character(1, "阵亡者", 0, 40, 20, 22);
+            c2.dead = true;
+            c2.hp = 0;
+            rx2 = add_character(&mut guard, "deadguy", c2, 2, 8);
+            let charm = item_template(&guard, 8, 3);
+            uid_charm = equip_item(&mut guard, "priest", 9, charm, 2);
+            guard.time_ms = 10_000;
+            maps = Arc::new(guard.maps.clone());
+        }
+
+        // 1. 施法：cast=false、写双方复生状态、生成 5000ms 法术对象、扣 1 张复活符。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 79, direction: 2, target_id: 8, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs1 = drain(&rx1);
+        assert!(msgs1.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 79, cast: false, .. })), "复生施法应 cast=false：{msgs1:?}");
+        assert!(msgs1.iter().any(|m| matches!(m,
+            ServerMessage::DeleteItem { unique_id, count: 1 } if *unique_id == uid_charm)),
+            "应扣 1 张复活符：{msgs1:?}");
+        assert!(msgs1.iter().any(|m| matches!(m,
+            ServerMessage::Chat { message, .. } if message.contains("正在复活") && message.contains("阵亡者"))),
+            "附近玩家应收到广播聊天：{msgs1:?}");
+        let msgs2 = drain(&rx2);
+        assert!(msgs2.iter().any(|m| matches!(m,
+            ServerMessage::Chat { message, .. } if message.contains("正在复活"))),
+            "目标应收到广播聊天：{msgs2:?}");
+        {
+            let guard = state.lock().unwrap();
+            let caster = guard.accounts.get("priest").unwrap().characters.first().unwrap();
+            assert!(caster.reincarnation_ready);
+            assert!(caster.active_reincarnation);
+            assert_eq!(caster.reincarnation_target, Some(2));
+            assert_eq!(caster.reincarnation_expire_time_ms, 10_000 + 5_000 + 5_000,
+                "CastTime = |(3+1)*1000 - 9000| = 5000，Ready 后 +5000");
+            assert_eq!(caster.equipment[9].as_ref().unwrap().count, 1);
+            let target = guard.accounts.get("deadguy").unwrap().characters.first().unwrap();
+            assert!(target.dead);
+            assert_eq!(target.reincarnation_host, Some(1));
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 15_000);
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::ReincarnationComplete { target: 2 }));
+            assert_eq!(guard.spell_objects.len(), 1);
+            let so = &guard.spell_objects[0];
+            assert_eq!(so.spell, 79);
+            assert_eq!(so.expire_time_ms, 15_000);
+            assert_eq!(so.tick_speed_ms, 1000);
+            assert_eq!((so.x, so.y), (20, 20));
+            assert!(so.show);
+        }
+
+        // 2. 到期：给目标发 RequestReincarnation；法术对象到期写 Ready 并发 CancelReincarnation。
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 15_001);
+            assert!(direct.iter().any(|(sid, m)| *sid == 2
+                && matches!(m, ServerMessage::RequestReincarnation)),
+                "复生就绪应给目标发 RequestReincarnation：{direct:?}");
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::CancelReincarnation)),
+                "法术对象到期应给施法者发 CancelReincarnation：{direct:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectRemove { object_id } if *object_id == 0x4000_0000)),
+                "应移除复生法术对象：{broadcast:?}");
+            assert!(guard.spell_objects.is_empty());
+            let caster = guard.accounts.get("priest").unwrap().characters.first().unwrap();
+            assert!(caster.reincarnation_ready);
+            assert!(!caster.active_reincarnation);
+            assert_eq!(caster.reincarnation_expire_time_ms, 15_001 + 6_000);
+            assert_eq!(caster.reincarnation_target, Some(2));
+        }
+
+        // 3. `C.AcceptReincarnation`：目标半血复活、下发 Revived 并广播 ObjectRevived。
+        {
+            // 无 Host 准备时提示复活失败（先验证错误分支前先走正常流程）。
+            pk::accept_reincarnation(&state, &logs, maps.clone(), 2);
+            let msgs2 = drain(&rx2);
+            assert!(msgs2.iter().any(|m| matches!(m, ServerMessage::Revived)),
+                "接受复生应回 S.Revived：{msgs2:?}");
+            let msgs1 = drain(&rx1);
+            assert!(msgs1.iter().any(|m| matches!(m,
+                ServerMessage::ObjectRevived { object_id: 8, effect: true })),
+                "应广播 ObjectRevived：{msgs1:?}");
+            let guard = state.lock().unwrap();
+            let target = guard.accounts.get("deadguy").unwrap().characters.first().unwrap();
+            assert!(!target.dead);
+            assert_eq!(target.reincarnation_host, None);
+            let max_hp = guard.derived_stats(target).max_hp;
+            assert_eq!(target.hp, (max_hp / 2).max(1), "复活后 HP = MaxHP/2");
+        }
+
+        // 4. 目标不再死亡 → `process_reincarnation_timeouts` 清理施法者状态。
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 15_002);
+            let caster = guard.accounts.get("priest").unwrap().characters.first().unwrap();
+            assert!(!caster.reincarnation_ready && !caster.active_reincarnation);
+            assert_eq!(caster.reincarnation_target, None);
+        }
+
+        // 5. 再次施法后 `C.CancelReincarnation`：下一帧提示复生失败并移除法术对象。
+        {
+            let mut guard = state.lock().unwrap();
+            let target = guard.accounts.get_mut("deadguy").unwrap().characters.first_mut().unwrap();
+            target.dead = true;
+            target.hp = 0;
+            target.map = "0".into();
+            target.x = 20;
+            target.y = 22;
+            ready_caster(&mut guard, "priest", 1000);
+            guard.time_ms = 30_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 79, direction: 2, target_id: 8, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx1);
+        let _ = drain(&rx2);
+        {
+            let guard = state.lock().unwrap();
+            let caster = guard.accounts.get("priest").unwrap().characters.first().unwrap();
+            assert!(caster.reincarnation_ready && caster.active_reincarnation);
+            assert_eq!(caster.reincarnation_expire_time_ms, 30_000 + 5_000 + 5_000);
+            assert!(caster.equipment[9].is_none(), "最后 1 张复活符消耗后槽位清空");
+            assert_eq!(guard.pending_magic.last().unwrap().due_ms, 35_000);
+        }
+        pk::cancel_reincarnation(&state, 1);
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("priest").unwrap().characters[0]
+                .reincarnation_expire_time_ms, 30_000, "取消把过期时间置为当前时间");
+            let (direct, _) = pump(&mut guard, 30_000);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::Chat { message, chat_type: 2 }
+                    if message == "复生失败")),
+                "取消/超时应提示复生失败：{direct:?}");
+            let caster = guard.accounts.get("priest").unwrap().characters.first().unwrap();
+            assert!(!caster.reincarnation_ready && !caster.active_reincarnation);
+            assert_eq!(caster.reincarnation_target, None);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (direct, broadcast) = pump(&mut guard, 30_001);
+            assert!(direct.iter().any(|(sid, m)| *sid == 1
+                && matches!(m, ServerMessage::CancelReincarnation)),
+                "ActiveReincarnation=false 应移除法术对象并发 CancelReincarnation：{direct:?}");
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectRemove { .. })));
+            assert!(guard.spell_objects.is_empty());
+            // 35_000 的 ReincarnationComplete 已不再 Ready → 不给目标发 RequestReincarnation。
+            let (direct3, _) = pump(&mut guard, 35_000);
+            assert!(!direct3.iter().any(|(sid, m)| *sid == 2
+                && matches!(m, ServerMessage::RequestReincarnation)),
+                "未 Ready 不应发 RequestReincarnation：{direct3:?}");
+        }
+
+        // 6. 无 Host 的 `AcceptReincarnation` 应提示复活失败。
+        {
+            pk::accept_reincarnation(&state, &logs, maps.clone(), 2);
+            let msgs2 = drain(&rx2);
+            assert!(msgs2.iter().any(|m| matches!(m,
+                ServerMessage::Chat { message, chat_type: 1 } if message == "复活失败")),
+                "无 Host 接受复生应提示复活失败：{msgs2:?}");
+            let _ = &logs;
+        }
+    }
+
+
 

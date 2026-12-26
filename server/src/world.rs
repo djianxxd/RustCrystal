@@ -1568,6 +1568,8 @@ pub fn tick(state: &SharedState) -> Vec<String> {
         let mut direct = Vec::new();
         let mut broadcast = Vec::new();
         crate::pk::process_pk_timers(&mut guard, &mut direct, &mut broadcast);
+        // C# NPCObject.ProcessGoods：买回到期物品转入 NPC 二手商品列表。
+        crate::npc::process_goods_timers(&mut guard);
         for (sid, message) in direct {
             crate::net::send_now(&mut guard, sid, message);
         }

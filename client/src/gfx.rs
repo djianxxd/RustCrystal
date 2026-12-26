@@ -332,6 +332,37 @@ impl Resources {
         texture
     }
 
+    /// 取一帧并临时设置纹理 alpha（对应 C# MirControl.Opacity 渐显）；调用后须
+    /// `reset_image_alpha` 恢复，避免污染被缓存共享的纹理。
+    pub fn image_with_alpha(&mut self, lib: &str, index: usize, alpha: u8, additive: bool) -> Option<Tex> {
+        let key = if additive {
+            format!("{lib}:{index}:add")
+        } else {
+            format!("{lib}:{index}")
+        };
+        if !self.textures.contains_key(&key) {
+            let _ = if additive { self.image_add(lib, index) } else { self.image(lib, index) };
+        }
+        let texture = self.textures.get_mut(&key)?.as_mut()?;
+        if let Some(texture) = Rc::get_mut(texture) {
+            texture.set_alpha_mod(alpha);
+        }
+        self.textures.get(&key)?.clone()
+    }
+
+    pub fn reset_image_alpha(&mut self, lib: &str, index: usize, additive: bool) {
+        let key = if additive {
+            format!("{lib}:{index}:add")
+        } else {
+            format!("{lib}:{index}")
+        };
+        if let Some(Some(texture)) = self.textures.get_mut(&key) {
+            if let Some(texture) = Rc::get_mut(texture) {
+                texture.set_alpha_mod(255);
+            }
+        }
+    }
+
     fn ensure_map_lib(&mut self, slot: i16) -> bool {
         if let Some(entry) = self.map_libs.get(&slot) {
             return entry.is_some();

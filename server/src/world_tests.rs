@@ -620,14 +620,13 @@
             guard.accounts.insert(name.into(), Account {
                 password_hash: 0,
                 characters: vec![character],
-                friends: Vec::new(),
-                mails: Vec::new(),
+                ..Default::default()
             });
             let (tx, rx) = mpsc::sync_channel(64);
             guard.sessions.insert(sid, Session {
                 id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
                 account: Some(name.into()), char_index: Some(sid as i32), object_id,
-                npc_object_id: None, npc_page: String::new(), allow_group: true,
+                npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
                 group_invite: None, marriage_invite: None, divorce_invite: None,
                 mentor_invite: None, world_map_setup_sent: false, next_teleport_at: None,
                 next_attack_at: None, visible: HashSet::new(), world_ready: true,
@@ -694,14 +693,13 @@
             guard.accounts.insert(name.clone(), Account {
                 password_hash: 0,
                 characters: vec![character],
-                friends: Vec::new(),
-                mails: Vec::new(),
+                ..Default::default()
             });
             let (tx, rx) = mpsc::sync_channel(8192);
             guard.sessions.insert(sid, Session {
                 id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
                 account: Some(name), char_index: Some(slot as i32 + 1),
-                object_id: 2000 + slot as u32, npc_object_id: None, npc_page: String::new(),
+                object_id: 2000 + slot as u32, npc_object_id: None, npc_page: String::new(), npc_input_str: None,
                 allow_group: true, group_invite: None, marriage_invite: None,
                 divorce_invite: None, mentor_invite: None, world_map_setup_sent: false,
                 next_teleport_at: None, next_attack_at: None, visible: HashSet::new(),

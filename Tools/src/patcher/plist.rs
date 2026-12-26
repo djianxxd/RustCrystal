@@ -17,7 +17,7 @@ pub const CONTENT_OBJECTS_DIR: &str = "objects";
 pub const STAGING_DIRECTORY_NAME: &str = "_staging";
 pub const EXCLUDE_LIST: &[&str] = &["Thumbs.db"];
 pub const INTEGRITY_VERSION: u32 = 1;
-pub const RELEASE_VERSION: u32 = 1;
+pub const RELEASE_VERSION: u32 = 2;
 
 /// 对应 C# `FileInformation`（PList 中每条记录）。
 #[derive(Clone, Debug, Default)]
@@ -450,6 +450,9 @@ fn verify_bytes(payload: &[u8], signature_text: Option<&str>, public_key: &str) 
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseManifest {
     pub version: u32,
+    /// 单调递增的发布序号，用于客户端拒绝回滚到旧签名版本。
+    #[serde(default)]
+    pub sequence: u64,
     pub files: BTreeMap<String, IntegrityFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -458,7 +461,9 @@ pub struct ReleaseManifest {
 impl ReleaseManifest {
     pub fn signing_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"RUSTCRYSTAL-PATCH-RELEASE-V1\n");
+        out.extend_from_slice(b"RUSTCRYSTAL-PATCH-RELEASE-V2\n");
+        out.extend_from_slice(self.sequence.to_string().as_bytes());
+        out.push(b'\n');
         for (path, entry) in &self.files {
             out.extend_from_slice(path.as_bytes());
             out.push(b'\t');
@@ -485,6 +490,8 @@ impl ReleaseManifest {
 #[serde(rename_all = "camelCase")]
 pub struct ReleasePointer {
     pub version: u32,
+    #[serde(default)]
+    pub sequence: u64,
     pub manifest_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -493,7 +500,8 @@ pub struct ReleasePointer {
 impl ReleasePointer {
     pub fn signing_payload(&self) -> Vec<u8> {
         format!(
-            "RUSTCRYSTAL-PATCH-POINTER-V1\n{}\n{}",
+            "RUSTCRYSTAL-PATCH-POINTER-V2\n{}\n{}\n{}",
+            self.sequence,
             self.manifest_sha256.to_ascii_lowercase(),
             self.version
         ).into_bytes()
@@ -509,7 +517,10 @@ impl ReleasePointer {
     }
 }
 
-pub fn build_release_manifest(list: &[FileInformation]) -> Result<ReleaseManifest, String> {
+pub fn build_release_manifest(list: &[FileInformation], sequence: u64) -> Result<ReleaseManifest, String> {
+    if sequence == 0 {
+        return Err("版本化发布序号必须从 1 开始".into());
+    }
     let mut files = BTreeMap::new();
     let mut lower_names = std::collections::HashSet::new();
     for info in list {
@@ -528,6 +539,7 @@ pub fn build_release_manifest(list: &[FileInformation]) -> Result<ReleaseManifes
     }
     Ok(ReleaseManifest {
         version: RELEASE_VERSION,
+        sequence,
         files,
         signature: None,
     })
@@ -549,6 +561,9 @@ pub fn validate_release_manifest(
 ) -> Result<(), String> {
     if manifest.version != RELEASE_VERSION {
         return Err(format!("不支持的发布清单版本：{}", manifest.version));
+    }
+    if manifest.sequence == 0 {
+        return Err("发布清单缺少有效的单调递增序号".into());
     }
     if let Some(public_key) = public_key.filter(|key| !key.trim().is_empty()) {
         manifest.verify_signature(public_key)?;
@@ -583,6 +598,9 @@ pub fn verify_release_bundle(
         .map_err(|e| format!("解析版本化发布清单失败：{e}"))?;
     if pointer.version != RELEASE_VERSION {
         return Err(format!("不支持的发布指针版本：{}", pointer.version));
+    }
+    if pointer.sequence != manifest.sequence {
+        return Err("发布指针与清单的发布序号不一致".into());
     }
     let actual_manifest_hash = sha256_bytes(manifest_raw);
     if !pointer.manifest_sha256.eq_ignore_ascii_case(&actual_manifest_hash) {
@@ -1203,11 +1221,12 @@ mod tests {
             entry("Data/A.Lib", 111, 1, &"a".repeat(64)),
             entry("Data/B.Lib", 222, 2, &"b".repeat(64)),
         ];
-        let mut manifest = build_release_manifest(&infos).unwrap();
+        let mut manifest = build_release_manifest(&infos, 7).unwrap();
         manifest.sign(&seed).unwrap();
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
         let mut pointer = ReleasePointer {
             version: RELEASE_VERSION,
+            sequence: 7,
             manifest_sha256: sha256_bytes(&manifest_bytes),
             signature: None,
         };
@@ -1229,6 +1248,7 @@ mod tests {
         // 连指针也重新签名、指向篡改后的清单：清单自身签名仍应拦下。
         let mut bad_pointer = ReleasePointer {
             version: RELEASE_VERSION,
+            sequence: 7,
             manifest_sha256: sha256_bytes(&bad_bytes),
             signature: None,
         };
@@ -1236,6 +1256,13 @@ mod tests {
         let bad_pointer_bytes = serde_json::to_vec(&bad_pointer).unwrap();
         assert!(verify_release_bundle(&bad_pointer_bytes, &bad_bytes, Some(&public_key)).is_err(),
             "清单签名应阻止同时重签指针的篡改");
+
+        // 指针序号与清单序号不一致也必须拒绝（防止替换成另一份合法签名清单）。
+        let mut wrong_sequence = pointer.clone();
+        wrong_sequence.sequence = 6;
+        wrong_sequence.sign(&seed).unwrap();
+        let wrong_bytes = serde_json::to_vec(&wrong_sequence).unwrap();
+        assert!(verify_release_bundle(&wrong_bytes, &manifest_bytes, Some(&public_key)).is_err());
 
         // 未配置公钥时只校验清单哈希绑定和清单结构。
         assert!(verify_release_bundle(&pointer_bytes, &manifest_bytes, None).is_ok());

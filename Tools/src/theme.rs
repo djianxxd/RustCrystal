@@ -172,11 +172,13 @@ pub fn app_header(ui: &mut egui::Ui, icon: &str, title: &str, subtitle: &str, ba
                             .strong()
                             .color(color::TEXT),
                     );
-                    ui.label(
-                        egui::RichText::new(subtitle)
-                            .size(11.0)
-                            .color(color::TEXT_MUTED),
-                    );
+                    if !subtitle.is_empty() {
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(11.0)
+                                .color(color::TEXT_MUTED),
+                        );
+                    }
                 });
                 if !badge.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

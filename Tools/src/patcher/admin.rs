@@ -9,7 +9,7 @@ use super::plist::{
     verify_and_attach_integrity, verify_release_bundle, write_plist, FileInformation,
     IntegrityManifest, PatchCompareResult, ReleasePointer, Settings, CONTENT_OBJECTS_DIR,
     INTEGRITY_FILE_NAME, PATCH_FILE_NAME, RELEASE_MANIFEST_DIR, RELEASE_POINTER_FILE,
-    STAGING_DIRECTORY_NAME,
+    RELEASE_VERSION, STAGING_DIRECTORY_NAME,
 };
 use super::transport::{combine_remote, create_transport, normalize_remote, remote_dir, Transport};
 use crate::theme::{self, color};
@@ -18,8 +18,9 @@ use eframe::egui;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,119 @@ struct FetchedManifest {
     plist_raw: Option<Vec<u8>>,
     integrity_raw: Option<Vec<u8>>,
     source: ManifestSource,
+    release_sequence: Option<u64>,
+    release_manifest_sha256: Option<String>,
+}
+
+/// 本地已安装的版本化发布序号，用于防止服务端把客户端回滚到旧签名版本。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct InstalledRelease {
+    sequence: u64,
+    manifest_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct RollbackState {
+    #[serde(default)]
+    clients: std::collections::BTreeMap<String, InstalledRelease>,
+}
+
+fn rollback_state_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("RUSTCRYSTAL_PATCHER_STATE") {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(dir).join("RustCrystal").join("patcher-state.json");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".rustcrystal").join("patcher-state.json");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".rustcrystal-patch-state.json")
+}
+
+fn rollback_key(settings: &Settings, root_path: &str) -> String {
+    format!(
+        "{}\n{}\n{}",
+        settings.host.trim().to_ascii_lowercase(),
+        normalize_remote(root_path),
+        settings.client.trim().replace('\\', "/").to_ascii_lowercase()
+    )
+}
+
+fn load_rollback_state(path: &Path) -> RollbackState {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RollbackState>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_rollback_state(path: &Path, state: &RollbackState) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建补丁状态目录 {} 失败：{e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("序列化补丁状态失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true).truncate(true).write(true).open(&tmp)
+        .map_err(|e| format!("写入补丁状态 {} 失败：{e}", tmp.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("写入补丁状态 {} 失败：{e}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("同步补丁状态 {} 失败：{e}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("替换补丁状态 {} 失败：{e}", path.display()))
+}
+
+/// 序号变小 = 回滚；序号相同但清单不同 = 同序号分叉，两者都拒绝。
+fn enforce_no_rollback(
+    state_path: &Path,
+    key: &str,
+    sequence: u64,
+    manifest_sha256: &str,
+) -> Result<(), String> {
+    let state = load_rollback_state(state_path);
+    if let Some(installed) = state.clients.get(key) {
+        if sequence < installed.sequence {
+            return Err(format!(
+                "拒绝回滚：远端发布序号 {sequence} 小于本机已安装序号 {}",
+                installed.sequence
+            ));
+        }
+        if sequence == installed.sequence
+            && !installed.manifest_sha256.eq_ignore_ascii_case(manifest_sha256)
+        {
+            return Err(format!(
+                "拒绝可疑发布：同一序号 {sequence} 对应了不同清单，可能发生分叉或替换攻击"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn record_installed_release(
+    state_path: &Path,
+    key: &str,
+    sequence: u64,
+    manifest_sha256: &str,
+) -> Result<(), String> {
+    let mut state = load_rollback_state(state_path);
+    if let Some(installed) = state.clients.get(key) {
+        if sequence < installed.sequence {
+            return Err("内部错误：尝试记录比已安装更旧的发布序号".into());
+        }
+    }
+    state.clients.insert(key.to_string(), InstalledRelease {
+        sequence,
+        manifest_sha256: manifest_sha256.to_ascii_lowercase(),
+    });
+    save_rollback_state(state_path, &state)
 }
 
 #[derive(Default)]
@@ -299,7 +413,7 @@ impl PatcherApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.settings.allow_clean_up, "允许清理")
-                .on_hover_text("每次发布后删除 PList 中已不存在的旧服务器文件");
+                .on_hover_text("每次发布后删除旧固定路径文件，以及不再被当前/上一版本引用的旧内容对象");
             ui.checkbox(&mut self.settings.compress_files, "压缩文件")
                 .on_hover_text("上传前使用 GZip 压缩，可节省 40–70%");
             ui.checkbox(&mut self.settings.versioned_release, "版本化发布")
@@ -765,11 +879,22 @@ fn run_worker(
         }
         TaskKind::Download => {
             let fetched = fetch_plist(settings, &root_path, state, cancel)?;
+            let installed_release = fetched.release_sequence
+                .zip(fetched.release_manifest_sha256.clone());
             do_download(settings, &root_path, &fetched, state, cancel)?;
+            if let Some((sequence, manifest_sha256)) = installed_release {
+                record_installed_release(
+                    &rollback_state_path(),
+                    &rollback_key(settings, &root_path),
+                    sequence,
+                    &manifest_sha256,
+                )?;
+            }
             Ok("已完成下载并复制到客户端目录".into())
         }
         TaskKind::UpdatePList => {
             let fetched = fetch_plist(settings, &root_path, state, cancel)?;
+            let next_sequence = fetched.release_sequence.unwrap_or(0).saturating_add(1);
             let old = fetched.list;
             let mut new = scan_local_files(Path::new(&settings.client))?;
             for info in &mut new {
@@ -814,7 +939,7 @@ fn run_worker(
                     t.delete_empty_directory(&combine_remote(&root_path, STAGING_DIRECTORY_NAME));
             }
             if settings.versioned_release {
-                publish_versioned_release(settings, &root_path, &new, state, cancel)?;
+                publish_versioned_release(settings, &root_path, &new, &old, next_sequence, state, cancel)?;
             }
             let _ = std::fs::remove_dir_all(TEMP_UPLOAD);
             Ok("PList 已更新。".into())
@@ -898,6 +1023,13 @@ fn fetch_plist(
             }
             let manifest_raw = t.download_file(&manifest_path)?;
             let (manifest, _) = verify_release_bundle(&pointer_raw, &manifest_raw, public_key)?;
+            let manifest_sha_actual = sha256_bytes(&manifest_raw);
+            enforce_no_rollback(
+                &rollback_state_path(),
+                &rollback_key(settings, root_path),
+                manifest.sequence,
+                &manifest_sha_actual,
+            )?;
             let list = release_manifest_to_files(&manifest);
             validate_manifest_paths(&list)?;
             return Ok(FetchedManifest {
@@ -905,6 +1037,8 @@ fn fetch_plist(
                 plist_raw: Some(pointer_raw),
                 integrity_raw: Some(manifest_raw),
                 source: ManifestSource::Versioned,
+                release_sequence: Some(manifest.sequence),
+                release_manifest_sha256: Some(manifest_sha_actual),
             });
         }
         let path = combine_remote(root_path, PATCH_FILE_NAME);
@@ -912,6 +1046,7 @@ fn fetch_plist(
             return Ok(FetchedManifest {
                 list: Vec::new(), plist_raw: None, integrity_raw: None,
                 source: ManifestSource::Legacy,
+                release_sequence: None, release_manifest_sha256: None,
             });
         }
         let bytes = t.download_file(&path)?;
@@ -934,7 +1069,10 @@ fn fetch_plist(
                 "远端缺少 {INTEGRITY_FILE_NAME}，无法使用已配置的验签公钥校验补丁来源"
             ));
         }
-        Ok(FetchedManifest { list, plist_raw: Some(bytes), integrity_raw, source: ManifestSource::Legacy })
+        Ok(FetchedManifest {
+            list, plist_raw: Some(bytes), integrity_raw, source: ManifestSource::Legacy,
+            release_sequence: None, release_manifest_sha256: None,
+        })
     })
 }
 
@@ -1141,6 +1279,32 @@ fn ensure_remote_dirs(
     Ok(())
 }
 
+fn object_hash_in_path(path: &str, objects_root: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let prefix = format!("{}/", normalize_remote(objects_root).trim_end_matches('/'));
+    let relative = normalized.strip_prefix(&prefix)?;
+    if relative.len() != 64 || !relative.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(relative.to_ascii_lowercase())
+}
+
+/// 计算可删除的孤儿对象：当前发布与上一发布引用的哈希集合之外的对象。
+fn orphan_object_paths(
+    remote_files: &[String],
+    objects_root: &str,
+    keep_hashes: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut orphans = Vec::new();
+    for path in remote_files {
+        let Some(hash) = object_hash_in_path(path, objects_root) else { continue };
+        if !keep_hashes.contains(&hash) {
+            orphans.push(path.clone());
+        }
+    }
+    orphans
+}
+
 /// 发布版本化清单：内容按 SHA-256 上传到不可变 `objects/<sha256>`，清单上传到
 /// `releases/<manifest_sha256>.json`，最后只切换根目录的 `PList.release.json` 指针。
 /// 旧指针客户端看到的所有对象在切换前已上传完成，不会读到半新半旧的数据。
@@ -1148,11 +1312,19 @@ fn publish_versioned_release(
     settings: &Settings,
     root_path: &str,
     list: &[FileInformation],
+    previous: &[FileInformation],
+    sequence: u64,
     state: &Arc<Mutex<PatcherState>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    // 旧指针可能仍被正在下载的客户端持有，因此保留“当前 + 上一发布”引用的对象，
+    // 只清理更早发布已经不再引用的内容，避免切换后立即删除在途下载所需对象。
+    let keep_hashes: std::collections::HashSet<String> = list.iter().chain(previous.iter())
+        .map(|info| info.sha256.to_ascii_lowercase())
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
     let key = read_signing_key(settings)?;
-    let mut manifest = build_release_manifest(list)?;
+    let mut manifest = build_release_manifest(list, sequence)?;
     if let Some(key) = &key {
         manifest.sign(key)?;
     }
@@ -1160,7 +1332,8 @@ fn publish_versioned_release(
         .map_err(|e| format!("序列化版本化发布清单失败：{e}"))?;
     let manifest_sha = sha256_bytes(&manifest_bytes);
     let mut pointer = ReleasePointer {
-        version: 1,
+        version: RELEASE_VERSION,
+        sequence,
         manifest_sha256: manifest_sha.clone(),
         signature: None,
     };
@@ -1238,6 +1411,16 @@ fn publish_versioned_release(
         )?;
         let _ = t.delete_directory(&staging);
         let _ = t.delete_empty_directory(&combine_remote(root_path, STAGING_DIRECTORY_NAME));
+        // 指针切换成功后再做孤儿对象清理；枚举/删除失败不影响已完成的发布，
+        // 留待下一次发布重试。
+        if settings.allow_clean_up {
+            let objects_root = combine_remote(root_path, CONTENT_OBJECTS_DIR);
+            if let Ok(remote_files) = t.enumerate_files(&objects_root, cancel) {
+                for path in orphan_object_paths(&remote_files, &objects_root, &keep_hashes) {
+                    let _ = t.delete_file(&path);
+                }
+            }
+        }
         Ok::<(), String>(())
     })
 }
@@ -1257,6 +1440,7 @@ fn do_publish(
     if baseline_plist != fetched.plist_raw || baseline_integrity != fetched.integrity_raw {
         return Err("远端 PList 或完整性清单自上次比较后已变更，请重新运行「比较」确认发布计划。".into());
     }
+    let next_sequence = fetched.release_sequence.unwrap_or(0).saturating_add(1);
     let old = fetched.list;
     let new = scan_local_files(Path::new(&settings.client))?;
     let result = compare(&old, &new);
@@ -1455,7 +1639,7 @@ fn do_publish(
     // 5b. 版本化指针：对象与清单已落盘后再切换指针，供新版客户端原子读取。
     if settings.versioned_release {
         report(state, |s| s.action = "正在发布版本化清单…".into());
-        publish_versioned_release(settings, root_path, &new_list, state, cancel)?;
+        publish_versioned_release(settings, root_path, &new_list, &old, next_sequence, state, cancel)?;
     }
 
     // 6. 清理旧文件
@@ -1799,4 +1983,52 @@ fn do_clear_repository(
         files.len(),
         dirs.len()
     ))
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn installed_sequence_rejects_rollback_and_same_sequence_fork() {
+        let path = std::env::temp_dir().join(format!(
+            "rustcrystal-patcher-state-{}.json", std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let key = "example.test\n/patch\nc:/game";
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+
+        enforce_no_rollback(&path, key, 5, &hash_a).unwrap();
+        record_installed_release(&path, key, 5, &hash_a).unwrap();
+        enforce_no_rollback(&path, key, 5, &hash_a).unwrap();
+        assert!(enforce_no_rollback(&path, key, 4, &hash_a).is_err(), "更小序号必须判为回滚");
+        assert!(enforce_no_rollback(&path, key, 5, &hash_b).is_err(), "同序号不同清单必须拒绝");
+        enforce_no_rollback(&path, key, 6, &hash_b).unwrap();
+        record_installed_release(&path, key, 6, &hash_b).unwrap();
+        assert!(record_installed_release(&path, key, 5, &hash_a).is_err(), "不能把本机状态降级");
+        enforce_no_rollback(&path, key, 6, &hash_b).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn orphan_object_gc_keeps_current_and_previous_hashes() {
+        let current = "a".repeat(64);
+        let previous = "b".repeat(64);
+        let orphan = "c".repeat(64);
+        let objects_root = "/patch/objects";
+        let files = vec![
+            format!("{objects_root}/{current}"),
+            format!("{objects_root}/{previous}"),
+            format!("{objects_root}/{orphan}"),
+            format!("{objects_root}/not-a-hash"),
+            "/patch/PList.gz".to_string(),
+            format!("/patch/other/{orphan}"),
+        ];
+        let keep: std::collections::HashSet<String> =
+            [current, previous].into_iter().collect();
+        let orphans = orphan_object_paths(&files, objects_root, &keep);
+        assert_eq!(orphans, vec![format!("{objects_root}/{orphan}")],
+            "只删除 objects 目录下既不被当前版本也不被上一版本引用的哈希对象");
+    }
 }

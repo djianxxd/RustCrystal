@@ -47,6 +47,7 @@ pub fn call(
     let mut log_line = None;
     let mut final_page = key_normal.clone();
     let mut close = false;
+    let mut requested_input: Option<(u32, String)> = None;
 
     {
         let mut guard = state.lock().unwrap();
@@ -76,11 +77,26 @@ pub fn call(
         if key_normal == "@EXIT" {
             close = true;
             final_page.clear();
+        } else if scripts::is_input_page(&key_normal) && guard.sessions.get(&session_id)
+            .and_then(|s| s.npc_input_str.as_ref()).is_none()
+        {
+            // C# NPCScript.Call:1274：`[@@` 页首次进入时先向客户端请求输入，
+            // 收到 C.NPCConfirmInput 后再携带 NPCInputStr 重新进入本页。
+            // C# NPCScript.Call:1277 直接回传大写的 `[@@KEY]`（客户端原样填回 PageName）。
+            // deliver 必须在释放 state 锁之后调用。
+            requested_input = Some((npc_object_id, key_normal.clone()));
+            if let Some(session) = guard.sessions.get_mut(&session_id) {
+                session.npc_object_id = Some(npc_object_id);
+                session.npc_page = key_normal.clone();
+                session.npc_input_str = None;
+            }
         } else {
             let player = match player_snapshot(&guard, session_id) {
                 Some(player) => player,
                 None => return,
             };
+            let input_str = guard.sessions.get(&session_id)
+                .and_then(|s| s.npc_input_str.clone());
             let mut lines = Vec::new();
             let mut current = key_normal.clone();
             for _ in 0..8 {
@@ -94,13 +110,15 @@ pub fn call(
                         lines.extend(segment.else_say.iter().cloned());
                         apply_actions(
                             &mut guard, state, session_id, npc_object_id, &npc.name, &script,
-                            &segment.else_acts, &mut to_session, &mut teleport, &mut goto, &mut lines,
+                            &segment.else_acts, input_str.as_deref(),
+                            &mut to_session, &mut teleport, &mut goto, &mut lines,
                         );
                     } else {
                         lines.extend(segment.say.iter().cloned());
                         apply_actions(
                             &mut guard, state, session_id, npc_object_id, &npc.name, &script,
-                            &segment.acts, &mut to_session, &mut teleport, &mut goto, &mut lines,
+                            &segment.acts, input_str.as_deref(),
+                            &mut to_session, &mut teleport, &mut goto, &mut lines,
                         );
                     }
                     if goto.is_some() {
@@ -117,11 +135,13 @@ pub fn call(
             }
             final_page = current.clone();
 
-            // 文本变量替换：`<$USERNAME>` / `<$LEVEL>`。
+            // 文本变量替换：`<$USERNAME>` / `<$LEVEL>` / `%INPUTSTR`。
             let player_name = player_name(&guard, session_id);
             for line in lines.iter_mut() {
                 *line = line.replace("<$USERNAME>", &player_name)
-                    .replace("<$LEVEL>", &player.level.to_string());
+                    .replace("<$LEVEL>", &player.level.to_string())
+                    .replace("<$NPCNAME>", &npc.name)
+                    .replace("%INPUTSTR", input_str.as_deref().unwrap_or(""));
             }
 
             if let Some(stats) = stats_for_session(&guard, session_id) {
@@ -129,21 +149,65 @@ pub fn call(
             }
             to_session.push(ServerMessage::NpcResponse { lines });
             // 商店/出售/修理页：按 C# `NPCScript.ProcessSpecial` 下发对应面板包。
+            let goods_on = guard.goods_config.on;
+            let hide_added_stats = guard.goods_config.hide_added_stats;
             match current.as_str() {
-                "@BUY" | "@BUYNEW" | "@BUYSELL" | "@BUYSELLNEW" | "@PEARLBUY" => {
+                "@BUY" | "@BUYNEW" | "@BUYSELL" | "@BUYSELLNEW" => {
+                    let mut items = goods_views(&guard, &script);
+                    // C# NPCScript.cs:1345：`Settings.GoodsOn` 时把 NPC 的 UsedGoods 追加到普通商店。
+                    if goods_on && matches!(current.as_str(), "@BUY" | "@BUYSELL") {
+                        items.extend(used_goods_views(&guard, npc_object_id));
+                    }
                     to_session.push(ServerMessage::NpcGoods {
-                        items: goods_views(&guard, &script),
+                        items,
                         rate: NPC_RATE,
                         panel_type: panel_type::BUY,
-                        hide_added_stats: false,
+                        hide_added_stats,
                     });
                     if matches!(current.as_str(), "@BUYSELL" | "@BUYSELLNEW") {
                         to_session.push(ServerMessage::NpcSell);
                     }
                 }
+                "@PEARLBUY" => {
+                    to_session.push(ServerMessage::NpcPearlGoods {
+                        items: goods_views(&guard, &script),
+                        rate: NPC_RATE,
+                        panel_type: panel_type::BUY,
+                    });
+                }
+                "@BUYUSED" => {
+                    if goods_on {
+                        to_session.push(ServerMessage::NpcGoods {
+                            items: used_goods_views(&guard, npc_object_id),
+                            rate: NPC_RATE,
+                            panel_type: panel_type::BUY_SUB,
+                            hide_added_stats,
+                        });
+                    }
+                }
+                "@STORAGE" => {
+                    // C# NPCScript.ProcessSpecial:1413 → PlayerObject.SendStorage() + S.NPCStorage。
+                    if let Some(items) = storage_views(&guard, session_id) {
+                        to_session.push(ServerMessage::UserStorage { items });
+                        to_session.push(ServerMessage::NpcStorage);
+                    }
+                }
                 "@SELL" => to_session.push(ServerMessage::NpcSell),
                 "@REPAIR" => to_session.push(ServerMessage::NpcRepair { rate: NPC_RATE }),
                 "@SREPAIR" => to_session.push(ServerMessage::NpcSRepair { rate: NPC_RATE }),
+                "@BUYBACK" => {
+                    if goods_on {
+                        let items = guard.npc_buyback.get(&(npc_object_id, session_id))
+                            .map(|list| list.iter()
+                                .map(|item| items::item_view(&guard, item))
+                                .collect())
+                            .unwrap_or_default();
+                        to_session.push(ServerMessage::NpcGoods {
+                            items, rate: NPC_RATE, panel_type: panel_type::BUY,
+                            hide_added_stats: false,
+                        });
+                    }
+                }
                 _ => {}
             }
             log_line = Some(format!("[NPC脚本] {} 与 {} 对话 -> {}", player_name, npc.name, current));
@@ -152,8 +216,17 @@ pub fn call(
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_object_id = if close { None } else { Some(npc_object_id) };
             session.npc_page = final_page.clone();
+            // C# NPCScript.Call:1303：页面执行结束即移除 NPCInputStr。
+            session.npc_input_str = None;
         }
         guard.save();
+    }
+
+    if let Some((npc_id, page)) = requested_input {
+        deliver(state, session_id, vec![ServerMessage::NpcRequestInput {
+            npc_id, page_name: format!("[{page}]"),
+        }]);
+        return;
     }
 
     if let Some((map, x, y)) = teleport {
@@ -163,6 +236,159 @@ pub fn call(
     if let Some(line) = log_line {
         push_log(logs, line);
     }
+}
+
+/// C# `MirConnection.NPCConfirmInput`（`MirConnection.cs:2729`）：
+/// 写入 `Player.NPCData["NPCInputStr"]` 后重新调用当前 NPC 的输入页。
+pub fn confirm_input(
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: Arc<Vec<MapInfoEntry>>,
+    session_id: u64,
+    npc_id: u32,
+    page_name: &str,
+    value: &str,
+) {
+    let key = scripts::normalize_key(page_name);
+    if !scripts::is_input_page(&key) {
+        return;
+    }
+    {
+        let guard = state.lock().unwrap();
+        let Some(session) = guard.sessions.get(&session_id) else { return };
+        if session.stage != Stage::Game || session.npc_object_id != Some(npc_id) {
+            return;
+        }
+        // 只有先收到 S.NPCRequestInput 的输入页才允许确认，防止伪造 %INPUTSTR。
+        if session.npc_page != key {
+            return;
+        }
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(session) = guard.sessions.get_mut(&session_id) {
+            session.npc_input_str = Some(value.to_string());
+        }
+    }
+    call(state, logs, maps, session_id, npc_id, page_name);
+}
+
+/// C# `PlayerObject.CanUseStoragePage`：仅在当前 NPC 页为 `@STORAGE` 时允许使用账号仓储。
+fn can_use_storage_page(guard: &RuntimeState, session_id: u64) -> bool {
+    guard.sessions.get(&session_id)
+        .map(|s| s.npc_page.eq_ignore_ascii_case("@STORAGE"))
+        .unwrap_or(false)
+}
+
+fn storage_views(guard: &RuntimeState, session_id: u64) -> Option<Vec<Option<UserItemView>>> {
+    let account_name = guard.sessions.get(&session_id)?.account.as_ref()?;
+    let account = guard.accounts.get(account_name)?;
+    Some(account.storage.iter()
+        .map(|slot| slot.as_ref().map(|item| items::item_view(guard, item)))
+        .collect())
+}
+
+/// 仓储操作共用的会话与 NPC 距离校验（C# `PlayerObject.StoreItem` / `TakeBackItem`）。
+fn storage_access_ok(guard: &RuntimeState, session_id: u64) -> bool {
+    if !can_use_storage_page(guard, session_id) {
+        return false;
+    }
+    let Some(npc_id) = guard.sessions.get(&session_id).and_then(|s| s.npc_object_id) else {
+        return false;
+    };
+    npc_in_range(guard, session_id, npc_id)
+}
+
+/// C# `C.StoreItem(15)` → `S.StoreItem(43)`（`PlayerObject.StoreItem`）。
+/// 只把物品移入空的合法仓储格，背包空槽下标保持不动。
+pub fn store_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
+    let response = {
+        let mut guard = state.lock().unwrap();
+        let mut success = false;
+        if storage_access_ok(&guard, session_id) && from >= 0 && to >= 0 {
+            let account_name = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
+            let char_index = guard.sessions.get(&session_id).and_then(|s| s.char_index);
+            if let (Some(account_name), Some(char_index)) = (account_name, char_index) {
+                let from = from as usize;
+                let to = to as usize;
+                let allowed = if let Some(account) = guard.accounts.get(&account_name) {
+                    let valid_slot = to < account.storage.len()
+                        && crate::state::is_valid_storage_index(to, account.has_expanded_storage);
+                    let can_store = account.characters.iter()
+                        .find(|c| c.index == char_index)
+                        .and_then(|c| c.inventory.get(from))
+                        .and_then(|slot| slot.as_ref())
+                        .map(|item| {
+                            let bind = guard.entities.items.get(&item.item_index)
+                                .map(|info| info.bind).unwrap_or(0);
+                            (bind & bind_mode::DONT_STORE) == 0
+                        })
+                        .unwrap_or(false);
+                    valid_slot && can_store && account.storage[to].is_none()
+                } else {
+                    false
+                };
+                if allowed {
+                    if let Some(account) = guard.accounts.get_mut(&account_name) {
+                        if let Some(character) = account.characters.iter_mut()
+                            .find(|c| c.index == char_index)
+                        {
+                            if from < character.inventory.len() {
+                                if let Some(item) = character.inventory[from].take() {
+                                    account.storage[to] = Some(item);
+                                    success = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if success {
+                    guard.save();
+                }
+            }
+        }
+        ServerMessage::StoreItem { from, to, success }
+    };
+    crate::net::send(state, session_id, response);
+}
+
+/// C# `C.TakeBackItem(16)` → `S.TakeBackItem(42)`（`PlayerObject.TakeBackItem`）。
+pub fn take_back_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
+    let response = {
+        let mut guard = state.lock().unwrap();
+        let mut success = false;
+        if storage_access_ok(&guard, session_id) && from >= 0 && to >= 0 {
+            let account_name = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
+            let char_index = guard.sessions.get(&session_id).and_then(|s| s.char_index);
+            if let (Some(account_name), Some(char_index)) = (account_name, char_index) {
+                if let Some(account) = guard.accounts.get_mut(&account_name) {
+                    let from = from as usize;
+                    let to = to as usize;
+                    let valid_slot = from < account.storage.len()
+                        && crate::state::is_valid_storage_index(from, account.has_expanded_storage);
+                    let target_empty = account.characters.iter()
+                        .find(|c| c.index == char_index)
+                        .and_then(|c| c.inventory.get(to))
+                        .map(|slot| slot.is_none())
+                        .unwrap_or(false);
+                    if valid_slot && target_empty && account.storage[from].is_some() {
+                        let item = account.storage[from].take().unwrap();
+                        if let Some(character) = account.characters.iter_mut()
+                            .find(|c| c.index == char_index)
+                        {
+                            character.inventory[to] = Some(item);
+                            success = true;
+                        }
+                    }
+                }
+                if success {
+                    guard.save();
+                }
+            }
+        }
+        ServerMessage::TakeBackItem { from, to, success }
+    };
+    crate::net::send(state, session_id, response);
 }
 
 fn player_snapshot(guard: &RuntimeState, session_id: u64) -> Option<PlayerSnapshot> {
@@ -268,6 +494,7 @@ fn apply_actions(
     npc_name: &str,
     script: &NpcScript,
     actions: &[ScriptAction],
+    input_str: Option<&str>,
     to_session: &mut Vec<ServerMessage>,
     teleport: &mut Option<(String, i32, i32)>,
     goto: &mut Option<String>,
@@ -275,7 +502,9 @@ fn apply_actions(
 ) {
     let _ = (state, npc_object_id, npc_name, script);
     for action in actions {
-        match action {
+        // C# NPCSegment.Act：动作参数按 %INPUTSTR 替换后再分派。
+        let Some(action) = scripts::expand_script_action(action, input_str) else { continue };
+        match &action {
             ScriptAction::Break => break,
             ScriptAction::Goto(target) => {
                 if *goto == None {
@@ -445,6 +674,8 @@ fn apply_actions(
                     .unwrap_or(snapshot);
                 to_session.push(ServerMessage::CharacterStats(items::stats_message(guard, &stats_source)));
             }
+            // 展开后的 Raw 已重新解析为具体动作；此处仅作穷尽匹配。
+            ScriptAction::Raw(_) => {}
         }
     }
 }
@@ -470,6 +701,69 @@ fn goods_views(guard: &RuntimeState, script: &NpcScript) -> Vec<UserItemView> {
     }).collect()
 }
 
+/// NPC 的二手商品列表视图（C# `callingNPC.UsedGoods`）。
+fn used_goods_views(guard: &RuntimeState, npc_object_id: u32) -> Vec<UserItemView> {
+    guard.npc_used_goods.get(&npc_object_id)
+        .map(|list| list.iter().map(|item| items::item_view(guard, item)).collect())
+        .unwrap_or_default()
+}
+
+/// 到期买回物品转入 NPC 二手商品列表（C# `NPCObject.ProcessGoods`）。
+/// 每 `Settings.GoodsBuyBackTime` 分钟执行一次，受 `Settings.GoodsOn` / `GoodsMaxStored` 限制。
+pub fn process_goods_timers(guard: &mut RuntimeState) {
+    if !guard.goods_config.on { return; }
+    let interval = (guard.goods_config.buy_back_time_minutes as u64).saturating_mul(60_000).max(60_000);
+    let now = guard.time_ms;
+    if now < guard.next_goods_process_ms { return; }
+    guard.next_goods_process_ms = now.saturating_add(interval);
+
+    let buy_back_time = interval;
+    let max_stored = guard.goods_config.max_stored as usize;
+    let mut keys_to_remove: Vec<(u32, u64)> = Vec::new();
+    let mut collected: Vec<(u32, crate::state::CharacterItem)> = Vec::new();
+    for (&key, list) in guard.npc_buyback.iter_mut() {
+        let mut expired = Vec::new();
+        list.retain(|item| {
+            if item.buyback_expiry_date_ms.saturating_add(buy_back_time) <= now {
+                expired.push(item.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for item in expired {
+            collected.push((key.0, item));
+        }
+        if list.is_empty() {
+            keys_to_remove.push(key);
+        }
+    }
+    for key in keys_to_remove {
+        guard.npc_buyback.remove(&key);
+    }
+    for (npc_id, item) in collected {
+        // C# NPCObject.cs:108：脚本 [USEDTYPES] 非空时过滤不接受的类型。
+        let used_types = active_script(guard, npc_id)
+            .map(|s| s.used_types).unwrap_or_default();
+        if !used_types.is_empty() {
+            let kind = guard.entities.items.get(&item.item_index).map(|i| i.kind).unwrap_or(0);
+            if !used_types.contains(&kind) {
+                continue;
+            }
+        }
+        let list = guard.npc_used_goods.entry(npc_id).or_default();
+        let same = list.iter().filter(|e| e.item_index == item.item_index).count();
+        if max_stored > 0 && same >= max_stored {
+            if let Some(pos) = list.iter().position(|e| e.item_index == item.item_index) {
+                list.remove(pos);
+            } else if !list.is_empty() {
+                list.remove(0);
+            }
+        }
+        list.push(item);
+    }
+}
+
 /// 当前 NPC 页是否允许购买（C# `PlayerObject.BuyItem` 的页键白名单）。
 fn buy_page_allows(page: &str) -> bool {
     matches!(
@@ -492,8 +786,52 @@ fn active_script(guard: &RuntimeState, npc_object_id: u32) -> Option<NpcScript> 
     scripts::lookup(&guard.entities.scripts, &script_name).cloned()
 }
 
+/// 原版 `Functions.InRange(NPC, Player, Globals.DataRange)`：当前地图且切比雪夫距离 ≤16。
+fn npc_in_range(guard: &RuntimeState, session_id: u64, npc_object_id: u32) -> bool {
+    let Some(session) = guard.sessions.get(&session_id) else { return false };
+    let Some(account) = session.account.as_ref() else { return false };
+    let Some(character) = guard.accounts.get(account).and_then(|a| {
+        a.characters.iter().find(|c| Some(c.index) == session.char_index)
+    }) else { return false };
+    let Some(npc) = guard.world.npcs.get(&npc_object_id) else { return false };
+    if guard.character_map(session_id).as_deref() != Some(guard.current_map.as_str()) {
+        return false;
+    }
+    const DATA_RANGE: i32 = 16;
+    (npc.x - character.x).abs() <= DATA_RANGE && (npc.y - character.y).abs() <= DATA_RANGE
+}
+
 fn types_allows(script: &NpcScript, kind: u8) -> bool {
     script.types.is_empty() || script.types.contains(&kind)
+}
+
+/// 原版 `UserItem.Price()`：按当前/最大持久折算物品价值并乘数量。
+fn original_item_price(info: &rustcrystal_common::data::ItemInfo, max_dura: u16,
+                       current_dura: u16, count: u16) -> u64 {
+    let price = info.price as f32;
+    let durability = info.durability as f32;
+    let mut p = price;
+    if durability > 0.0 && max_dura > 0 {
+        let mut cur = max_dura as f32 * ((price / 2.0) / durability);
+        cur = (cur / 2.0 + (cur / 2.0) * (current_dura as f32 / max_dura as f32)
+            + price / 2.0).floor();
+        p = cur;
+    }
+    (p * count.max(1) as f32) as u64
+}
+
+/// 原版 `UserItem.RepairPrice()`（不含 NPC Rate 和特殊修理 ×3）。
+fn original_repair_price(info: &rustcrystal_common::data::ItemInfo, max_dura: u16,
+                         current_dura: u16, count: u16) -> u64 {
+    if info.durability == 0 || max_dura == 0 {
+        return 0;
+    }
+    let price = info.price as f32;
+    let durability = info.durability as f32;
+    let p = (max_dura as f32 * ((price / 2.0) / durability) + price / 2.0).floor() as u64;
+    let cost = p.saturating_mul(count.max(1) as u64)
+        .saturating_sub(original_item_price(info, max_dura, current_dura, count));
+    cost
 }
 
 /// 客户端购买商品：`C.BuyItem { ItemIndex = 商品 UniqueID, Count, Type }`。
@@ -512,45 +850,121 @@ pub fn buy(
         if panel_type != panel_type::BUY && panel_type != panel_type::BUY_SUB { return; }
         let Some(npc_object_id) = session.npc_object_id else { return };
         if !buy_page_allows(&session.npc_page) { return; }
+        let is_pearl = session.npc_page.eq_ignore_ascii_case("@PEARLBUY");
+        let is_used_page = session.npc_page.eq_ignore_ascii_case("@BUYUSED");
         if count == 0 { return; }
         if let Some(map) = guard.character_map(session_id) { guard.activate_world(&map); }
+        if !npc_in_range(&guard, session_id, npc_object_id) { return; }
         let Some(script) = active_script(&guard, npc_object_id) else { return };
-        let Some(good) = script.goods.get(item_index as usize).cloned() else { return };
-        let Some(tpl_index) = find_item_index(&guard, &good.name) else { return };
+        let buyback_item: Option<super::state::CharacterItem>;
+        let used_item: Option<super::state::CharacterItem>;
+        let tpl_index = if let Some(good) = script.goods.get(item_index as usize).cloned() {
+            buyback_item = None;
+            used_item = None;
+            let Some(index) = find_item_index(&guard, &good.name) else { return };
+            index
+        } else if let Some(entry) = guard.npc_used_goods.get(&npc_object_id)
+            .and_then(|list| list.iter().find(|it| it.unique_id == item_index).cloned())
+        {
+            buyback_item = None;
+            used_item = Some(entry.clone());
+            entry.item_index
+        } else if let Some(entry) = guard.npc_buyback.get(&(npc_object_id, session_id))
+            .and_then(|list| list.iter().find(|it| it.unique_id == item_index).cloned())
+        {
+            buyback_item = Some(entry.clone());
+            used_item = None;
+            entry.item_index
+        } else {
+            return;
+        };
+        let existing = buyback_item.as_ref().or(used_item.as_ref());
         let Some(info) = guard.entities.items.get(&tpl_index).cloned() else { return };
         let stack = info.stack_size.max(1);
-        if count > stack { return; }
-        let unit = info.price as u64;
-        let cost = ((unit.saturating_mul(count as u64) as f64) * NPC_RATE as f64).round() as u64;
-        let cost = cost.min(u32::MAX as u64) as u32;
-        let (gold, free_slots) = {
-            let Some(character) = character_mut(&mut guard, session_id) else { return };
-            (character.gold, bag_free_slots(&character.inventory))
+        let max_count = existing.map(|it| it.count.min(stack)).unwrap_or(stack);
+        if count > max_count { return; }
+        let base = match existing {
+            Some(it) => original_item_price(&info, it.max_dura, it.current_dura, count),
+            None => original_item_price(&info, info.durability, info.durability, count),
         };
-        if gold < cost {
-            to_session.push(ServerMessage::Chat { message: "金币不足".into(), chat_type: 1 });
+        let cost = (base as f64 * NPC_RATE as f64) as u64;
+        let cost = cost.min(u32::MAX as u64) as u32;
+        let (balance, free_slots) = {
+            let Some(character) = character_mut(&mut guard, session_id) else { return };
+            let balance = if is_pearl { character.pearl_count.max(0) as u64 } else { character.gold as u64 };
+            (balance, bag_free_slots(&character.inventory))
+        };
+        if balance < cost as u64 {
+            to_session.push(ServerMessage::Chat {
+                message: if is_pearl { "你的珍珠不足。".into() } else { "金币不足".into() },
+                chat_type: 1,
+            });
         } else if free_slots == 0 {
             to_session.push(ServerMessage::Chat { message: "背包已满".into(), chat_type: 1 });
         } else {
-            let item = match guard.make_item(tpl_index, count) {
-                Some(item) => item,
-                None => return,
+            let item = if let Some(mut purchased) = existing.cloned() {
+                purchased.count = count;
+                purchased
+            } else {
+                match guard.make_item(tpl_index, count) {
+                    Some(item) => item,
+                    None => return,
+                }
             };
             let view = items::item_view(&guard, &item);
             let (kind, effect, stack_size) = guard.entities.items.get(&item.item_index)
                 .map(|i| (i.kind, i.effect, i.stack_size.max(1)))
                 .unwrap_or((0, 0, 1));
             if let Some(character) = character_mut(&mut guard, session_id) {
-                character.gold -= cost;
+                if is_pearl {
+                    character.pearl_count = (character.pearl_count.saturating_sub(cost as i32)).max(0);
+                } else {
+                    character.gold -= cost;
+                }
                 bag_add_item(&mut character.inventory, item, kind, effect, stack_size);
             }
-            to_session.push(ServerMessage::LoseGold { gold: cost });
+            if is_pearl {
+                to_session.push(ServerMessage::UpdateIntelligentCreatureList {
+                    pearl_count: character_mut(&mut guard, session_id)
+                        .map(|c| c.pearl_count).unwrap_or(0),
+                });
+            } else {
+                to_session.push(ServerMessage::LoseGold { gold: cost });
+            }
             to_session.push(ServerMessage::NewItemInfo(ItemInfoView {
                 item_index: info.id, name: info.name.clone(), image: info.image, kind: info.kind,
             }));
             to_session.push(ServerMessage::GainedItem(view));
+            if used_item.is_some() {
+                // C# NPCScript.cs:1630：二手商品购买后移除整条，并按当前页刷新商品列表。
+                if let Some(list) = guard.npc_used_goods.get_mut(&npc_object_id) {
+                    list.retain(|it| it.unique_id != item_index);
+                }
+                let mut remaining = goods_views(&guard, &script);
+                remaining.extend(used_goods_views(&guard, npc_object_id));
+                let refresh_panel = if is_used_page { panel_type::BUY_SUB } else { panel_type::BUY };
+                to_session.push(ServerMessage::NpcGoods {
+                    items: remaining, rate: NPC_RATE, panel_type: refresh_panel,
+                    hide_added_stats: guard.goods_config.hide_added_stats,
+                });
+            } else if buyback_item.is_some() {
+                if let Some(list) = guard.npc_buyback.get_mut(&(npc_object_id, session_id)) {
+                    list.retain(|it| it.unique_id != item_index);
+                }
+                let remaining = guard.npc_buyback.get(&(npc_object_id, session_id))
+                    .map(|list| list.iter().map(|it| items::item_view(&guard, it)).collect())
+                    .unwrap_or_default();
+                to_session.push(ServerMessage::NpcGoods {
+                    items: remaining, rate: NPC_RATE, panel_type: panel_type::BUY,
+                    hide_added_stats: false,
+                });
+            }
             to_session.push(ServerMessage::Chat {
-                message: format!("购买 {} ×{}，花费 {cost} 金币", info.name, count),
+                message: if is_pearl {
+                    format!("购买 {} ×{}，花费 {cost} 珍珠", info.name, count)
+                } else {
+                    format!("购买 {} ×{}，花费 {cost} 金币", info.name, count)
+                },
                 chat_type: 1,
             });
         }
@@ -577,6 +991,12 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
             return;
         }
         if let Some(map) = guard.character_map(session_id) { guard.activate_world(&map); }
+        if !npc_in_range(&guard, session_id, npc_object_id) {
+            to_session.push(ServerMessage::SellItem { unique_id, count, success: false });
+            drop(guard);
+            deliver(state, session_id, to_session);
+            return;
+        }
         let Some(script) = active_script(&guard, npc_object_id) else {
             to_session.push(ServerMessage::SellItem { unique_id, count, success: false });
             drop(guard);
@@ -584,12 +1004,12 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
             return;
         };
         let located = character_mut(&mut guard, session_id).and_then(|c| {
-            bag_position_by_uid(&c.inventory, unique_id).map(|pos| {
-                let it = c.inventory[pos].as_ref().unwrap();
-                (pos, it.item_index, it.count)
-            })
-        });
-        let Some((pos, tpl_index, have)) = located else {
+                bag_position_by_uid(&c.inventory, unique_id).map(|pos| {
+                    let it = c.inventory[pos].as_ref().unwrap();
+                    (pos, it.item_index, it.count, it.current_dura, it.max_dura)
+                })
+            });
+        let Some((pos, tpl_index, have, current_dura, max_dura)) = located else {
             to_session.push(ServerMessage::SellItem { unique_id, count, success: false });
             drop(guard);
             deliver(state, session_id, to_session);
@@ -610,9 +1030,11 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
             }
             to_session.push(ServerMessage::SellItem { unique_id, count, success: false });
         } else {
-            let unit = info.price / 2;
-            let total = ((unit as u64).saturating_mul(count as u64) as f64 * NPC_RATE as f64).round() as u64;
+            let full_price = original_item_price(&info, max_dura, current_dura, count);
+            let total = ((full_price / 2) as f64 * NPC_RATE as f64) as u64;
             let total = total.min(u32::MAX as u64) as u32;
+            let sold_item = character_mut(&mut guard, session_id)
+                .and_then(|c| c.inventory[pos].as_ref().cloned());
             let new_gold = {
                 let Some(character) = character_mut(&mut guard, session_id) else { return };
                 if count < character.inventory[pos].as_ref().unwrap().count {
@@ -623,6 +1045,20 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
                 character.gold = character.gold.saturating_add(total);
                 character.gold
             };
+            if guard.goods_config.on {
+                if let Some(mut back) = sold_item {
+                    back.count = count;
+                    back.buyback_expiry_date_ms = guard.time_ms;
+                    if count < have {
+                        back.unique_id = guard.next_item_unique_id;
+                        guard.next_item_unique_id = guard.next_item_unique_id.saturating_add(1);
+                    }
+                    let limit = guard.goods_config.buy_back_max_stored as usize;
+                    let list = guard.npc_buyback.entry((npc_object_id, session_id)).or_default();
+                    if limit > 0 && list.len() >= limit { list.remove(0); }
+                    list.push(back);
+                }
+            }
             to_session.push(ServerMessage::SellItem { unique_id, count, success: true });
             to_session.push(ServerMessage::GainGold { amount: total, total: new_gold });
             to_session.push(ServerMessage::Chat {
@@ -650,6 +1086,7 @@ pub fn repair(state: &SharedState, session_id: u64, unique_id: u64, special: boo
             let Some(npc_object_id) = session.npc_object_id else { break 'work };
             if !repair_page_allows(&session.npc_page, special) { break 'work; }
             if let Some(map) = guard.character_map(session_id) { guard.activate_world(&map); }
+            if !npc_in_range(&guard, session_id, npc_object_id) { break 'work; }
             let Some(script) = active_script(&guard, npc_object_id) else { break 'work };
             let located = character_mut(&mut guard, session_id).and_then(|c| {
                 bag_position_by_uid(&c.inventory, unique_id).map(|pos| {
@@ -666,11 +1103,12 @@ pub fn repair(state: &SharedState, session_id: u64, unique_id: u64, special: boo
             if info.durability == 0 || max_dura == 0 || cur_dura >= max_dura {
                 break 'work;
             }
-            let missing = max_dura.saturating_sub(cur_dura) as f64;
-            let base = ((missing / info.durability.max(1) as f64) * (info.price as f64 / 2.0)).ceil();
-            let mut cost = (base.max(0.0) * count as f64).round() as u64;
-            if special { cost = cost.saturating_mul(3); }
-            cost = ((cost as f64) * NPC_RATE as f64).round() as u64;
+            let base = original_repair_price(&info, max_dura, cur_dura, count);
+            let cost = if special {
+                ((base.saturating_mul(3)) as f64 * NPC_RATE as f64) as u64
+            } else {
+                (base as f64 * NPC_RATE as f64) as u64
+            };
             let cost = cost.min(u32::MAX as u64) as u32;
             if gold < cost {
                 to_session.push(ServerMessage::Chat { message: "金币不足，无法修理".into(), chat_type: 1 });
@@ -756,13 +1194,16 @@ mod tests {
                 active_reincarnation: false,
                 reincarnation_target: None,
                 reincarnation_expire_time_ms: 0,
+                current_poison: 0,
+                last_access: 0,
+                pearl_count: 0,
             }],
-            friends: vec![], mails: vec![],
+            ..Default::default()
         });
         state.sessions.insert(1, Session {
             id: 1, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("a".into()), char_index: Some(1), object_id: 7,
-            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
             group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: std::collections::HashSet::new(), world_ready: true,
@@ -782,7 +1223,7 @@ mod tests {
         let mut goto = None;
         let mut lines = Vec::new();
         apply_actions(
-            &mut guard, state, 1, 0, "测试NPC", &script, actions,
+            &mut guard, state, 1, 0, "测试NPC", &script, actions, None,
             &mut to_session, &mut teleport, &mut goto, &mut lines,
         );
         to_session
@@ -874,5 +1315,20 @@ mod tests {
         let c = character(&state);
         assert_eq!(c.class_id, 2);
         assert_eq!(c.magics.iter().map(|m| m.spell).collect::<Vec<_>>(), vec![61]);
+    }
+
+    #[test]
+    fn original_item_price_and_repair_price_match_csharp() {
+        let info = rustcrystal_common::data::ItemInfo {
+            price: 1000, durability: 10000, ..Default::default()
+        };
+        // 满持久：Price() = 模板单价 × 数量。
+        assert_eq!(original_item_price(&info, 10000, 10000, 5), 5000);
+        // 半持久：C# ItemData.cs Price() = floor(125+125*0.5+500)=875，再 ×2。
+        assert_eq!(original_item_price(&info, 10000, 5000, 2), 1750);
+        // RepairPrice() = 1000*2 - Price()。
+        assert_eq!(original_repair_price(&info, 10000, 5000, 2), 250);
+        // 满持久不需要修理。
+        assert_eq!(original_repair_price(&info, 10000, 10000, 1), 0);
     }
 }

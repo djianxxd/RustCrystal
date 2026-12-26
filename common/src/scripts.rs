@@ -67,6 +67,9 @@ pub enum ScriptAction {
     RemoveSkill { name: String },
     /// 改职业并清理新职业用不了的技能（原版 `CHANGECLASS <职业>`，`NPCSegment.cs:3926`）。
     ChangeClass { class_name: String },
+    /// 含 `%INPUTSTR` 的动态动作行：执行时按 NPC 输入展开后重新解析
+    /// （对应 C# `NPCSegment.Act` 对 `param[j]` 的 `%INPUTSTR` 替换）。
+    Raw(String),
     Break,
 }
 
@@ -98,6 +101,8 @@ pub struct NpcScript {
     pub goods: Vec<ShopGood>,
     /// `[Types]` 段：允许在本 NPC 出售/修理的物品类型（C# `NPCScript.Types`）。
     pub types: Vec<u8>,
+    /// `[UsedTypes]` 段：允许进入二手商品的物品类型（C# `NPCScript.UsedTypes`）。
+    pub used_types: Vec<u8>,
 }
 
 impl NpcScript {
@@ -143,8 +148,8 @@ pub fn buttons_in(line: &str) -> Vec<String> {
         let Some(end) = line[i + 1..].find('>') else { break };
         let end = i + 1 + end;
         let inner = &line[i + 1..end];
-        if let Some(pos) = inner.find("/@") {
-            let key = inner[pos + 2..].trim();
+        if let Some(pos) = inner.find("/@@").or_else(|| inner.find("/@")) {
+            let key = inner[pos + 1..].trim();
             if !key.is_empty() {
                 let key = normalize_key(key);
                 if !buttons.contains(&key) {
@@ -157,12 +162,67 @@ pub fn buttons_in(line: &str) -> Vec<String> {
     buttons
 }
 
+/// 保留原版 `[@@输入页]` 的双 `@` 标记，其余页键归一化为 `@KEY` 并大写。
 pub fn normalize_key(raw: &str) -> String {
-    let raw = raw.trim().trim_matches('[').trim_matches(']');
-    let raw = raw.trim_start_matches('@').trim();
-    let mut key = String::from("@");
-    key.push_str(&raw.to_ascii_uppercase());
+    let raw = raw.trim().trim_matches('[').trim_matches(']').trim();
+    let (prefix, rest) = if let Some(rest) = raw.strip_prefix("@@") {
+        ("@@", rest.trim_start_matches('@').trim())
+    } else {
+        ("@", raw.trim_start_matches('@').trim())
+    };
+    let mut key = String::from(prefix);
+    key.push_str(&rest.to_ascii_uppercase());
     key
+}
+
+/// C# `NPCScript.Call` 的 `[@@` 输入页判定（对应 `key.StartsWith("[@@")`）。
+pub fn is_input_page(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.starts_with("[@@") || trimmed.starts_with("@@")
+}
+
+/// C# `NPCSegment.Act` 的 `%INPUTSTR` 替换。
+pub fn expand_input_str(text: &str, input: Option<&str>) -> String {
+    match input {
+        Some(value) => text.replace("%INPUTSTR", value),
+        None => text.to_string(),
+    }
+}
+
+/// 展开动作中的 `%INPUTSTR`；`Raw` 动作在展开后按同一套规则重新解析。
+pub fn expand_script_action(action: &ScriptAction, input: Option<&str>) -> Option<ScriptAction> {
+    if let ScriptAction::Raw(raw) = action {
+        return parse_action(&expand_input_str(raw, input));
+    }
+    let expand = |s: &str| expand_input_str(s, input);
+    Some(match action {
+        ScriptAction::Move { map, x, y } => ScriptAction::Move {
+            map: expand(map), x: *x, y: *y,
+        },
+        ScriptAction::Goto(target) => ScriptAction::Goto(normalize_key(&expand(target))),
+        ScriptAction::GiveGold(v) => ScriptAction::GiveGold(*v),
+        ScriptAction::TakeGold(v) => ScriptAction::TakeGold(*v),
+        ScriptAction::GiveItem { name, count } => ScriptAction::GiveItem {
+            name: expand(name), count: *count,
+        },
+        ScriptAction::TakeItem { name, count } => ScriptAction::TakeItem {
+            name: expand(name), count: *count,
+        },
+        ScriptAction::GiveExp(v) => ScriptAction::GiveExp(*v),
+        ScriptAction::GiveHp(v) => ScriptAction::GiveHp(*v),
+        ScriptAction::GiveMp(v) => ScriptAction::GiveMp(*v),
+        ScriptAction::PlaySound(v) => ScriptAction::PlaySound(*v),
+        ScriptAction::LocalMessage(msg) => ScriptAction::LocalMessage(expand(msg)),
+        ScriptAction::GiveSkill { name, level } => ScriptAction::GiveSkill {
+            name: expand(name), level: *level,
+        },
+        ScriptAction::RemoveSkill { name } => ScriptAction::RemoveSkill { name: expand(name) },
+        ScriptAction::ChangeClass { class_name } => ScriptAction::ChangeClass {
+            class_name: expand(class_name),
+        },
+        ScriptAction::Raw(raw) => ScriptAction::Raw(expand(raw)),
+        ScriptAction::Break => ScriptAction::Break,
+    })
 }
 
 fn normalize_path(raw: &str) -> String {
@@ -261,6 +321,14 @@ fn parse_script(file: &str, text: &str) -> NpcScript {
             if let Ok(kind) = trimmed.parse::<u8>() {
                 if !script.types.contains(&kind) {
                     script.types.push(kind);
+                }
+            }
+            continue;
+        }
+        if section == "USEDTYPES" {
+            if let Ok(kind) = trimmed.parse::<u8>() {
+                if !script.used_types.contains(&kind) {
+                    script.used_types.push(kind);
                 }
             }
             continue;
@@ -420,6 +488,13 @@ fn parse_check(line: &str) -> Option<ScriptCheck> {
 }
 
 fn parse_action(line: &str) -> Option<ScriptAction> {
+    parse_action_inner(line).or_else(|| {
+        line.to_ascii_uppercase().contains("%INPUTSTR")
+            .then(|| ScriptAction::Raw(line.to_string()))
+    })
+}
+
+fn parse_action_inner(line: &str) -> Option<ScriptAction> {
     let mut parts = line.split_whitespace();
     let command = parts.next()?.to_ascii_uppercase();
     match command.as_str() {
@@ -555,5 +630,62 @@ GOTO @gold
             Some(ScriptAction::ChangeClass { class_name }) if class_name == "Wizard"
         ));
         assert!(parse_action("CHANGECLASS").is_none());
+    }
+
+    #[test]
+    fn parses_input_pages_and_expands_input_str_like_csharp() {
+        let text = r#"
+[@MAIN]
+#SAY
+<输入名字/@@ask_name>
+
+[@@ask_name]
+#ACT
+LOCALMESSAGE 你好 %INPUTSTR
+TAKEGOLD %INPUTSTR
+"#;
+        let script = parse_script("input_test.txt", text);
+        assert_eq!(buttons_in(&script.page("@main").unwrap().segments[0].say[0]),
+                   vec!["@@ASK_NAME"]);
+        let input_page = script.page("[@@ask_name]").expect("[@@ 输入页应保留双 @");
+        assert!(is_input_page(&input_page.key));
+        let acts = &input_page.segments[0].acts;
+        assert_eq!(acts.len(), 2);
+        assert!(matches!(acts[1], ScriptAction::Raw(_)));
+        assert!(matches!(
+            expand_script_action(&acts[0], Some("旅人")),
+            Some(ScriptAction::LocalMessage(msg)) if msg == "你好 旅人"
+        ));
+        assert!(matches!(
+            expand_script_action(&acts[1], Some("50")),
+            Some(ScriptAction::TakeGold(50))
+        ));
+        assert_eq!(normalize_key("[@MAIN]"), "@MAIN");
+        assert_eq!(normalize_key("[@@ASK_NAME]"), "@@ASK_NAME");
+    }
+
+    #[test]
+    fn parses_usedtypes_section_like_csharp_npc_script() {
+        let text = r#"
+[@MAIN]
+#SAY
+你好
+
+[Types]
+1
+2
+
+[UsedTypes]
+1
+3
+
+[Trade]
+木剑
+"#;
+        let script = parse_script("usedtypes_test.txt", text);
+        assert_eq!(script.types, vec![1, 2]);
+        assert_eq!(script.used_types, vec![1, 3]);
+        assert_eq!(script.goods.len(), 1);
+        assert_eq!(script.goods[0].name, "木剑");
     }
 }

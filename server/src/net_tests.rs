@@ -286,6 +286,7 @@
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
                 | ServerMessage::EquippedItem { .. } => equip_count += 1,
@@ -544,7 +545,9 @@
 
         // 注册只允许在 Login 阶段进行。
         first.send(ClientMessage::NewAccount {
-            account: "late_register".into(), password: "123456".into(), user_name: "Late".into(),
+            account: "late_register".into(), password: "123456".into(), birth_date: 0,
+            user_name: "Late".into(), secret_question: String::new(),
+            secret_answer: String::new(), email: String::new(),
         });
         assert!(matches!(first.recv(), ServerMessage::NewAccount { result: 1 }));
 
@@ -558,6 +561,37 @@
             account: "guarduser".into(), password: "123456".into(), nonce: second_nonce,
         });
         assert!(matches!(second.recv(), ServerMessage::Login { result: 4 }));
+
+        // 修改密码：仅在 Login 阶段；校验当前密码、保存新密码，旧密码随即失效。
+        let mut third = Peer::connect(port);
+        let third_nonce = match third.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        third.send(ClientMessage::NewAccount {
+            account: "passuser".into(), password: "123456".into(), birth_date: 0,
+            user_name: "PassUser".into(), secret_question: String::new(),
+            secret_answer: String::new(), email: String::new(),
+        });
+        assert!(matches!(third.recv(), ServerMessage::NewAccount { result: 8 }));
+        third.send(ClientMessage::ChangePassword {
+            account: "passuser".into(), current_password: "badpass".into(),
+            new_password: "654321".into(),
+        });
+        assert!(matches!(third.recv(), ServerMessage::ChangePassword { result: 5 }));
+        third.send(ClientMessage::ChangePassword {
+            account: "passuser".into(), current_password: "123456".into(),
+            new_password: "654321".into(),
+        });
+        assert!(matches!(third.recv(), ServerMessage::ChangePassword { result: 6 }));
+        third.send(ClientMessage::Login {
+            account: "passuser".into(), password: "123456".into(), nonce: third_nonce.clone(),
+        });
+        assert!(matches!(third.recv(), ServerMessage::Login { result: 4 }));
+        third.send(ClientMessage::Login {
+            account: "passuser".into(), password: "654321".into(), nonce: third_nonce,
+        });
+        assert!(matches!(third.recv(), ServerMessage::LoginSuccess { .. }));
 
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);
@@ -629,6 +663,7 @@
                 ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => { done = true; }
                 other => panic!("期望进图包，收到 {other:?}"),
             }
@@ -807,6 +842,7 @@
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望进图包，收到 {other:?}"),
             }
@@ -957,6 +993,7 @@
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DuraChanged { .. } | ServerMessage::DeleteItem { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::ObjectPoisoned { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望中毒包，收到 {other:?}"),
             }
@@ -992,7 +1029,8 @@
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
-                | ServerMessage::DuraChanged { .. } | ServerMessage::DeleteItem { .. } => {}
+                | ServerMessage::DuraChanged { .. } | ServerMessage::DeleteItem { .. }
+                | ServerMessage::ObjectPoisoned { .. } => {}
                 other => panic!("期望召唤包，收到 {other:?}"),
             }
             if summoned { break; }
@@ -1319,6 +1357,283 @@
         let _ = std::fs::remove_file(&accounts);
     }
 
+    #[test]
+    fn npc_merchant_dialogue_buy_repair_sell_flow_uses_real_database() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-shop-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "shopuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "商店测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+
+        // 真实 GameData.db 中比奇省边界村的商人_史密斯（info_id=5）及其真实脚本。
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 5)
+                .map(|(id, _)| *id).expect("起始地图应有商人_史密斯")
+        };
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@main".into() });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NPC 对话，收到 {other:?}"),
+        };
+        assert!(lines.join("\n").contains("需要些什么"), "应返回真实 NPC 对话：{lines:?}");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuySell".into() });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NPC 对话，收到 {other:?}"),
+        };
+        assert!(lines.join("\n").contains("买卖"), "商店页正文：{lines:?}");
+        let goods = match peer.recv_until(|m| matches!(m, ServerMessage::NpcGoods { .. })) {
+            ServerMessage::NpcGoods { items, rate, panel_type, .. } => {
+                assert_eq!(panel_type, rustcrystal_common::protocol::ids::panel_type::BUY);
+                assert!((rate - 1.0).abs() < 1e-6);
+                items
+            }
+            other => panic!("期望 NPCGoods，收到 {other:?}"),
+        };
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcSell));
+        let sword = goods.iter().find(|g| g.name == "木剑")
+            .cloned().expect("商人_史密斯的 [Trade] 应包含木剑");
+        assert_eq!(sword.count, 1);
+        peer.send(ClientMessage::BuyItem {
+            item_index: sword.unique_id, count: 1,
+            panel_type: rustcrystal_common::protocol::ids::panel_type::BUY,
+        });
+        let bought = match peer.recv_until(|m| matches!(m, ServerMessage::GainedItem(it) if it.name == "木剑")) {
+            ServerMessage::GainedItem(it) => it,
+            other => panic!("期望购买得到木剑，收到 {other:?}"),
+        };
+        let sword_uid = bought.unique_id;
+        {
+            let mut guard = state.lock().unwrap();
+            let character = guard.accounts.get_mut("shopuser").unwrap().characters.iter_mut()
+                .find(|c| c.index == index).unwrap();
+            assert_eq!(character.gold, 5000 - 50, "木剑单价 50 金币，应按真实数据库扣除");
+            let slot = character.inventory.iter_mut().flatten()
+                .find(|it| it.unique_id == sword_uid).expect("木剑应进入角色背包");
+            slot.current_dura = slot.max_dura / 2;
+        }
+        // 修理：同一真实 NPC 的 @Repair 页 + 半持久木剑。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Repair".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcRepair { .. }));
+        peer.send(ClientMessage::RepairItem { unique_id: sword_uid });
+        let (new_max, new_cur) = match peer.recv_until(|m| matches!(m, ServerMessage::ItemRepaired { .. })) {
+            ServerMessage::ItemRepaired { unique_id, max_dura, current_dura } => {
+                assert_eq!(unique_id, sword_uid);
+                (max_dura, current_dura)
+            }
+            other => panic!("期望 ItemRepaired，收到 {other:?}"),
+        };
+        // C# RepairPrice：基础修理费 floor(4000*(25/4000)+25) - floor(12.5+6.25+25)=7；
+        // 普通修理后最大持久下降 (4000-2000)/30=66。
+        assert_eq!((new_max, new_cur), (3934, 3934));
+        {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("shopuser").unwrap().characters.iter()
+                .find(|c| c.index == index).unwrap();
+            assert_eq!(character.gold, 5000 - 50 - 7, "修理费应等于原版 RepairPrice×Rate");
+        }
+        // 回到买卖页并出售刚买到的木剑：真实 [Types] 包含武器类型 1，返回成功。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuySell".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcSell));
+        peer.send(ClientMessage::SellItem { unique_id: sword_uid, count: 1 });
+        let sold = peer.recv_until(|m| matches!(m, ServerMessage::SellItem { .. }));
+        assert!(matches!(sold, ServerMessage::SellItem { unique_id, count: 1, success: true }
+            if unique_id == sword_uid));
+        {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("shopuser").unwrap().characters.iter()
+                .find(|c| c.index == index).unwrap();
+            assert!(character.inventory.iter().flatten().all(|it| it.unique_id != sword_uid));
+            assert!(character.gold > 5000 - 50 - 7, "出售应返还金币");
+        }
+        // 买回页：真实脚本 @BuyBack 应下发刚卖出的物品（保留修理后的耐久），并可按原 UniqueID 买回。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuyBack".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. }));
+        let buyback = match peer.recv_until(|m| matches!(m, ServerMessage::NpcGoods { .. })) {
+            ServerMessage::NpcGoods { items, panel_type, .. } => {
+                assert_eq!(panel_type, rustcrystal_common::protocol::ids::panel_type::BUY);
+                items
+            }
+            other => panic!("期望买回列表，收到 {other:?}"),
+        };
+        let back = buyback.iter().find(|it| it.unique_id == sword_uid)
+            .cloned().expect("买回列表应包含刚出售的木剑");
+        assert_eq!((back.current_dura, back.max_dura), (3934, 3934));
+        peer.send(ClientMessage::BuyItem {
+            item_index: sword_uid, count: 1,
+            panel_type: rustcrystal_common::protocol::ids::panel_type::BUY,
+        });
+        let rebought = match peer.recv_until(|m| matches!(m, ServerMessage::GainedItem(it) if it.unique_id == sword_uid)) {
+            ServerMessage::GainedItem(it) => it,
+            other => panic!("期望买回木剑，收到 {other:?}"),
+        };
+        assert_eq!((rebought.current_dura, rebought.max_dura), (3934, 3934));
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcGoods { .. }));
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_request_input_and_confirm_input_use_real_npc_and_script() {
+        use rustcrystal_common::scripts::{self, NpcPage, NpcSegment, ScriptAction};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-npc-input-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 在真实 GameData.db 的 NPC info_id=5（商人_史密斯）脚本上追加 [@@ask_name] 输入页。
+            let script_name = guard.entities.npcs.get(&5).unwrap().script.clone();
+            let mut script = scripts::lookup(&guard.entities.scripts, &script_name)
+                .cloned().expect("真实 NPC 脚本应加载");
+            let key = scripts::normalize_key("[@@ask_name]");
+            script.pages.insert(key.clone(), NpcPage {
+                key: key.clone(),
+                segments: vec![NpcSegment {
+                    say: vec!["你输入的是：%INPUTSTR".into()],
+                    acts: vec![
+                        ScriptAction::LocalMessage("记录：%INPUTSTR".into()),
+                        ScriptAction::Raw("TAKEGOLD %INPUTSTR".into()),
+                    ],
+                    ..Default::default()
+                }],
+            });
+            let entities = std::sync::Arc::make_mut(&mut guard.entities);
+            entities.scripts.insert("test_npc_input".into(), script);
+            entities.npcs.get_mut(&5).unwrap().script = "test_npc_input.txt".into();
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "inputuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "输入测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 5)
+                .map(|(id, _)| *id).expect("起始地图应有商人_史密斯")
+        };
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "[@@ask_name]".into() });
+        let requested = match peer.recv_until(|m| matches!(m,
+            ServerMessage::NpcRequestInput { .. } | ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcRequestInput { npc_id: id, page_name } => {
+                assert_eq!(id, npc_id);
+                assert_eq!(page_name, "[@@ASK_NAME]");
+                page_name
+            }
+            other => panic!("期望 NpcRequestInput，收到 {other:?}"),
+        };
+
+        // 伪造错误 NPCID / 页面名的确认包必须被忽略：紧接着请求输入仍应先回到 NpcRequestInput。
+        peer.send(ClientMessage::NpcConfirmInput {
+            npc_id: npc_id + 999, page_name: requested.clone(), value: "999".into(),
+        });
+        peer.send(ClientMessage::NpcConfirmInput {
+            npc_id, page_name: "[@@WRONG]".into(), value: "999".into(),
+        });
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "[@@ask_name]".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m,
+                ServerMessage::NpcRequestInput { .. } | ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcRequestInput { .. }),
+            "非法 NPCConfirmInput 不应触发页面执行");
+
+        peer.send(ClientMessage::NpcConfirmInput {
+            npc_id, page_name: requested.clone(), value: "17".into(),
+        });
+        let lines = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望输入页执行后的 NpcResponse，收到 {other:?}"),
+        };
+        let joined = lines.join("\n");
+        assert!(joined.contains("你输入的是：17"), "%INPUTSTR 应替换到 SAY 文本：{joined:?}");
+        assert!(joined.contains("记录：17"), "%INPUTSTR 应替换到 LOCALMESSAGE：{joined:?}");
+        {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("inputuser").unwrap().characters.iter()
+                .find(|c| c.index == index).unwrap();
+            assert_eq!(character.gold, 5000 - 17, "TAKEGOLD %INPUTSTR 应扣 17 金币");
+        }
+
+        // C# NPCScript.Call:1303：执行完毕移除 NPCInputStr，再次进入仍要请求输入。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "[@@ask_name]".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m,
+                ServerMessage::NpcRequestInput { .. } | ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcRequestInput { .. }),
+            "输入页执行后应清除 NPCInputStr");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
     /// 视野裁剪（C# `Globals.DataRange`）：进图只下发 ±16 格内的怪物/NPC；
     /// 角色移动到远处后，视野同步下线旧实体并补发新位置周围实体，可见集合与距离一致。
     #[test]
@@ -1403,7 +1718,8 @@
                 | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
                 | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
-                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
+                | ServerMessage::UpdateIntelligentCreatureList { .. } => {}
                 other => panic!("进图视野包异常：{other:?}"),
             }
             if got_monsters.len() >= expected_monsters.len()
@@ -3320,3 +3636,348 @@
         let _ = std::fs::remove_file(&accounts);
     }
 
+    #[test]
+    fn npc_advanced_goods_pearl_used_and_goods_on_use_real_database() {
+        use rustcrystal_common::scripts::{self, NpcPage, NpcSegment};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-advanced-goods-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 在真实 GameData.db 的 NPC info_id=5（商人_史密斯）脚本上追加 @PearlBuy/@BuyUsed 页，
+            // 商品表仍来自真实脚本 [Trade]。
+            let script_name = guard.entities.npcs.get(&5).unwrap().script.clone();
+            let mut script = scripts::lookup(&guard.entities.scripts, &script_name)
+                .cloned().expect("真实 NPC 脚本应加载");
+            for key in ["@PEARLBUY", "@BUYUSED"] {
+                let normalized = scripts::normalize_key(key);
+                script.pages.insert(normalized.clone(), NpcPage {
+                    key: normalized,
+                    segments: vec![NpcSegment {
+                        say: vec!["特殊商品".into()],
+                        ..Default::default()
+                    }],
+                });
+            }
+            Arc::make_mut(&mut guard.entities).scripts.insert(script_name, script);
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "advancedgoods".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "商品测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 5)
+                .map(|(id, _)| *id).expect("起始地图应有商人_史密斯")
+        };
+        // 原版进游戏下发珍珠余额（S.UpdateIntelligentCreatureList）。
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { pearl_count: 0 }
+        ));
+
+        // 1) @PEARLBUY：必须下发 S.NPCPearlGoods(243)，购买只扣珍珠不扣金币、不发 LoseGold。
+        {
+            let mut guard = state.lock().unwrap();
+            let character = guard.accounts.get_mut("advancedgoods").unwrap().characters.iter_mut()
+                .find(|c| c.index == index).unwrap();
+            character.pearl_count = 1000;
+            character.gold = 5000;
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@PearlBuy".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. }));
+        let pearl_goods = match peer.recv_until(|m| matches!(m,
+            ServerMessage::NpcPearlGoods { .. } | ServerMessage::NpcGoods { .. })) {
+            ServerMessage::NpcPearlGoods { items, rate, panel_type } => {
+                assert!((rate - 1.0).abs() < 1e-6);
+                assert_eq!(panel_type, rustcrystal_common::protocol::ids::panel_type::BUY);
+                items
+            }
+            other => panic!("@PEARLBUY 应下发 NPCPearlGoods，收到 {other:?}"),
+        };
+        let sword = pearl_goods.iter().find(|g| g.name == "木剑")
+            .cloned().expect("珍珠商品列表应包含木剑");
+        peer.send(ClientMessage::BuyItem {
+            item_index: sword.unique_id, count: 1,
+            panel_type: rustcrystal_common::protocol::ids::panel_type::BUY,
+        });
+        let mut saw_gained = false;
+        let mut saw_pearl_update = false;
+        for _ in 0..40 {
+            match peer.recv() {
+                ServerMessage::GainedItem(it) if it.name == "木剑" => saw_gained = true,
+                ServerMessage::UpdateIntelligentCreatureList { pearl_count } => {
+                    assert_eq!(pearl_count, 950, "木剑单价 50，应扣 50 珍珠");
+                    saw_pearl_update = true;
+                }
+                ServerMessage::LoseGold { .. } => panic!("珍珠商店不应下发 LoseGold"),
+                _ => {}
+            }
+            if saw_gained && saw_pearl_update { break; }
+        }
+        assert!(saw_gained && saw_pearl_update, "应收到珍珠余额更新与购买物品");
+        {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("advancedgoods").unwrap().characters.iter()
+                .find(|c| c.index == index).unwrap();
+            assert_eq!(character.pearl_count, 950);
+            assert_eq!(character.gold, 5000, "珍珠购买不得扣金币");
+        }
+
+        // 2) 出售 → 到期 ProcessGoods → 二手商品 @BUYUSED（BuySub）→ 购买后整条移除并刷新列表。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuySell".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcSell));
+        let sword_uid = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("advancedgoods").unwrap().characters.iter()
+                .find(|c| c.index == index).unwrap().inventory.iter().flatten()
+                .find(|it| it.item_index == sword.item_index)
+                .map(|it| it.unique_id).expect("木剑应在背包内")
+        };
+        peer.send(ClientMessage::SellItem { unique_id: sword_uid, count: 1 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::SellItem { .. })),
+            ServerMessage::SellItem { success: true, .. }));
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(guard.npc_buyback.values().any(|l| l.len() == 1), "出售应进入买回列表");
+            guard.time_ms += 61 * 60_000;
+            guard.next_goods_process_ms = 0;
+            crate::npc::process_goods_timers(&mut guard);
+            assert!(guard.npc_buyback.is_empty(), "到期买回应转入二手商品");
+            assert_eq!(guard.npc_used_goods.get(&npc_id).map(|l| l.len()), Some(1));
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuyUsed".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. }));
+        let used = match peer.recv_until(|m| matches!(m, ServerMessage::NpcGoods { .. })) {
+            ServerMessage::NpcGoods { items, panel_type, hide_added_stats, .. } => {
+                assert_eq!(panel_type, rustcrystal_common::protocol::ids::panel_type::BUY_SUB);
+                assert!(hide_added_stats, "GoodsHideAddedStats 默认 true");
+                items
+            }
+            other => panic!("@BUYUSED 应下发 BuySub 商品列表，收到 {other:?}"),
+        };
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].unique_id, sword_uid);
+        peer.send(ClientMessage::BuyItem {
+            item_index: sword_uid, count: 1,
+            panel_type: rustcrystal_common::protocol::ids::panel_type::BUY_SUB,
+        });
+        peer.recv_until(|m| matches!(m, ServerMessage::GainedItem(it) if it.unique_id == sword_uid));
+        let refreshed = match peer.recv_until(|m| matches!(m, ServerMessage::NpcGoods { .. })) {
+            ServerMessage::NpcGoods { items, panel_type, .. } => {
+                assert_eq!(panel_type, rustcrystal_common::protocol::ids::panel_type::BUY_SUB);
+                items
+            }
+            other => panic!("购买二手商品后应刷新 BuySub 列表，收到 {other:?}"),
+        };
+        assert!(refreshed.iter().all(|it| it.unique_id != sword_uid),
+            "二手商品购买后应移除整条记录，但保留原版普通商店 Goods");
+        assert!(!refreshed.is_empty(), "原版购买二手商品后刷新的是 Goods + 剩余 UsedGoods");
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.npc_used_goods.get(&npc_id).map(|l| l.is_empty()).unwrap_or(true));
+        }
+
+        // 3) Settings.GoodsOn=false 时不再记录买回、不补货。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.goods_config.on = false;
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuySell".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcSell));
+        peer.send(ClientMessage::SellItem { unique_id: sword_uid, count: 1 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::SellItem { .. })),
+            ServerMessage::SellItem { success: true, .. }));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.npc_buyback.is_empty(), "GoodsOn=false 时出售不进入买回列表");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_storage_page_and_store_take_back_use_real_database() {
+        use rustcrystal_common::scripts::{self, NpcPage, NpcSegment};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-storage-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 在真实 GameData.db 的 NPC info_id=5（商人_史密斯）脚本上注入 @Storage 页。
+            let script_name = guard.entities.npcs.get(&5).unwrap().script.clone();
+            let mut script = scripts::lookup(&guard.entities.scripts, &script_name)
+                .cloned().expect("真实 NPC 脚本应加载");
+            let key = scripts::normalize_key("@STORAGE");
+            script.pages.insert(key.clone(), NpcPage {
+                key,
+                segments: vec![NpcSegment {
+                    say: vec!["这里可以存放物品".into()],
+                    ..Default::default()
+                }],
+            });
+            Arc::make_mut(&mut guard.entities).scripts.insert(script_name, script);
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "storageuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "仓库测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 5)
+                .map(|(id, _)| *id).expect("起始地图应有商人_史密斯")
+        };
+
+        // 1) @STORAGE 下发 S.UserStorage(130) + S.NPCStorage(110)，仓储默认 80 格。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Storage".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. }));
+        let storage_items = match peer.recv_until(|m| matches!(m, ServerMessage::UserStorage { .. })) {
+            ServerMessage::UserStorage { items } => {
+                assert_eq!(items.len(), 80, "原版账号仓储基础格数为 80");
+                items
+            }
+            other => panic!("@STORAGE 应下发 UserStorage，收到 {other:?}"),
+        };
+        assert!(storage_items.iter().all(|it| it.is_none()));
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcStorage)),
+            ServerMessage::NpcStorage
+        ));
+
+        // 用真实 GameData.db 的木剑放进背包第 6 格，保持背包空槽下标不动。
+        let sword_index = {
+            let mut guard = state.lock().unwrap();
+            let (sword_index, max_dura) = guard.entities.items.values()
+                .find(|info| info.name == "木剑")
+                .map(|info| (info.id, info.durability as u16))
+                .expect("真实物品表应有木剑");
+            let character = guard.accounts.get_mut("storageuser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            assert!(character.inventory[6].is_none());
+            character.inventory[6] = Some(crate::state::CharacterItem {
+                unique_id: 777, item_index: sword_index,
+                current_dura: max_dura, max_dura,
+                ..Default::default()
+            });
+            sword_index
+        };
+
+        // 2) 存入：背包 6 -> 仓储 3，回包成功且背包空格不被压缩。
+        peer.send(ClientMessage::StoreItem { from: 6, to: 3 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::StoreItem { .. })),
+            ServerMessage::StoreItem { from: 6, to: 3, success: true }));
+        {
+            let guard = state.lock().unwrap();
+            let account = guard.accounts.get("storageuser").unwrap();
+            let character = account.characters.iter().find(|c| c.index == index).unwrap();
+            assert!(character.inventory[6].is_none(), "存入后原背包格应清空而非压缩");
+            assert_eq!(account.storage.len(), 80);
+            assert_eq!(account.storage[3].as_ref().map(|it| it.unique_id), Some(777));
+            assert_eq!(account.storage[3].as_ref().map(|it| it.item_index), Some(sword_index));
+        }
+
+        // 3) 非法仓储格（未扩展时 index 80）应被拒绝，物品不动。
+        peer.send(ClientMessage::StoreItem { from: 6, to: 80 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::StoreItem { .. })),
+            ServerMessage::StoreItem { from: 6, to: 80, success: false }));
+
+        // 4) 离开 @STORAGE 页后不得存取。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@MAIN".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. }));
+        peer.send(ClientMessage::TakeBackItem { from: 3, to: 6 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::TakeBackItem { .. })),
+            ServerMessage::TakeBackItem { from: 3, to: 6, success: false }));
+
+        // 5) 重新打开 @STORAGE 后取回：仓储 3 -> 背包 6。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Storage".into() });
+        peer.recv_until(|m| matches!(m, ServerMessage::NpcStorage));
+        peer.send(ClientMessage::TakeBackItem { from: 3, to: 6 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::TakeBackItem { .. })),
+            ServerMessage::TakeBackItem { from: 3, to: 6, success: true }));
+        {
+            let guard = state.lock().unwrap();
+            let account = guard.accounts.get("storageuser").unwrap();
+            let character = account.characters.iter().find(|c| c.index == index).unwrap();
+            assert!(account.storage[3].is_none());
+            assert_eq!(character.inventory[6].as_ref().map(|it| it.unique_id), Some(777));
+        }
+
+        // 6) 再次存入并重启：仓储内容应随账号存档持久化。
+        peer.send(ClientMessage::StoreItem { from: 6, to: 12 });
+        assert!(matches!(peer.recv_until(|m| matches!(m, ServerMessage::StoreItem { .. })),
+            ServerMessage::StoreItem { from: 6, to: 12, success: true }));
+        runtime.stop();
+        let reloaded = RuntimeState::new(&root, accounts.clone(), true);
+        assert_eq!(reloaded.accounts.get("storageuser").unwrap()
+            .storage[12].as_ref().map(|it| it.unique_id), Some(777));
+        let _ = std::fs::remove_file(&accounts);
+    }

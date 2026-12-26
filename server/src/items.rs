@@ -951,6 +951,9 @@ mod tests {
             active_reincarnation: false,
             reincarnation_target: None,
             reincarnation_expire_time_ms: 0,
+            current_poison: 0,
+            last_access: 0,
+            pearl_count: 0,
         }
     }
 

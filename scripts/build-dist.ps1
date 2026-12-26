@@ -18,7 +18,7 @@ Set-Location $workspace
 # 在 Stop 模式下会误中断；构建期间临时降级，仍用 $LASTEXITCODE 判定真正的失败。
 $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& cargo build --release -p rustcrystal-server -p rustcrystal-client 2>&1 | ForEach-Object { Write-Host $_ }
+& cargo build --release -p rustcrystal-server -p rustcrystal-client -p rustcrystal-microgateway 2>&1 | ForEach-Object { Write-Host $_ }
 $buildExit = $LASTEXITCODE
 $ErrorActionPreference = $previousPreference
 if ($buildExit -ne 0) {
@@ -28,6 +28,7 @@ if ($buildExit -ne 0) {
 $dist = Join-Path $workspace "dist"
 $clientDir = Join-Path $dist "client"
 $serverDir = Join-Path $dist "server"
+$gatewayDir = Join-Path $dist "microgateway"
 $folders = @(
     $clientDir,
     (Join-Path $clientDir "Data"),
@@ -35,6 +36,7 @@ $folders = @(
     (Join-Path $clientDir "Map"),
     (Join-Path $clientDir "Sound"),
     $serverDir,
+    $gatewayDir,
     (Join-Path $serverDir "Configs"),
     (Join-Path $serverDir "Envir"),
     (Join-Path $serverDir "Maps")
@@ -45,6 +47,9 @@ foreach ($folder in $folders) {
 
 Copy-Item (Join-Path $workspace "target\release\rustcrystal-client.exe") (Join-Path $clientDir "rustcrystal-client.exe") -Force
 Copy-Item (Join-Path $workspace "target\release\rustcrystal-server.exe") (Join-Path $serverDir "rustcrystal-server.exe") -Force
+Copy-Item (Join-Path $workspace "target\release\microgateway.exe") (Join-Path $gatewayDir "microgateway.exe") -Force
+Copy-Item (Join-Path $workspace "microgateway\MicroGateway.ini") (Join-Path $gatewayDir "MicroGateway.ini") -Force
+Copy-Item (Join-Path $workspace "microgateway\README.md") (Join-Path $gatewayDir "README.md") -Force
 Copy-Item (Join-Path $workspace "client\native\SDL3.dll") (Join-Path $clientDir "SDL3.dll") -Force
 
 $srcData = Join-Path $CrystalRoot "Data"
@@ -202,3 +207,4 @@ if (Test-Path $font) {
 Write-Host ""
 Write-Host "Client package: $clientDir"
 Write-Host "Server package: $serverDir"
+Write-Host "MicroGateway package: $gatewayDir (use --root to point at ClientData, or edit ResourceRoot in MicroGateway.ini)"

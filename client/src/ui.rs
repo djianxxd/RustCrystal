@@ -104,6 +104,17 @@ pub(crate) fn inventory_page_slot(page: usize, idx: usize) -> usize {
     if page == 0 { 6 + idx } else { 46 + idx }
 }
 
+/// 仓储面板（原版 `StorageDialog` Prguse/586，位于 (0,0)）：基础 80 格，10 列 x 8 行。
+const STORAGE_GRID_SLOTS: usize = 80;
+const STORAGE_W: i32 = 386;
+const STORAGE_H: i32 = 340;
+
+pub(crate) fn storage_cell_pos(slot: usize) -> (i32, i32) {
+    let col = (slot % 10) as i32;
+    let row = (slot / 10) as i32;
+    (10 + col * 37, 60 + row * 34)
+}
+
 /// 聊天框档位 0/1/2 对应的行数（原版 4 / 7 / 11）。
 pub(crate) fn chat_line_count(size: usize) -> usize {
     match size {
@@ -246,7 +257,7 @@ impl App {
         }
     }
 
-    fn draw_centered(&mut self, canvas: &mut Canvas<Window>, text: &str,
+    pub(crate) fn draw_centered(&mut self, canvas: &mut Canvas<Window>, text: &str,
                      x: i32, y: i32, w: i32, h: i32, size: u16, color: Color) {
         if text.is_empty() { return; }
         if let Some((tex, tw, th)) = self.gfx.text(text, size, color) {
@@ -585,7 +596,7 @@ impl App {
 
     fn draw_belt(&mut self, canvas: &mut Canvas<Window>) {
         let items: Vec<Option<UserItemView>> = (0..6)
-            .map(|i| self.game.inventory.get(i).cloned())
+            .map(|i| self.inventory_item(i).cloned())
             .collect();
         if self.belt_flipped {
             self.draw_image(canvas, "Prguse", 1944, 0, 200, false);
@@ -1023,8 +1034,13 @@ impl App {
         if self.game_inventory_page == 1 { 1 } else { 0 }
     }
 
+    /// 原版 `NPCDialog.Show`：NPC / 仓储打开时背包贴在对话框右侧 (Size.Width + 5, 0)。
+    pub(crate) fn inventory_origin(&self) -> (i32, i32) {
+        if self.game.npc_dialog.is_some() || self.game.storage_open { (445, 0) } else { (0, 0) }
+    }
+
     fn draw_inventory_dialog(&mut self, canvas: &mut Canvas<Window>) {
-        let (bx, by) = (0, 0);
+        let (bx, by) = self.inventory_origin();
         self.draw_image(canvas, "Title", 196, bx, by, false);
         let page = self.inventory_page();
 
@@ -1067,9 +1083,29 @@ impl App {
             let y = (i / 8) as i32;
             let (cx, cy) = inventory_cell_pos(x, y);
             let slot = inventory_page_slot(page, i);
-            let item = self.game.inventory.get(slot).cloned();
+            let item = self.inventory_item(slot).cloned();
             let selected = item.as_ref().map(|it| self.game.selected_item == Some(it.unique_id)).unwrap_or(false);
             self.draw_item_cell(canvas, bx + cx, by + cy, item, selected);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 账号仓储（原版 `StorageDialog` Prguse/586，80 格）
+    // -----------------------------------------------------------------------
+
+    fn draw_storage_dialog(&mut self, canvas: &mut Canvas<Window>) {
+        self.ui_fill(canvas, 0, 0, STORAGE_W, STORAGE_H, Color::RGBA(28, 30, 36, 245));
+        self.ui_stroke(canvas, 0, 0, STORAGE_W, STORAGE_H, Color::RGB(120, 110, 85));
+        self.draw_image(canvas, "Prguse", 586, 0, 0, false);
+        self.draw_centered(canvas, "仓 库", 0, 8, STORAGE_W, 22, 13, Color::RGB(255, 220, 130));
+        self.draw_ui_button(canvas, "Prguse2", 360, 361, 362, STORAGE_W - 23, 3, 21, 21);
+        let selected = self.game.storage_selected;
+        for slot in 0..STORAGE_GRID_SLOTS.min(self.game.storage.len()) {
+            let (cx, cy) = storage_cell_pos(slot);
+            let item = self.game.storage[slot].clone();
+            let is_selected = selected == Some(slot) && item.unique_id != 0;
+            let item = if item.unique_id == 0 { None } else { Some(item) };
+            self.draw_item_cell(canvas, cx, cy, item, is_selected);
         }
     }
 
@@ -1329,6 +1365,13 @@ impl App {
     /// 按服务端下发的物品定义拼出提示文本（名字 + 真实攻防魔道属性 + 穿戴需求）。
     /// 定义尚未下发（item_data 为空）时回退到实体包自带的名字，保证登录初期也有提示。
     pub(crate) fn item_tooltip_text(&self, item: &UserItemView) -> String {
+        self.item_tooltip_text_with(item, false)
+    }
+
+    /// `hide_added` 对应原版 `CreateItemLabel(..., hideAdded: GameScene.HideAddedStoreStats)`：
+    /// 商店下发 `HideAddedStats=true` 时不显示物品的附加/升级属性，基础定义属性照常显示。
+    /// 当前 `UserItemView` 尚无 AddedStats 字段，因此只保留分层接口与测试覆盖。
+    pub(crate) fn item_tooltip_text_with(&self, item: &UserItemView, hide_added: bool) -> String {
         let mut lines = vec![item.name.clone()];
         if let Some(def) = self.game.item_data.get(&item.item_index) {
             let mut attrs: Vec<String> = Vec::new();
@@ -1354,6 +1397,8 @@ impl App {
             if !attrs.is_empty() {
                 lines.push(attrs.join("  "));
             }
+            // 附加属性（强化/锻造加成）在 hide_added 时隐藏；当前 UserItemView 无此数据。
+            let _ = hide_added;
             if def.required_level > 0 {
                 lines.push(format!("需要等级 {}", def.required_level));
             }
@@ -1368,6 +1413,38 @@ impl App {
     }
 
     fn item_tooltip_at(&self, ix: i32, iy: i32) -> Option<String> {
+        if self.game.storage_open && in_rect(ix, iy, 0, 0, STORAGE_W, STORAGE_H) {
+            for slot in 0..STORAGE_GRID_SLOTS.min(self.game.storage.len()) {
+                let (cx, cy) = storage_cell_pos(slot);
+                if in_rect(ix, iy, cx, cy, 36, 32) {
+                    let item = &self.game.storage[slot];
+                    if item.unique_id != 0 {
+                        return Some(self.item_tooltip_text(item));
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(dialog) = &self.game.npc_dialog {
+            let (_, _, _, total_height) = npc_big_button_layout(&dialog.lines);
+            if dialog.goods_open && in_rect(ix, iy, 0, total_height, 244, 334) {
+                let gy = iy - total_height;
+                let (list, start) = if dialog.sub_open {
+                    (&dialog.sub_goods, dialog.sub_start)
+                } else {
+                    (&dialog.display_goods, dialog.goods_start)
+                };
+                for row in 0..8usize {
+                    if in_rect(ix, gy, 10, 34 + row as i32 * 33, 205, 32) {
+                        if let Some(&goods_index) = list.get(start + row) {
+                            if let Some(item) = dialog.goods.get(goods_index) {
+                                return Some(self.item_tooltip_text_with(item, dialog.hide_added_stats));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.show_character && self.char_page == 0 {
             for slot in 0..14usize {
                 let (sx, sy) = EQUIP_SLOTS[slot];
@@ -1379,11 +1456,12 @@ impl App {
             }
         }
         if self.show_bag {
+            let (bx, by) = self.inventory_origin();
             let page = self.inventory_page();
             for i in 0..40usize {
                 let (cx, cy) = inventory_cell_pos((i % 8) as i32, (i / 8) as i32);
-                if in_rect(ix, iy, cx, cy, 36, 32) {
-                    if let Some(it) = self.game.inventory.get(inventory_page_slot(page, i)) {
+                if in_rect(ix, iy, bx + cx, by + cy, 36, 32) {
+                    if let Some(it) = self.inventory_item(inventory_page_slot(page, i)) {
                         return Some(self.item_tooltip_text(it));
                     }
                 }
@@ -1393,7 +1471,7 @@ impl App {
             for i in 0..6usize {
                 let (cx, cy) = self.belt_cell_origin(i);
                 if in_rect(ix, iy, cx, cy, 32, 32) {
-                    if let Some(it) = self.game.inventory.get(i) {
+                    if let Some(it) = self.inventory_item(i) {
                         return Some(self.item_tooltip_text(it));
                     }
                 }
@@ -1422,6 +1500,62 @@ impl App {
         for (i, line) in lines.iter().enumerate() {
             let colour = if i == 0 { Color::RGB(255, 235, 150) } else { Color::WHITE };
             self.draw_text(canvas, line, x + 5, y + 2 + i as i32 * line_h, 12, colour);
+        }
+    }
+
+    /// 鼠标是否悬停在 NPC 对话的 `[MONSTER/NPC/ITEM]` 富链接上。
+    /// 返回 `(anchor_x, anchor_y, 多行提示文本, 可选图标库与帧)`。
+    pub(crate) fn npc_link_tooltip_at(
+        &mut self, ix: i32, iy: i32,
+    ) -> Option<(i32, i32, String, Option<(String, u16)>)> {
+        let dialog = self.game.npc_dialog.clone()?;
+        let tokens = self.npc_layout_tokens(&dialog.lines, dialog.scroll);
+        let token = tokens.iter().find(|t| t.link.is_some()
+            && Rect::new(t.x, t.y, t.w.max(1) as u32, 18).contains((ix, iy)))?;
+        let link = token.link.as_ref()?;
+        let (title, lines, image) = self.npc_link_tooltip(link);
+        let mut text = title;
+        for line in lines {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        Some((token.x + 20, token.y + 20, text, image))
+    }
+
+    /// 原版 `NPCDialog.ShowTooltip`：棕底金边面板，图标在左上，标题黄、属性白。
+    fn draw_npc_link_tooltip(
+        &mut self, canvas: &mut Canvas<Window>, ax: i32, ay: i32,
+        text: &str, image: Option<(String, u16)>,
+    ) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let line_h = 14i32;
+        let (img_w, img_h) = image.as_ref()
+            .map(|(lib, idx)| self.gfx.true_size(lib, *idx as usize))
+            .unwrap_or((0, 0));
+        let text_x = ax + 10 + if img_w > 0 { img_w + 10 } else { 0 };
+        let mut text_w = 0i32;
+        for line in &lines {
+            let (tw, _) = self.text_metrics(line, 11, Color::WHITE);
+            text_w = text_w.max(tw);
+        }
+        let w = (text_x - ax).max(10) + text_w + 10;
+        let h = (line_h * lines.len() as i32 + 10).max(img_h + 20);
+        let (mut x, mut y) = (ax, ay);
+        if x + w > W - 2 { x = W - w - 2; }
+        if y + h > H - 2 { y = H - h - 2; }
+        if x < 2 { x = 2; }
+        if y < 2 { y = 2; }
+        self.ui_fill(canvas, x, y, w, h, Color::RGBA(80, 60, 40, 240));
+        self.ui_stroke(canvas, x, y, w, h, Color::RGB(120, 100, 80));
+        if let Some((lib, idx)) = image {
+            if img_w > 0 && img_h > 0 {
+                self.draw_image(canvas, &lib, idx as usize, x + 10, y + 10, false);
+            }
+        }
+        let tx = x + 10 + if img_w > 0 { img_w + 10 } else { 0 };
+        for (i, line) in lines.iter().enumerate() {
+            let colour = if i == 0 { Color::RGB(255, 235, 80) } else { Color::WHITE };
+            self.draw_text(canvas, line, tx, y + 5 + i as i32 * line_h, 11, colour);
         }
     }
 
@@ -1469,7 +1603,14 @@ impl App {
             self.draw_npc_dialog(canvas, &dialog);
         }
         self.draw_panel_layer(canvas);
-        if let Some(name) = self.item_tooltip_at(self.mouse.0 as i32, self.mouse.1 as i32) {
+        if self.game.storage_open {
+            self.draw_storage_dialog(canvas);
+        }
+        if let Some((ax, ay, text, image)) = self.npc_link_tooltip_at(
+            self.mouse.0 as i32, self.mouse.1 as i32,
+        ) {
+            self.draw_npc_link_tooltip(canvas, ax, ay, &text, image);
+        } else if let Some(name) = self.item_tooltip_at(self.mouse.0 as i32, self.mouse.1 as i32) {
             self.draw_tooltip(canvas, &name);
         }
     }
@@ -1481,6 +1622,9 @@ impl App {
     /// 光标是否落在当前打开的任何界面控件上（含技能栏、面板、聊天框、小地图、主界面栏）。
     /// 用于按住鼠标移动时判断“鼠标在界面还是地图上”，与原版 `MouseControl` 语义一致。
     pub(crate) fn mouse_over_ui(&self, ix: i32, iy: i32) -> bool {
+        if self.game.storage_open && in_rect(ix, iy, 0, 0, STORAGE_W, STORAGE_H) {
+            return true;
+        }
         if self.panel_mouse_over(ix, iy) { return true; }
         if self.show_option {
             let (ox, oy) = option_origin();
@@ -1516,7 +1660,10 @@ impl App {
         // 两栏技能栏（固定在左上角 0..432 × 0..28），可在设置中关闭。
         if self.skill_bar && in_rect(ix, iy, 0, 0, 432, 28) { return true; }
         if self.show_character && in_rect(ix, iy, CHAR_X, CHAR_Y, 264, 378) { return true; }
-        if self.show_bag && in_rect(ix, iy, 0, 0, 316, 236) { return true; }
+        if self.show_bag {
+            let (bx, by) = self.inventory_origin();
+            if in_rect(ix, iy, bx, by, 316, 236) { return true; }
+        }
         if self.show_belt {
             let over_belt = if self.belt_flipped {
                 in_rect(ix, iy, 0, 200, 40, 241)
@@ -1532,7 +1679,7 @@ impl App {
     /// 返回 `true` 表示本次按下被界面或世界交互实体消费（松开前不触发按住移动）。
     pub(crate) fn game_click_btn(&mut self, x: f32, y: f32, button: u8, double: bool) -> bool {
         let (ix, iy) = (x as i32, y as i32);
-        if self.game.npc_dialog.is_some() || self.mouse_over_ui(ix, iy) {
+        if self.game.npc_dialog.is_some() || self.game.storage_open || self.mouse_over_ui(ix, iy) {
             self.game_click_btn_inner(x, y, button, double);
             return true;
         }
@@ -1540,6 +1687,48 @@ impl App {
             self.game.selected_item = None;
         }
         self.world_click(ix, iy)
+    }
+
+    /// 仓储面板点击：先选背包物品再点仓储空格存入，先选仓储物品再点背包空格取回。
+    /// 返回 `true` 表示点击落在仓储面板内并被消费。
+    fn storage_click(&mut self, ix: i32, iy: i32, left: bool, right: bool) -> bool {
+        if in_rect(ix, iy, STORAGE_W - 23, 3, 21, 21) && left {
+            self.game.storage_open = false;
+            self.game.storage_selected = None;
+            return true;
+        }
+        if !in_rect(ix, iy, 0, 0, STORAGE_W, STORAGE_H) {
+            return false;
+        }
+        for slot in 0..STORAGE_GRID_SLOTS.min(self.game.storage.len()) {
+            let (cx, cy) = storage_cell_pos(slot);
+            if !in_rect(ix, iy, cx, cy, 36, 32) {
+                continue;
+            }
+            let has_item = self.game.storage[slot].unique_id != 0;
+            if right {
+                self.game.storage_selected = None;
+            } else if left && !has_item {
+                let bag_from = self.game.selected_item.and_then(|uid| {
+                    self.game.inventory.iter().position(|it| it.unique_id == uid)
+                });
+                if let Some(from) = bag_from {
+                    self.send(ClientMessage::StoreItem {
+                        from: from as i32, to: slot as i32,
+                    });
+                }
+                self.game.storage_selected = None;
+            } else if left && has_item {
+                self.game.storage_selected = if self.game.storage_selected == Some(slot) {
+                    None
+                } else {
+                    Some(slot)
+                };
+                self.game.selected_item = None;
+            }
+            return true;
+        }
+        true
     }
 
     fn game_click_btn_inner(&mut self, x: f32, y: f32, button: u8, double: bool) {
@@ -1550,23 +1739,13 @@ impl App {
         // -1. 大地图 / 帮助 / 社交面板与通用输入框（最上层）。
         if self.panel_click(ix, iy, left, right) { return; }
 
-        // 0. NPC 对话窗口（保留旧实现）
-        if let Some(dialog) = self.game.npc_dialog.clone() {
-            if in_rect(ix, iy, 460, 392, 100, 28) {
-                self.game.npc_dialog = None;
-                return;
-            }
-            let mut iy_line = 122;
-            for line in &dialog.lines {
-                for part in parse_dialog_parts(line) {
-                    if part.key.is_some() && iy_line <= iy && iy <= iy_line + 20 && ix >= 272 && ix <= 748 {
-                        self.game.last_npc_object_id = Some(dialog.object_id);
-                        self.send(ClientMessage::CallNpc { object_id: dialog.object_id, key: part.key.unwrap() });
-                        return;
-                    }
-                    iy_line += 22;
-                }
-            }
+        // -0.5 账号仓储面板（原版 StorageDialog）。
+        if self.game.storage_open && self.storage_click(ix, iy, left, right) {
+            return;
+        }
+
+        // 0. NPC 对话框 / 商品 / 出售修理面板（原版 NPCDialog / NPCGoodsDialog / NPCDropDialog）。
+        if self.game.npc_dialog.is_some() && self.npc_click(ix, iy, double, left) {
             return;
         }
 
@@ -1837,7 +2016,7 @@ impl App {
 
         // 3. 背包
         if self.show_bag {
-            let (bx, by) = (0, 0);
+            let (bx, by) = self.inventory_origin();
             if in_rect(ix, iy, bx, by, 316, 236) {
                 if in_rect(ix, iy, bx + 289, by + 3, 21, 21) {
                     self.show_bag = false;
@@ -1869,9 +2048,26 @@ impl App {
                 for i in 0..40usize {
                     let (cx, cy) = inventory_cell_pos((i % 8) as i32, (i / 8) as i32);
                     if in_rect(ix, iy, bx + cx, by + cy, 36, 32) {
-                        let item = self.game.inventory.get(inventory_page_slot(page, i)).cloned();
+                        let slot = inventory_page_slot(page, i);
+                        let item = self.inventory_item(slot).cloned();
+                        if self.game.storage_open && left {
+                            if let Some(from) = self.game.storage_selected {
+                                if item.is_none() {
+                                    self.send(ClientMessage::TakeBackItem {
+                                        from: from as i32, to: slot as i32,
+                                    });
+                                    self.game.storage_selected = None;
+                                    return;
+                                }
+                            }
+                            if item.is_some() {
+                                self.game.storage_selected = None;
+                            }
+                        }
                         if let Some(item) = item {
-                            if right && self.game.trade_active && !double {
+                            if self.game.npc_dialog.as_ref().map(|d| d.drop_open).unwrap_or(false) {
+                                self.npc_drop_pick(item.unique_id);
+                            } else if right && self.game.trade_active && !double {
                                 if let Some(to) = self.game.first_free_trade_slot() {
                                     if let Some(from) = self.game.inventory.iter()
                                         .position(|v| v.unique_id == item.unique_id)
@@ -1928,9 +2124,11 @@ impl App {
                 for i in 0..6usize {
                     let (cx, cy) = self.belt_cell_origin(i);
                     if in_rect(ix, iy, cx, cy, 32, 32) {
-                        let item = self.game.inventory.get(i).cloned();
+                        let item = self.inventory_item(i).cloned();
                         if let Some(item) = item {
-                            if right || double {
+                            if self.game.npc_dialog.as_ref().map(|d| d.drop_open).unwrap_or(false) {
+                                self.npc_drop_pick(item.unique_id);
+                            } else if right || double {
                                 self.use_or_equip_item(&item);
                             } else if left {
                                 self.game.selected_item = if self.game.selected_item == Some(item.unique_id) {
@@ -2826,7 +3024,7 @@ impl App {
     // -----------------------------------------------------------------------
     // 通用输入框 / 消息框
     // -----------------------------------------------------------------------
-    fn draw_input_box(&mut self, canvas: &mut Canvas<Window>, state: &InputBoxState) {
+    pub(crate) fn draw_input_box(&mut self, canvas: &mut Canvas<Window>, state: &InputBoxState) {
         let (dx, dy) = input_origin();
         self.draw_image(canvas, "Prguse", 660, dx, dy, false);
         self.draw_left_vcenter(canvas, &state.title, dx + 25, dy + 25, 235, 40, 10, Color::WHITE);
@@ -2837,12 +3035,17 @@ impl App {
         self.draw_ui_button(canvas, "Title", 203, 204, 205, dx + 160, dy + 123, 76, 25);
     }
 
-    fn draw_message_box(&mut self, canvas: &mut Canvas<Window>, state: &ConfirmState) {
+    pub(crate) fn draw_message_box(&mut self, canvas: &mut Canvas<Window>, state: &ConfirmState) {
         let (dx, dy) = message_origin();
         self.draw_image(canvas, "Prguse", 360, dx, dy, false);
         self.draw_left_vcenter(canvas, &state.text, dx + 35, dy + 35, 390, 110, 10, Color::WHITE);
-        self.draw_ui_button(canvas, "Title", 206, 207, 208, dx + 260, dy + 157, 76, 25);
-        self.draw_ui_button(canvas, "Title", 210, 211, 212, dx + 360, dy + 157, 76, 25);
+        if matches!(state.action, ConfirmAction::Notice) {
+            // 原版 MirMessageBoxButtons.OK：单按钮，位置 (360,157)。
+            self.draw_ui_button(canvas, "Title", 200, 201, 202, dx + 360, dy + 157, 76, 25);
+        } else {
+            self.draw_ui_button(canvas, "Title", 206, 207, 208, dx + 260, dy + 157, 76, 25);
+            self.draw_ui_button(canvas, "Title", 210, 211, 212, dx + 360, dy + 157, 76, 25);
+        }
     }
 
     /// 邮件列表（原版 `MailListDialog`，`Title/670` 312x444，右上偏左 150px）。
@@ -3060,16 +3263,36 @@ impl App {
     // 面板点击（最上层优先）
     // -----------------------------------------------------------------------
     pub(crate) fn panel_click(&mut self, ix: i32, iy: i32, left: bool, right: bool) -> bool {
+        // 0. 购买数量框（原版 MirAmountBox）：模态，优先于 NPC / 背包。
+        if self.amount_box.is_some() {
+            let (dx, dy) = ((W - 204) / 2, (H - 109) / 2);
+            if left {
+                if in_rect(ix, iy, dx + 23, dy + 76, 76, 25) {
+                    self.confirm_amount_box();
+                } else if in_rect(ix, iy, dx + 110, dy + 76, 76, 25)
+                    || in_rect(ix, iy, dx + 180, dy + 3, 24, 21)
+                {
+                    self.amount_box = None;
+                    self.focus = InputFocus::None;
+                } else if in_rect(ix, iy, dx + 58, dy + 43, 132, 19) {
+                    self.focus = InputFocus::Amount;
+                }
+            }
+            return true;
+        }
         // 1. 确认框 / 输入框为模态层，优先吞掉所有点击。
         if let Some(state) = self.confirm_box.clone() {
             let (dx, dy) = message_origin();
-            let _ = state;
-            if in_rect(ix, iy, dx + 260, dy + 157, 76, 25) {
+            if matches!(state.action, ConfirmAction::Notice) {
+                if in_rect(ix, iy, dx + 360, dy + 157, 76, 25) {
+                    self.confirm_message_box(true);
+                }
+            } else if in_rect(ix, iy, dx + 260, dy + 157, 76, 25) {
                 self.confirm_message_box(true);
             } else if in_rect(ix, iy, dx + 360, dy + 157, 76, 25) {
                 self.confirm_message_box(false);
             }
-            return in_rect(ix, iy, dx, dy, MESSAGE_W, MESSAGE_H);
+            return true;
         }
         if self.input_box.is_some() {
             let (dx, dy) = input_origin();
@@ -3081,7 +3304,7 @@ impl App {
             } else if in_rect(ix, iy, dx + 23, dy + 86, 240, 19) {
                 self.focus = InputFocus::InputBox;
             }
-            return in_rect(ix, iy, dx, dy, INPUT_W, INPUT_H);
+            return true;
         }
         // 1.5 邮件撰写/读信窗口与邮件列表在所有面板之上（绘制逆序）。
         let (lx, ly) = mail_letter_origin();
@@ -4394,7 +4617,7 @@ mod tests {
         app.game_click_btn((dx + cx + 5) as f32, (dy + cy + 5) as f32, 0, false);
         app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 0, to: 3, success: true }));
         assert_eq!(app.game.trade_item(3).map(|i| i.unique_id), Some(11));
-        assert!(app.game.inventory.is_empty());
+        assert_eq!(app.game.inventory[0].unique_id, 0, "移入交易栏后原背包槽保留为空位");
         // 确认按钮切换锁定状态。
         app.game_click_btn((dx + 135 + 5) as f32, (dy + 120 + 5) as f32, 0, false);
         assert!(app.game.trade_locked);

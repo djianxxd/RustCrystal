@@ -10,7 +10,8 @@
 use crate::net::{push_log, send, SharedLog, SharedState};
 use rustcrystal_common::data::MapInfoEntry;
 use rustcrystal_common::protocol::{
-    game_data_kind, GameData, ItemDataView, MonsterDataView, ServerMessage, SpawnPointView,
+    game_data_kind, GameData, ItemDataView, MonsterDataView, NpcDataView, ServerMessage,
+    SpawnPointView,
 };
 use std::sync::Arc;
 
@@ -41,13 +42,15 @@ pub fn handle_request(
     maps: &Arc<Vec<MapInfoEntry>>,
 ) {
     // 快照数据：持锁把定义拷贝出来后分批发送，避免长时间占用主状态锁。
-    let (monsters, items) = {
+    let (monsters, items, npcs) = {
         let guard = state.lock().unwrap();
         let monsters: Vec<MonsterDataView> = guard.entities.monsters.values()
             .map(|m| MonsterDataView {
                 id: m.id, name: m.name.clone(), image: m.image, ai: m.ai, effect: m.effect,
                 level: m.level, view: m.view, exp: m.exp, max_hp: m.max_hp,
                 attack_speed: m.attack_speed, move_speed: m.move_speed,
+                min_ac: m.min_ac, max_ac: m.max_ac, min_mac: m.min_mac, max_mac: m.max_mac,
+                min_dc: m.min_dc, max_dc: m.max_dc,
             })
             .collect();
         let items: Vec<ItemDataView> = guard.entities.items.values()
@@ -62,19 +65,26 @@ pub fn handle_request(
                 min_sc: i.min_sc, max_sc: i.max_sc,
             })
             .collect();
-        (monsters, items)
+        let npcs: Vec<NpcDataView> = guard.entities.npcs.values()
+            .map(|n| NpcDataView {
+                id: n.id, name: n.name.clone(), image: n.image,
+                map_index: n.map_index, map_file: n.map_file.clone(), x: n.x, y: n.y,
+            })
+            .collect();
+        (monsters, items, npcs)
     };
     let spawns = spawns_for_map(maps, map_file);
 
-    let (monster_count, item_count) = (monsters.len(), items.len());
+    let (monster_count, item_count, npc_count) = (monsters.len(), items.len(), npcs.len());
     let spawn_count = spawns.len();
 
     send_monster_batches(monsters, session_id, state);
     send_item_batches(items, session_id, state);
     send_spawn_batches(spawns, session_id, state);
+    send(state, session_id, ServerMessage::NpcInfoList { npcs });
 
     push_log(logs, format!(
-        "[数据库] #{session_id} 下发服务端读取的数据：怪物 {monster_count} / 物品 {item_count} / 地图 {map_file} 刷怪点 {spawn_count}"
+        "[数据库] #{session_id} 下发服务端读取的数据：怪物 {monster_count} / 物品 {item_count} / NPC {npc_count} / 地图 {map_file} 刷怪点 {spawn_count}"
     ));
 }
 
@@ -155,7 +165,7 @@ mod tests {
             guard.sessions.insert(id, Session {
                 id, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
                 account: None, char_index: None, object_id: 1,
-                npc_object_id: None, npc_page: String::new(), allow_group: true,
+                npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
                 group_invite: None, marriage_invite: None, divorce_invite: None,
                 mentor_invite: None, world_map_setup_sent: false,
                 next_teleport_at: None, next_attack_at: None,
@@ -178,6 +188,7 @@ mod tests {
         // 数据库真实数量作为期望基准。
         let expect_monsters = state.lock().unwrap().entities.monsters.len();
         let expect_items = state.lock().unwrap().entities.items.len();
+        let expect_npcs = state.lock().unwrap().entities.npcs.len();
         assert!(expect_monsters > 100 && expect_items > 100, "GameData.db 应读到大量怪物/物品");
 
         handle_request("0", session_id, &state, &logs, &maps);
@@ -186,6 +197,7 @@ mod tests {
         let mut monster_total = 0usize;
         let mut item_total = 0usize;
         let mut spawn_total = 0usize;
+        let mut npc_total = 0usize;
         let mut saw_name = false;
         while let Ok(bytes) = rx.try_recv() {
             let frames = rustcrystal_common::protocol::take_frames(&mut bytes.clone()).unwrap();
@@ -209,12 +221,14 @@ mod tests {
                             _ => {}
                         }
                     }
-                    other => panic!("期望 GameData 包，收到 {other:?}"),
+                    ServerMessage::NpcInfoList { npcs } => npc_total += npcs.len(),
+                    other => panic!("期望 GameData/NpcInfoList 包，收到 {other:?}"),
                 }
             }
         }
         assert_eq!(monster_total, expect_monsters, "怪物定义应完整下发");
         assert_eq!(item_total, expect_items, "物品定义应完整下发");
+        assert_eq!(npc_total, expect_npcs, "NPC 定义表应完整下发");
         assert!(saw_name, "怪物定义应带数据库里的名字");
         assert!(spawn_total > 0, "比奇省应有 RESPAWN 刷怪点下发");
 

@@ -7,11 +7,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1380.0, 860.0])
             .with_min_inner_size([1024.0, 660.0])
-            .with_title("Legend of Mir 资源库编辑器 · Rust"),
+            .with_title("Legend of Mir 资源库编辑器"),
         ..Default::default()
     };
     eframe::run_native(
-        "Legend of Mir 资源库编辑器 · Rust",
+        "Legend of Mir 资源库编辑器",
         options,
         Box::new(move |cc| {
             Ok(Box::new(rustcrystal_tools::library::EditorApp::new(

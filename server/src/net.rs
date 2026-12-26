@@ -12,10 +12,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type SharedState = Arc<Mutex<RuntimeState>>;
 pub type SharedLog = Arc<Mutex<Vec<String>>>;
+
+fn dotnet_now_ticks() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| 621_355_968_000_000_000i64
+            + d.as_secs() as i64 * 10_000_000
+            + d.subsec_nanos() as i64 / 100)
+        .unwrap_or(0)
+}
 
 pub fn push_log(logs: &SharedLog, message: impl Into<String>) {
     let mut guard = logs.lock().unwrap();
@@ -243,7 +251,7 @@ fn serve_client(
             char_index: None,
             object_id,
             npc_object_id: None,
-            npc_page: String::new(),
+            npc_page: String::new(), npc_input_str: None,
             allow_group: true,
             group_invite: None,
             marriage_invite: None,
@@ -325,6 +333,17 @@ fn serve_client(
         }
         crate::trade::on_disconnect(&mut guard, session_id);
         crate::social::on_disconnect(&mut guard, session_id);
+        if let Some((account, index)) = guard.sessions.get(&session_id)
+            .filter(|s| s.stage == Stage::Game)
+            .and_then(|s| s.account.clone().map(|a| (a, s.char_index)))
+        {
+            if let Some(character) = guard.accounts.get_mut(&account)
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+            {
+                character.last_access = dotnet_now_ticks();
+            }
+        }
+        guard.npc_buyback.retain(|(_, sid), _| *sid != session_id);
         guard.sessions.remove(&session_id);
         guard.save();
     }
@@ -366,22 +385,54 @@ fn handle(
                 let mut guard = state.lock().unwrap();
                 let stage_ok = guard.sessions.get(&session_id)
                     .map(|s| s.stage == Stage::Login).unwrap_or(false);
-                if !stage_ok || !valid_name(&account) || password.is_empty()
-                    || guard.accounts.contains_key(&account)
-                {
+                if !stage_ok || !valid_account_id(&account) {
                     1
+                } else if !valid_password(&password) {
+                    2
+                } else if guard.accounts.contains_key(&account) {
+                    7
                 } else {
                     guard.accounts.insert(account.clone(), crate::state::Account {
                         password_hash: hash_password(&password),
-                        characters: Vec::new(),
-                        friends: Vec::new(),
-                        mails: Vec::new(),
+                        ..Default::default()
                     });
                     guard.save();
                     8
                 }
             };
             send(state, session_id, ServerMessage::NewAccount { result });
+        }
+        ClientMessage::ChangePassword { account, current_password, new_password } => {
+            let (result, changed) = {
+                let mut guard = state.lock().unwrap();
+                let stage_ok = guard.sessions.get(&session_id)
+                    .map(|s| s.stage == Stage::Login).unwrap_or(false);
+                let mut changed = false;
+                let result = if !stage_ok || !valid_account_id(&account) {
+                    1
+                } else if !valid_password(&current_password) {
+                    2
+                } else if !valid_password(&new_password) {
+                    3
+                } else if let Some(account_data) = guard.accounts.get_mut(&account) {
+                    if account_data.password_hash != hash_password(&current_password) {
+                        5
+                    } else {
+                        account_data.password_hash = hash_password(&new_password);
+                        changed = true;
+                        6
+                    }
+                } else {
+                    4
+                };
+                (result, changed)
+            };
+            if changed {
+                if let Ok(guard) = state.lock() {
+                    guard.save();
+                }
+            }
+            send(state, session_id, ServerMessage::ChangePassword { result });
         }
         ClientMessage::Login { account, password, nonce: sent_nonce } => {
             // 一个连接只能从 Login 阶段登录一次；进入选人/游戏后不得靠重发 Login
@@ -404,8 +455,12 @@ fn handle(
                 send(state, session_id, ServerMessage::Login { result: 4 });
                 return;
             }
-            if !valid_name(&account) || password.is_empty() {
+            if !valid_account_id(&account) {
                 send(state, session_id, ServerMessage::Login { result: 1 });
+                return;
+            }
+            if !valid_password(&password) {
+                send(state, session_id, ServerMessage::Login { result: 2 });
                 return;
             }
             // 单账号单会话：同账号已登录（选人或游戏阶段）时拒绝新登录，防止两个
@@ -432,9 +487,7 @@ fn handle(
                         push_log(logs, format!("[账号] 首次登录，自动创建 {account}"));
                         guard.accounts.insert(account.clone(), crate::state::Account {
                             password_hash: hash_password(&password),
-                            characters: Vec::new(),
-                            friends: Vec::new(),
-                            mails: Vec::new(),
+                            ..Default::default()
                         });
                         let chars: Vec<_> = {
                             if let Some(session) = guard.sessions.get_mut(&session_id) {
@@ -478,10 +531,14 @@ fn handle(
                 let Some(account_name) = account_name else { return };
                 if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
                     (0, None)
-                } else if !valid_name(&name) {
+                } else if !valid_character_name(&name) {
                     (1, None)
+                } else if gender > 1 {
+                    (2, None)
+                } else if class_id > 4 {
+                    (3, None)
                 } else if guard.accounts.get(&account_name)
-                    .map(|a| a.characters.len() >= 5).unwrap_or(true) {
+                    .map(|a| a.characters.len() >= 4).unwrap_or(true) {
                     (4, None)
                 } else if guard.accounts.get(&account_name)
                     .map(|a| a.characters.iter().any(|c| c.name == name)).unwrap_or(true) {
@@ -541,6 +598,9 @@ fn handle(
                         active_reincarnation: false,
                         reincarnation_target: None,
                         reincarnation_expire_time_ms: 0,
+                        current_poison: 0,
+                        last_access: 0,
+                        pearl_count: 0,
                     };
                     let derived = guard.derived_stats(&character);
                     character.hp = derived.max_hp;
@@ -593,6 +653,15 @@ fn handle(
         }
         ClientMessage::CallNpc { object_id, key } => {
             crate::npc::call(state, logs, maps.clone(), session_id, object_id, &key);
+        }
+        ClientMessage::NpcConfirmInput { npc_id, page_name, value } => {
+            crate::npc::confirm_input(state, logs, maps.clone(), session_id, npc_id, &page_name, &value);
+        }
+        ClientMessage::StoreItem { from, to } => {
+            crate::npc::store_item(state, session_id, from, to);
+        }
+        ClientMessage::TakeBackItem { from, to } => {
+            crate::npc::take_back_item(state, session_id, from, to);
         }
         ClientMessage::PickUp { object_id } => {
             crate::items::pick_up(state, logs, session_id, object_id);
@@ -752,8 +821,27 @@ fn handle(
     }
 }
 
-fn valid_name(name: &str) -> bool {
-    name.len() >= 3 && name.len() <= 20 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+fn valid_account_id(name: &str) -> bool {
+    // 客户端按原版仅允许字母数字；服务端保留 '_' 兼容既有测试账号/旧档案。
+    (3..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn valid_password(password: &str) -> bool {
+    (5..=15).contains(&password.len()) && password.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// 原版 `NewCharacterDialog.Reg = ^[A-Za-z0-9]|[\u4e00-\u9fa5]{3,15}$`，配合
+/// TextBox.MaxLength=15：首字符为 ASCII 字母数字，或以 3~15 个汉字结尾。
+fn valid_character_name(name: &str) -> bool {
+    let count = name.chars().count();
+    if count == 0 || count > 15 {
+        return false;
+    }
+    let starts_ascii = name.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false);
+    let chinese_suffix = name.chars().rev()
+        .take_while(|c| ('\u{4e00}'..='\u{9fa5}').contains(c))
+        .count();
+    starts_ascii || (3..=15).contains(&chinese_suffix)
 }
 
 /// 该消息是否只能由已进入游戏的会话发送。握手、登录/选人和连接控制包在各自
@@ -765,6 +853,7 @@ fn requires_game_stage(message: &ClientMessage) -> bool {
             | ClientMessage::Disconnect
             | ClientMessage::KeepAlive { .. }
             | ClientMessage::NewAccount { .. }
+            | ClientMessage::ChangePassword { .. }
             | ClientMessage::Login { .. }
             | ClientMessage::NewCharacter { .. }
             | ClientMessage::DeleteCharacter { .. }
@@ -906,6 +995,10 @@ fn enter_game(
     send(state, session_id, ServerMessage::SwitchGroup { allow: true });
     send(state, session_id, ServerMessage::ChangeAMode { mode: character.a_mode });
     send(state, session_id, ServerMessage::ChangePMode { mode: character.p_mode });
+    // 原版进游戏下发珍珠余额（C# PlayerObject.cs:14028 UpdateIntelligentCreatureList）。
+    send(state, session_id, ServerMessage::UpdateIntelligentCreatureList {
+        pearl_count: character.pearl_count,
+    });
     if character.dead {
         send(state, session_id, ServerMessage::Death {
             x, y, direction: character.direction,
@@ -1056,6 +1149,7 @@ pub fn teleport_player(
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_object_id = None;
             session.npc_page.clear();
+            session.npc_input_str = None;
             // 客户端收到 MapChanged 会清空场景：同步清空本地可见集，下面按新坐标重新下发。
             session.visible.clear();
         }
@@ -1207,16 +1301,21 @@ mod tests;
 
 #[cfg(test)]
 mod character_name_validation_tests {
-    use super::valid_name;
+    use super::{valid_account_id, valid_character_name, valid_password};
 
     #[test]
     fn character_names_reject_account_archive_delimiters() {
-        assert!(valid_name("正常角色"));
-        assert!(!valid_name("甲,乙丙"));
-        assert!(!valid_name("甲;乙丙"));
-        assert!(!valid_name("甲|乙丙"));
-        assert!(!valid_name("甲\t乙丙"));
-        assert!(!valid_name("甲\n乙丙"));
-        assert!(!valid_name("甲 乙丙"));
+        assert!(valid_character_name("正常角色"));
+        assert!(!valid_character_name("甲,乙丙"));
+        assert!(!valid_character_name("甲;乙丙"));
+        assert!(!valid_character_name("甲|乙丙"));
+        assert!(!valid_character_name("甲\t乙丙"));
+        assert!(!valid_character_name("甲\n乙丙"));
+        assert!(!valid_character_name("甲 乙丙"));
+        assert!(valid_account_id("Player_1".replace('_', "").as_str()));
+        assert!(!valid_account_id("ab"));
+        assert!(!valid_account_id("bad,name"));
+        assert!(valid_password("123456"));
+        assert!(!valid_password("1234"));
     }
 }

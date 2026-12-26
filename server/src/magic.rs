@@ -397,6 +397,10 @@ fn apply_poison_monster(
     let _ = caster_sid;
     if poison_mask(&monster.poisons) != old_mask {
         broadcast.push(world::monster_packet(monster));
+        broadcast.push(ServerMessage::ObjectPoisoned {
+            object_id: monster.object_id,
+            poison: poison_mask(&monster.poisons),
+        });
     }
     true
 }
@@ -515,6 +519,15 @@ pub fn process_poisons(
                 character.poisons.remove(i);
             }
         }
+        // C# `HumanObject.ProcessPoison`：`type != CurrentPoison` 时下发 `S.Poisoned` 并广播 `S.ObjectPoisoned`。
+        let new_mask = poison_mask(&character.poisons);
+        if new_mask != character.current_poison {
+            character.current_poison = new_mask;
+            direct.push((sid, ServerMessage::Poisoned { poison: new_mask }));
+            broadcast.push(ServerMessage::ObjectPoisoned {
+                object_id, poison: new_mask,
+            });
+        }
         if damage_total > 0 {
             character.hp -= damage_total;
             if let Some((_owner_sid, owner_oid)) = last_owner {
@@ -528,7 +541,6 @@ pub fn process_poisons(
                 direct.push((sid, ServerMessage::HealthChanged { hp, mp }));
             }
         }
-        let _ = object_id;
         if damage_total > 0 {
             broadcast.push(ServerMessage::DamageIndicator {
                 damage: damage_total, kind: 0, object_id,
@@ -590,6 +602,11 @@ pub fn process_poisons(
             monster.attack_speed_ms = base_atk;
         }
         let new_mask = poison_mask(&monster.poisons);
+        if new_mask != old_mask {
+            broadcast.push(ServerMessage::ObjectPoisoned {
+                object_id: id, poison: new_mask,
+            });
+        }
         let mut dead = false;
         if damage > 0 {
             monster.hp -= damage;
@@ -2052,12 +2069,13 @@ fn attempt_cast(
     logs: &mut Vec<String>,
 ) {
     let now = guard.time_ms;
-    let Some(snap) = snapshot_caster(guard, session_id) else { return };
+    let Some(mut snap) = snapshot_caster(guard, session_id) else { return };
     let user_location = ServerMessage::UserLocation {
         x: snap.x, y: snap.y, direction: snap.direction,
     };
-    // CanCast：Dead / ActionTime / SpellTime 已由入口与重试队列保证；玩家麻痹/冰冻/眩晕
-    // 状态尚未建模（见 DOC/UNFINISHED.md），Mount.CanAttack / Fishing 无对应系统。
+    // CanCast：Dead / ActionTime / SpellTime 由入口与重试队列保证；玩家麻痹/冰冻/眩晕
+    // 由 `net::handle` 入口的 `player_blocked_cast` 拦截（C# `HumanObject.CanCast`）；
+    // Mount.CanAttack / Fishing 无对应系统。
     let Some(magic) = snap_magic(guard, &snap, req.spell) else {
         direct.push((session_id, user_location));
         return;
@@ -2105,10 +2123,12 @@ fn attempt_cast(
 
     // `RegenTime = Envir.Time + RegenDelay`（被动回血/回蓝不在本阶段，略）。
     let mp_after = (snap.mp - cost).max(0);
+    // C# `BeginMagic`：`Direction = dir;` 发生在分支之前，后续技能（召唤朝向格等）都读新朝向。
     if let Some(character) = character_mut(guard, &snap.account, snap.char_index) {
         character.mp = mp_after;
         character.direction = req.direction % 8;
     }
+    snap.direction = req.direction % 8;
     // `ChangeMP(-cost)`：amount == 0 时不发包。
     if cost != 0 {
         direct.push((session_id, ServerMessage::HealthChanged { hp: snap.hp, mp: mp_after }));

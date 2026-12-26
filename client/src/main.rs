@@ -12,10 +12,11 @@ use audio::SoundEngine;
 use gfx::{Resources, FLOOR_ITEMS_LIB};
 use rustcrystal_common::data::{is_guard_ai, MapGrid};
 use rustcrystal_common::library::LibFrame;
+use rustcrystal_common::scripts;
 use rustcrystal_common::protocol::{
     self, CharacterStatsView, ClientMagicView, ClientMessage, FriendView, GuildRankView,
-    game_data_kind, GuildStatusView, ItemDataView, MailView, MapInfoPacket,
-    MapRecordView, MonsterDataView, ObjectItemPacket, SelectInfo, SpawnPointView,
+    game_data_kind, ids::panel_type, GuildStatusView, ItemDataView, MailView, MapInfoPacket,
+    MapRecordView, MonsterDataView, NpcDataView, ObjectItemPacket, SelectInfo, SpawnPointView,
     ServerMessage, UserItemView, WorldMapIconView,
 };
 use sdl3::event::Event;
@@ -293,6 +294,11 @@ impl SpellFx {
 const LOGIN_PANEL: (i32, i32) = (348, 274);   // Prguse 1084，328x220
 const REGISTER_DIALOG: (i32, i32) = (218, 154); // Prguse 63，588x460
 const CREATE_DIALOG: (i32, i32) = (218, 154);   // Prguse 73，588x460
+const MIN_ACCOUNT_ID_LENGTH: usize = 3;
+const MAX_ACCOUNT_ID_LENGTH: usize = 15;
+const MIN_PASSWORD_LENGTH: usize = 5;
+const MAX_PASSWORD_LENGTH: usize = 15;
+const MAX_CHARACTER_NAME_LENGTH: usize = 15;
 
 /// SDL3 的 Rect 只有 contains_point；这里补一个与旧代码兼容的点命中方法。
 trait RectContains {
@@ -411,6 +417,8 @@ struct GameState {
     pending_cast_dedupe: Option<(u32, u8)>,
     exp: i64,
     gold: u32,
+    /// 珍珠余额（C# `CharacterInfo.PearlCount`，`S.UpdateIntelligentCreatureList`）。
+    pearl_count: i32,
     /// 当前攻击间隔（毫秒，来自角色属性面板公式 1400 - 攻速*60 - min(370, 等级*14)）。
     attack_speed_ms: u32,
     target: Option<u32>,
@@ -427,6 +435,8 @@ struct GameState {
     selected_item: Option<u64>,
     npc_dialog: Option<NpcDialog>,
     last_npc_object_id: Option<u32>,
+    /// 服务端下发的 NPC 定义表（对应原版 `GameScene.NPCInfoList`，用于 `[NPC:idx]` 富链接）。
+    npc_info: HashMap<i32, NpcDataView>,
     /// 服务端下发的怪物定义（服务端从 GameData.db 读取，客户端本地缓存）。
     monster_data: HashMap<i32, MonsterDataView>,
     /// 服务端下发的物品完整定义（客户端物品提示/穿戴需求展示用）。
@@ -447,6 +457,12 @@ struct GameState {
     guest_items: Vec<Option<UserItemView>>,
     /// 对方已放入的金币（`GuestTradeDialog.GuestGold`）。
     guest_gold: u32,
+    /// 账号仓储面板（C# `StorageDialog` / `S.UserStorage`）：空格用 `UserItemView::default()` 占位，
+    /// 保持与服务端一致的槽位下标，不压缩数组。
+    storage_open: bool,
+    storage: Vec<UserItemView>,
+    /// 当前选中的仓储格下标（用于先选背包物品再点空格存入，或先选仓储物品再点背包空格取回）。
+    storage_selected: Option<usize>,
 }
 
 impl GameState {
@@ -500,10 +516,69 @@ impl GameState {
 }
 
 #[derive(Clone, Debug)]
-struct NpcDialog { object_id: u32, lines: Vec<String> }
+struct NpcDialog {
+    object_id: u32,
+    lines: Vec<String>,
+    scroll: usize,
+    big_scroll: usize,
+    goods_open: bool,
+    goods: Vec<UserItemView>,
+    /// 商品表下标的显示顺序：普通购买按模板去重，买回/二手商店不去重。
+    display_goods: Vec<usize>,
+    panel_type: u8,
+    rate: f32,
+    hide_added_stats: bool,
+    /// 珍珠商店（C# `NPCGoodsDialog.UsePearls`）：价格显示珍珠、购买按珍珠余额校验。
+    use_pearls: bool,
+    goods_start: usize,
+    goods_selected: Option<usize>,
+    /// 同一模板有多条商品记录（例如 1/5/10 个一组的药）时弹出的子列表。
+    sub_open: bool,
+    sub_goods: Vec<usize>,
+    sub_start: usize,
+    sub_selected: Option<usize>,
+    /// 出售/修理面板（原版 NPCDropDialog）。
+    drop_open: bool,
+    drop_type: u8,
+    drop_selected: Option<u64>,
+    drop_hold: bool,
+}
 
+impl NpcDialog {
+    fn new(object_id: u32, lines: Vec<String>) -> Self {
+        Self {
+            object_id, lines, scroll: 0, big_scroll: 0,
+            goods_open: false, goods: Vec::new(), display_goods: Vec::new(),
+            panel_type: 0, rate: 1.0, hide_added_stats: false, use_pearls: false,
+            goods_start: 0, goods_selected: None,
+            sub_open: false, sub_goods: Vec::new(), sub_start: 0, sub_selected: None,
+            drop_open: false, drop_type: 0, drop_selected: None, drop_hold: false,
+        }
+    }
+}
+
+/// 原版 `MirAmountBox`：购买数量输入框。
 #[derive(Clone, Debug)]
-struct DialogPart { text: String, key: Option<String> }
+struct AmountBoxState {
+    title: String,
+    image: u16,
+    value: String,
+    min: u32,
+    max: u32,
+    action: AmountAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AmountAction {
+    BuyItem { item_index: u64, panel_type: u8 },
+}
+
+impl AmountBoxState {
+    fn parsed_amount(&self) -> Option<u32> {
+        let amount = self.value.parse::<u32>().ok()?;
+        (amount >= self.min).then_some(amount.min(self.max))
+    }
+}
 
 #[derive(Clone)]
 struct MonsterView {
@@ -582,7 +657,10 @@ impl Default for OtherPlayer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputFocus {
-    LoginAccount, LoginPassword, RegAccount, RegPassword, RegConfirm, NewName, Chat, InputBox, None,
+    LoginAccount, LoginPassword,
+    RegAccount, RegPassword, RegConfirm, RegUserName, RegBirthDate, RegQuestion, RegAnswer, RegEmail,
+    ChangeAccount, ChangeCurrent, ChangeNew1, ChangeNew2,
+    NewName, Chat, InputBox, Amount, None,
 }
 
 /// 通用输入框（原版 `MirInputBox`）的用途，决定回车后发送哪个协议包。
@@ -604,6 +682,10 @@ pub(crate) enum InputAction {
     MailBody(String),
     /// 交易：点击自己交易窗口的金币标签后输入要放入的金币数（`C.TradeGold`）。
     TradeGold,
+    /// 删除角色前输入角色名确认（原版 `SelectScene.DeleteCharacter`）。
+    DeleteCharacterName { index: i32, name: String },
+    /// NPC `[@@页面]` 输入（原版 `GameScene.NPCRequestInput` / `C.NPCConfirmInput`）。
+    NpcInput { npc_id: u32, page_name: String },
 }
 
 #[derive(Clone, Debug)]
@@ -631,26 +713,16 @@ pub(crate) enum ConfirmAction {
     CollectParcel(u64),
     /// 收到交易邀请（`S.TradeRequest`）：Yes 回 `C.TradeReply{AcceptInvite=true}`。
     TradeInvite,
+    /// 删除角色第一步确认（携带角色索引和名字，Yes 后继续输入角色名）。
+    DeleteCharacter { index: i32, name: String },
+    /// 单按钮 OK 的提示消息框（原版 MirMessageBox.Show，默认 MirMessageBoxButtons.OK）。
+    Notice,
 }
 
 #[derive(Clone, Debug)]
 struct ConfirmState {
     text: String,
     action: ConfirmAction,
-}
-
-struct Button {
-    x: i32, y: i32, w: i32, h: i32, label: String,
-}
-
-impl Button {
-    fn new(x: i32, y: i32, w: i32, h: i32, label: &str) -> Self {
-        Self { x, y, w, h, label: label.to_string() }
-    }
-    fn hit(&self, px: f32, py: f32) -> bool {
-        px >= self.x as f32 && px <= (self.x + self.w) as f32
-            && py >= self.y as f32 && py <= (self.y + self.h) as f32
-    }
 }
 
 struct App {
@@ -665,6 +737,28 @@ struct App {
     reg_account: String,
     reg_password: String,
     reg_confirm: String,
+    reg_user_name: String,
+    reg_birth_date: String,
+    reg_question: String,
+    reg_answer: String,
+    reg_email: String,
+    change_open: bool,
+    change_account: String,
+    change_current: String,
+    change_new1: String,
+    change_new2: String,
+    input_key_open: bool,
+    input_key_letters: Vec<char>,
+    input_key_numbers: Vec<char>,
+    /// 服务端 ClientVersion 握手成功后显示账号登录框；之前显示连接信息框。
+    login_ready: bool,
+    next_connect_at: Instant,
+    /// 点击开始游戏后禁用按钮并显示 Prguse/940 载入动画。
+    entering_game: bool,
+    entering_spinner_at: Instant,
+    /// 选人界面人物展示的同原版 FadeIn（0..=10）。
+    select_fade: u8,
+    select_fade_at: Instant,
     status: String,
     screen: Screen,
     characters: Vec<SelectInfo>,
@@ -800,6 +894,9 @@ struct App {
     guild_ranks: Vec<GuildRankView>,
     input_box: Option<InputBoxState>,
     confirm_box: Option<ConfirmState>,
+    amount_box: Option<AmountBoxState>,
+    /// 原版 `GameScene.NPCTime`：NPC 文本按钮的 5 秒防连点。
+    npc_click_at: Instant,
     /// 邮件系统（原版 `MailListDialog` / `MailComposeLetterDialog` / `MailRead*Dialog`）。
     show_mail: bool,
     /// 收件箱、选中邮件、当前页（每页 10 封）与邮费。
@@ -831,6 +928,14 @@ impl App {
             host, port, resource_root, maps_dir,
             account: String::new(), password: String::new(), nonce: String::new(),
             reg_account: String::new(), reg_password: String::new(), reg_confirm: String::new(),
+            reg_user_name: String::new(), reg_birth_date: String::new(),
+            reg_question: String::new(), reg_answer: String::new(), reg_email: String::new(),
+            change_open: false, change_account: String::new(), change_current: String::new(),
+            change_new1: String::new(), change_new2: String::new(),
+            input_key_open: false, input_key_letters: Vec::new(), input_key_numbers: Vec::new(),
+            login_ready: false, next_connect_at: Instant::now(),
+            entering_game: false, entering_spinner_at: Instant::now(),
+            select_fade: 0, select_fade_at: Instant::now(),
             status, screen: Screen::Login, characters: Vec::new(), selected: None,
             new_name: String::new(), gender: 0, class_id: 0, chat_input: String::new(),
             show_bag: false,
@@ -875,6 +980,7 @@ impl App {
             show_guild: false, guild_tab: 0, guild_status: GuildStatusView::default(),
             guild_notice: Vec::new(), guild_ranks: Vec::new(),
             input_box: None, confirm_box: None,
+            amount_box: None, npc_click_at: Instant::now() - Duration::from_secs(5),
             show_mail: false, mails: Vec::new(), mail_selected: None, mail_page: 0,
             mail_cost: 0, mail_compose_to: String::new(),
             mail_compose_text: String::new(), show_mail_compose: false, mail_read: None,
@@ -918,51 +1024,256 @@ impl App {
         self.status = format!("已进入地图「{}」", self.game.map_title);
     }
 
-    fn login(&mut self) {
-        if self.door_opening { return; }
-        if self.account.trim().is_empty() || self.password.is_empty() {
-            self.status = "请输入账号和密码".into();
+    fn ensure_login_connection(&mut self, now: Instant) {
+        if self.screen != Screen::Login || self.door_opening || self.login_ready
+            || self.net.is_some() || now < self.next_connect_at
+        {
             return;
         }
-        self.registering = false;
+        self.next_connect_at = now + Duration::from_secs(5);
         match NetClient::connect(&self.host, self.port) {
             Ok(net) => {
                 self.net = Some(net);
-                self.status = format!("正在连接 {}:{}…", self.host, self.port);
+                self.status = format!("正在连接服务器 {}:{}…", self.host, self.port);
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.status = format!("连接失败：{e}");
+            }
         }
+    }
+
+    fn reset_to_login_screen(&mut self) {
+        self.net = None;
+        self.game.end_trade();
+        self.screen = Screen::Login;
+        self.login_ready = false;
+        self.door_opening = false;
+        self.register_open = false;
+        self.change_open = false;
+        self.input_key_open = false;
+        self.create_open = false;
+        self.entering_game = false;
+        self.registering = false;
+        self.login_frame = 0;
+        self.login_frame_at = Instant::now();
+        self.next_connect_at = Instant::now();
+        self.focus = InputFocus::LoginAccount;
+        self.input_box = None;
+        self.confirm_box = None;
+        if let Some(sound) = &self.sound {
+            sound.stop(10147);
+            sound.play_ex(10146, true, 0);
+        }
+    }
+
+    /// 客户端背包沿用服务端 86 格下标：空槽用 `unique_id == 0` 的默认值占位。
+    fn place_inventory_slot(&mut self, index: usize, item: &UserItemView) -> bool {
+        if let Some(existing) = self.game.inventory.get(index) {
+            if existing.unique_id != 0 {
+                return false;
+            }
+        }
+        if self.game.inventory.len() <= index {
+            self.game.inventory.resize_with(index + 1, UserItemView::default);
+        }
+        self.game.inventory[index] = item.clone();
+        true
+    }
+
+    /// 原版 `GameScene.AddItem` / 服务端 `bag_add_item` 的客户端等价实现。
+    fn add_inventory_item(&mut self, mut item: UserItemView) {
+        if item.unique_id == 0 { return; }
+        if item.count == 0 { item.count = 1; }
+        let info = self.game.item_data.get(&item.item_index).cloned();
+        let stack_size = info.as_ref().map(|i| i.stack_size).unwrap_or(1).max(1);
+        if stack_size > 1 {
+            for slot in self.game.inventory.iter_mut() {
+                if slot.unique_id == 0 || slot.item_index != item.item_index
+                    || slot.count >= stack_size
+                {
+                    continue;
+                }
+                let room = stack_size - slot.count;
+                if item.count <= room {
+                    slot.count += item.count;
+                    return;
+                }
+                slot.count = stack_size;
+                item.count -= room;
+            }
+        }
+        let kind = info.as_ref().map(|i| i.kind).unwrap_or(0);
+        let effect = info.as_ref().map(|i| i.effect).unwrap_or(0);
+        let is_potion = kind == 13 || kind == 17 || (kind == 21 && effect == 1)
+            || (kind == 0 && (item.name.contains('药') || item.name.contains('卷')));
+        let ranges: &[(usize, usize)] = if is_potion {
+            &[(0, 4), (6, 86)]
+        } else if kind == 8 || item.name.contains("护身符") {
+            &[(4, 6), (6, 86)]
+        } else {
+            &[(6, 86), (0, 6)]
+        };
+        for &(start, end) in ranges {
+            for i in start..end {
+                if self.place_inventory_slot(i, &item) { return; }
+            }
+        }
+        // 兜底：服务端通常已校验背包；这里仍把未知物品放进第一个空格。
+        for i in 0..86 {
+            if self.place_inventory_slot(i, &item) { return; }
+        }
+    }
+
+    fn inventory_item(&self, index: usize) -> Option<&UserItemView> {
+        self.game.inventory.get(index).filter(|it| it.unique_id != 0)
+    }
+
+    fn inventory_take_by_uid(&mut self, unique_id: u64) -> Option<UserItemView> {
+        let pos = self.game.inventory.iter().position(|v| v.unique_id == unique_id)?;
+        let item = std::mem::take(&mut self.game.inventory[pos]);
+        Some(item)
+    }
+
+    fn npc_sub_goods_open(&self) -> bool {
+        self.game.npc_dialog.as_ref().map(|d| d.sub_open).unwrap_or(false)
+    }
+
+    fn close_npc_dialog(&mut self) {
+        self.game.npc_dialog = None;
+        self.game.storage_open = false;
+        self.game.storage_selected = None;
+        self.amount_box = None;
+        if self.focus == InputFocus::Amount {
+            self.focus = InputFocus::None;
+        }
+    }
+
+    fn open_amount_box(&mut self, title: &str, image: u16, max: u32, default_amount: u32,
+                       action: AmountAction) {
+        let max = max.max(1);
+        let default_amount = if default_amount > 0 { default_amount.min(max) } else { max };
+        self.amount_box = Some(AmountBoxState {
+            title: title.to_string(), image, value: default_amount.to_string(),
+            min: 0, max, action,
+        });
+        self.focus = InputFocus::Amount;
+    }
+
+    fn login(&mut self) {
+        if self.door_opening { return; }
+        if !valid_account_id_field(&self.account) {
+            self.focus = InputFocus::LoginAccount;
+            self.show_notice("账号 ID 不可用");
+            self.play_sound(10104);
+            return;
+        }
+        if !valid_password_field(&self.password) {
+            self.focus = InputFocus::LoginPassword;
+            self.show_notice("密码不可用");
+            self.play_sound(10104);
+            return;
+        }
+        if !self.login_ready || self.net.is_none() {
+            self.show_notice("尚未连接服务器");
+            self.next_connect_at = Instant::now();
+            return;
+        }
+        self.registering = false;
+        self.focus = InputFocus::None;
+        self.play_sound(10104);
+        self.send(ClientMessage::Login {
+            account: self.account.clone(),
+            password: self.password.clone(),
+            nonce: self.nonce.clone(),
+        });
+        self.status = "正在登录…".into();
+    }
+
+    fn register_form_valid(&self) -> bool {
+        valid_account_id_field(&self.reg_account)
+            && valid_password_field(&self.reg_password)
+            && self.reg_password == self.reg_confirm
+            && valid_optional_user_name(&self.reg_user_name)
+            && parse_birth_date(&self.reg_birth_date).is_some()
+            && valid_optional_question(&self.reg_question)
+            && valid_optional_question(&self.reg_answer)
+            && valid_optional_email(&self.reg_email)
     }
 
     fn register(&mut self) {
         if self.door_opening { return; }
-        if self.reg_account.trim().is_empty() || self.reg_password.is_empty() {
-            self.status = "请填写账号和密码".into();
+        if !self.register_form_valid() {
+            self.focus = if !valid_account_id_field(&self.reg_account) {
+                InputFocus::RegAccount
+            } else if !valid_password_field(&self.reg_password) {
+                InputFocus::RegPassword
+            } else if self.reg_password != self.reg_confirm {
+                InputFocus::RegConfirm
+            } else if !valid_optional_user_name(&self.reg_user_name) {
+                InputFocus::RegUserName
+            } else if parse_birth_date(&self.reg_birth_date).is_none() {
+                InputFocus::RegBirthDate
+            } else if !valid_optional_question(&self.reg_question) {
+                InputFocus::RegQuestion
+            } else if !valid_optional_question(&self.reg_answer) {
+                InputFocus::RegAnswer
+            } else {
+                InputFocus::RegEmail
+            };
+            self.show_notice("请检查注册信息");
+            self.play_sound(10104);
             return;
         }
-        if self.reg_password != self.reg_confirm {
-            self.status = "两次输入的密码不一致".into();
+        if !self.login_ready || self.net.is_none() {
+            self.show_notice("尚未连接服务器");
             return;
-        }
-        if self.net.is_none() {
-            match NetClient::connect(&self.host, self.port) {
-                Ok(net) => self.net = Some(net),
-                Err(e) => { self.status = e; return; }
-            }
         }
         self.registering = true;
+        self.play_sound(10104);
+        let birth_date = parse_birth_date(&self.reg_birth_date).unwrap_or(0);
         self.send(ClientMessage::NewAccount {
             account: self.reg_account.clone(),
             password: self.reg_password.clone(),
-            user_name: String::new(),
+            birth_date,
+            user_name: self.reg_user_name.clone(),
+            secret_question: self.reg_question.clone(),
+            secret_answer: self.reg_answer.clone(),
+            email: self.reg_email.clone(),
         });
         self.status = "正在注册…".into();
+    }
+
+    fn send_change_password(&mut self) {
+        let valid = valid_account_id_field(&self.change_account)
+            && valid_password_field(&self.change_current)
+            && valid_password_field(&self.change_new1)
+            && self.change_new1 == self.change_new2;
+        if !valid {
+            self.show_notice("请检查账号与密码输入");
+            self.play_sound(10104);
+            return;
+        }
+        if !self.login_ready || self.net.is_none() {
+            self.show_notice("尚未连接服务器");
+            return;
+        }
+        self.play_sound(10104);
+        self.send(ClientMessage::ChangePassword {
+            account: self.change_account.clone(),
+            current_password: self.change_current.clone(),
+            new_password: self.change_new1.clone(),
+        });
+        self.status = "正在修改密码…".into();
     }
 
     fn handle_event(&mut self, event: Result<ServerMessage, String>) {
         let message = match event {
             Ok(message) => message,
-            Err(e) => { self.status = e; self.net = None; return; }
+            Err(e) => {
+                self.status = e;
+                self.reset_to_login_screen();
+                return;
+            }
         };
         match message {
             ServerMessage::Connected { nonce } => {
@@ -972,18 +1283,21 @@ impl App {
             }
             ServerMessage::ClientVersion { result } => {
                 if result == 1 {
-                    let (account, password) = if self.registering {
-                        (self.reg_account.clone(), self.reg_password.clone())
-                    } else {
-                        (self.account.clone(), self.password.clone())
-                    };
-                    self.send(ClientMessage::Login { account, password, nonce: self.nonce.clone() });
+                    self.login_ready = true;
+                    self.register_open = false;
+                    self.change_open = false;
+                    self.input_key_open = false;
+                    self.focus = InputFocus::LoginAccount;
+                    self.status = "请输入账号和密码".into();
                 } else {
+                    self.login_ready = false;
                     self.status = "客户端版本不被接受".into();
+                    self.net = None;
                 }
             }
             ServerMessage::Login { result } => {
-                self.status = match result {
+                self.registering = false;
+                let msg = match result {
                     0 => "登录已被服务端禁用".into(),
                     1 => "账号格式不合法".into(),
                     2 => "密码格式不合法".into(),
@@ -991,53 +1305,164 @@ impl App {
                     5 => "需要先修改密码".into(),
                     other => format!("登录失败（结果码 {other}）"),
                 };
+                if result == 4 {
+                    self.password.clear();
+                }
+                if result == 5 {
+                    self.status = msg;
+                    self.change_open = true;
+                    self.change_account = self.account.clone();
+                    self.change_current = self.password.clone();
+                    self.change_new1.clear();
+                    self.change_new2.clear();
+                    self.password.clear();
+                    self.focus = InputFocus::ChangeAccount;
+                } else {
+                    self.show_notice(msg);
+                    self.focus = InputFocus::LoginPassword;
+                }
             }
             ServerMessage::NewAccount { result } => {
-                if result == 8 || result == 1 {
-                    self.status = "注册成功，正在登录".into();
+                if result == 8 {
+                    self.status = "账号创建成功".into();
                     self.account = self.reg_account.clone();
                     self.password = self.reg_password.clone();
                     self.register_open = false;
-                    self.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+                    self.registering = false;
+                    self.focus = InputFocus::LoginPassword;
                 } else {
-                    self.status = format!("注册失败（结果码 {result}）");
+                    self.registering = false;
+                    let msg = match result {
+                        0 => "账号注册已被禁用".into(),
+                        1 => "账号 ID 不可用".into(),
+                        2 => "密码不可用".into(),
+                        3 => "邮箱地址不可用".into(),
+                        4 => "用户名不可用".into(),
+                        5 => "密保问题不可用".into(),
+                        6 => "密保答案不可用".into(),
+                        7 => "账号 ID 已存在".into(),
+                        other => format!("注册失败（结果码 {other}）"),
+                    };
+                    self.show_notice(msg);
+                    self.focus = match result {
+                        2 => InputFocus::RegPassword,
+                        3 => InputFocus::RegEmail,
+                        4 => InputFocus::RegUserName,
+                        5 => InputFocus::RegQuestion,
+                        6 => InputFocus::RegAnswer,
+                        7 => InputFocus::RegAccount,
+                        _ => InputFocus::RegAccount,
+                    };
+                }
+            }
+            ServerMessage::ChangePassword { result } => {
+                let msg = match result {
+                    0 => "密码修改已被禁用".into(),
+                    1 => "账号 ID 不可用".into(),
+                    2 => "当前密码不可用".into(),
+                    3 => "新密码不可用".into(),
+                    4 => "账号不存在".into(),
+                    5 => "当前密码错误".into(),
+                    6 => "密码修改成功".into(),
+                    other => format!("修改密码失败（结果码 {other}）"),
+                };
+                if result == 6 {
+                    self.status = msg;
+                } else {
+                    self.show_notice(msg);
+                }
+                match result {
+                    6 => {
+                        self.change_open = false;
+                        self.focus = InputFocus::LoginAccount;
+                        self.password.clear();
+                    }
+                    5 => {
+                        self.change_current.clear();
+                        self.focus = InputFocus::ChangeCurrent;
+                    }
+                    4 => self.focus = InputFocus::ChangeAccount,
+                    3 => self.focus = InputFocus::ChangeNew1,
+                    0..=2 => self.focus = InputFocus::ChangeAccount,
+                    _ => {}
                 }
             }
             ServerMessage::LoginSuccess { characters } => {
                 // 原版登录成功先销毁登录框，再播放 19 帧开门动画，播完才进选人界面。
+                let mut characters = characters;
+                characters.sort_by(|a, b| b.last_access.cmp(&a.last_access));
                 self.characters = characters;
                 self.selected = self.characters.first().map(|c| c.index);
                 self.register_open = false;
+                self.change_open = false;
+                self.input_key_open = false;
+                self.create_open = false;
+                self.login_ready = false;
                 self.focus = InputFocus::None;
                 self.login_frame = 0;
                 self.login_frame_at = Instant::now();
                 self.door_opening = true;
+                self.play_sound(10100);
                 self.status = format!("登录成功，共 {} 个角色，正在进入…", self.characters.len());
             }
             ServerMessage::NewCharacterSuccess { info } => {
-                self.characters.push(info.clone());
+                // 原版 SelectScene.NewCharacter：插到列表首位并选中第一个。
+                self.characters.insert(0, info.clone());
                 self.selected = Some(info.index);
                 self.new_name.clear();
                 self.create_open = false;
                 self.focus = InputFocus::None;
                 self.reset_select_anim();
-                self.status = format!("角色 {} 创建成功", info.name);
+                self.status = "角色创建成功".into();
             }
             ServerMessage::NewCharacter { result } => {
-                self.status = format!("创建角色失败（结果码 {result}）");
+                let msg = match result {
+                    0 => "创建新角色已被禁用".into(),
+                    1 => "角色名不可用".into(),
+                    2 => "性别不存在".into(),
+                    3 => "职业不存在".into(),
+                    4 => "角色数量已达上限".into(),
+                    5 => "角色名已存在".into(),
+                    other => format!("创建角色失败（结果码 {other}）"),
+                };
+                self.show_notice(msg);
+                match result {
+                    0 | 4 => {
+                        self.create_open = false;
+                        self.focus = InputFocus::None;
+                    }
+                    1 | 5 => self.focus = InputFocus::NewName,
+                    _ => {}
+                }
+            }
+            ServerMessage::DeleteCharacter { result } => {
+                let msg = match result {
+                    0 => "删除角色已被禁用".into(),
+                    1 => "所选角色不存在".into(),
+                    other => format!("删除角色失败（结果码 {other}）"),
+                };
+                self.show_notice(msg);
             }
             ServerMessage::DeleteCharacterSuccess { index } => {
                 self.characters.retain(|c| c.index != index);
                 self.selected = self.characters.first().map(|c| c.index);
                 self.reset_select_anim();
-                self.status = "角色已删除".into();
+                self.status = "角色删除成功".into();
             }
             ServerMessage::StartGame { result, .. } => {
+                self.entering_game = false;
                 if result == 4 {
                     self.screen = Screen::Game;
                     self.status = "正在进入地图…".into();
                 } else {
-                    self.status = format!("进入游戏失败（结果码 {result}）");
+                    let msg = match result {
+                        0 => "开始游戏已被禁用".into(),
+                        1 => "尚未登录".into(),
+                        2 => "角色不存在".into(),
+                        3 => "没有可用的起始地图或出生点".into(),
+                        other => format!("进入游戏失败（结果码 {other}）"),
+                    };
+                    self.show_notice(msg);
                 }
             }
             ServerMessage::MapInformation(info) => {
@@ -1047,6 +1472,7 @@ impl App {
                 self.send(ClientMessage::RequestGameData { map_file: info.file_name.clone() });
             }
             ServerMessage::MapChanged { info, x, y, direction } => {
+                self.close_npc_dialog();
                 self.apply_map_info(&info, x, y, direction);
                 self.game.push_chat(format!("传送到地图「{}」", info.title), 3);
                 // 换图后刷新本图刷怪点（定义已缓存，仍全量下发便于重载后自愈）。
@@ -1315,13 +1741,141 @@ impl App {
                 self.game.exp += amount as i64;
                 self.game.push_chat(format!("获得 {amount} 点经验"), 3);
             }
+            ServerMessage::NpcInfoList { npcs } => {
+                for npc in npcs {
+                    self.game.npc_info.insert(npc.id, npc);
+                }
+            }
+            ServerMessage::NpcRequestInput { npc_id, page_name } => {
+                // 原版 GameScene.NPCRequestInput：弹出 MirInputBox（Prguse/660），
+                // OK 时以原 NPCID/PageName 回传 C.NPCConfirmInput。
+                self.open_input_box("请输入所需信息。", "", InputAction::NpcInput { npc_id, page_name });
+            }
             ServerMessage::NpcResponse { lines } => {
+                // 原版 NPCResponse：重置防连点计时、重建文本，并先关闭旧商品/出售/修理面板。
+                self.npc_click_at = Instant::now() - Duration::from_secs(5);
+                self.amount_box = None;
+                if self.focus == InputFocus::Amount {
+                    self.focus = InputFocus::None;
+                }
                 if lines.is_empty() {
-                    self.game.npc_dialog = None;
+                    self.close_npc_dialog();
                 } else {
                     let object_id = self.game.last_npc_object_id.unwrap_or(0);
-                    self.game.npc_dialog = Some(NpcDialog { object_id, lines: lines.clone() });
-                    for line in lines { self.game.push_chat(line, 0); }
+                    self.game.npc_dialog = Some(NpcDialog::new(object_id, lines));
+                }
+            }
+            ServerMessage::NpcGoods { items, rate, panel_type, hide_added_stats } => {
+                self.apply_npc_goods(items, rate, panel_type, Some(hide_added_stats), false);
+            }
+            ServerMessage::NpcPearlGoods { items, rate, panel_type } => {
+                // 原版 GameScene.NPCPearlGoods：珍珠面板不改 HideAddedStoreStats。
+                self.apply_npc_goods(items, rate, panel_type, None, true);
+            }
+            ServerMessage::UpdateIntelligentCreatureList { pearl_count } => {
+                self.game.pearl_count = pearl_count;
+            }
+            ServerMessage::UserStorage { items } => {
+                // C# GameScene.UserStorage：保留服务端下发的 80 格长度，空格不压缩下标。
+                self.game.storage = items.into_iter()
+                    .map(|item| item.unwrap_or_default())
+                    .collect();
+                self.show_bag = true;
+            }
+            ServerMessage::NpcStorage => {
+                // C# GameScene.NPCStorage：直接打开仓储面板。
+                self.game.storage_open = true;
+                self.game.storage_selected = None;
+            }
+            ServerMessage::StoreItem { from, to, success } => {
+                if success {
+                    let from = from as usize;
+                    let to = to as usize;
+                    if from < self.game.inventory.len() && to < self.game.storage.len() {
+                        let item = std::mem::take(&mut self.game.inventory[from]);
+                        self.game.storage[to] = item;
+                        if self.game.selected_item.is_some() {
+                            self.game.selected_item = None;
+                        }
+                    }
+                }
+                self.game.storage_selected = None;
+            }
+            ServerMessage::TakeBackItem { from, to, success } => {
+                if success {
+                    let from = from as usize;
+                    let to = to as usize;
+                    if from < self.game.storage.len() && to < self.game.inventory.len() {
+                        let item = std::mem::take(&mut self.game.storage[from]);
+                        self.game.inventory[to] = item;
+                        self.game.selected_item = None;
+                    }
+                }
+                self.game.storage_selected = None;
+            }
+            ServerMessage::NpcSell => {
+                if let Some(dialog) = self.game.npc_dialog.as_mut() {
+                    dialog.drop_open = true;
+                    dialog.drop_type = panel_type::SELL;
+                    dialog.drop_selected = None;
+                    self.show_bag = true;
+                }
+            }
+            ServerMessage::NpcRepair { rate } => {
+                if let Some(dialog) = self.game.npc_dialog.as_mut() {
+                    dialog.rate = rate;
+                    dialog.drop_open = true;
+                    dialog.drop_type = panel_type::REPAIR;
+                    dialog.drop_selected = None;
+                    self.show_bag = true;
+                }
+            }
+            ServerMessage::NpcSRepair { rate } => {
+                if let Some(dialog) = self.game.npc_dialog.as_mut() {
+                    dialog.rate = rate;
+                    dialog.drop_open = true;
+                    dialog.drop_type = panel_type::SPECIAL_REPAIR;
+                    dialog.drop_selected = None;
+                    self.show_bag = true;
+                }
+            }
+            ServerMessage::SellItem { unique_id, count, success } => {
+                if success {
+                    if let Some(pos) = self.game.inventory.iter().position(|v| v.unique_id == unique_id) {
+                        let slot = &mut self.game.inventory[pos];
+                        if count >= slot.count {
+                            *slot = UserItemView::default();
+                        } else {
+                            slot.count -= count;
+                        }
+                    }
+                }
+                if let Some(dialog) = self.game.npc_dialog.as_mut() {
+                    if dialog.drop_selected == Some(unique_id) { dialog.drop_selected = None; }
+                }
+                self.game.selected_item = None;
+            }
+            ServerMessage::RepairItem { .. } => {}
+            ServerMessage::ItemRepaired { unique_id, max_dura, current_dura } => {
+                if let Some(item) = self.game.inventory.iter_mut().find(|v| v.unique_id == unique_id) {
+                    item.max_dura = max_dura;
+                    item.current_dura = current_dura;
+                }
+                for slot in self.game.equipment.iter_mut().flatten() {
+                    if slot.1.unique_id == unique_id {
+                        slot.1.max_dura = max_dura;
+                        slot.1.current_dura = current_dura;
+                    }
+                }
+            }
+            ServerMessage::DuraChanged { unique_id, current_dura } => {
+                if let Some(item) = self.game.inventory.iter_mut().find(|v| v.unique_id == unique_id) {
+                    item.current_dura = current_dura;
+                }
+                for slot in self.game.equipment.iter_mut().flatten() {
+                    if slot.1.unique_id == unique_id {
+                        slot.1.current_dura = current_dura;
+                    }
                 }
             }
             ServerMessage::NewItemInfo(_) => {}
@@ -1330,39 +1884,35 @@ impl App {
                 self.game.equipment[slot as usize] = Some((slot, item));
             }
             ServerMessage::GainedItem(item) => {
-                if let Some(slot) = self.game.inventory.iter_mut()
-                    .find(|v| v.item_index == item.item_index && item.count > 1)
-                {
-                    slot.count = slot.count.max(item.count);
-                } else {
-                    self.game.inventory.push(item.clone());
-                }
+                self.add_inventory_item(item);
                 self.play_sound(10118); // ClickItem
             }
             ServerMessage::DeleteItem { unique_id, count } => {
-                if let Some(slot) = self.game.inventory.iter_mut().find(|v| v.unique_id == unique_id) {
-                    slot.count = slot.count.saturating_sub(count);
+                if let Some(pos) = self.game.inventory.iter().position(|v| v.unique_id == unique_id) {
+                    if count >= self.game.inventory[pos].count {
+                        self.game.inventory[pos] = UserItemView::default();
+                    } else {
+                        self.game.inventory[pos].count -= count;
+                    }
                 }
-                self.game.inventory.retain(|v| v.count > 0);
                 if self.game.selected_item == Some(unique_id) { self.game.selected_item = None; }
             }
             ServerMessage::EquipItem { unique_id, to, success, .. } => {
                 if success {
-                    if let Some(pos) = self.game.inventory.iter().position(|v| v.unique_id == unique_id) {
-                        let item = self.game.inventory.remove(pos);
+                    if let Some(item) = self.inventory_take_by_uid(unique_id) {
                         while self.game.equipment.len() <= to as usize { self.game.equipment.push(None); }
                         self.game.equipment[to as usize] = Some((to as u8, item));
                         self.game.selected_item = None;
                     }
                 } else if let Some(slot_entry) = self.game.equipment.get_mut(to as usize) {
-                    if let Some((_, item)) = slot_entry.take() { self.game.inventory.push(item); }
+                    if let Some((_, item)) = slot_entry.take() { self.add_inventory_item(item); }
                 }
             }
             ServerMessage::RemoveItem { unique_id, to, success, .. } => {
                 if success {
                     if let Some(slot_entry) = self.game.equipment.get_mut(to as usize) {
                         if let Some((_, item)) = slot_entry.take() {
-                            if item.unique_id == unique_id { self.game.inventory.push(item); }
+                            if item.unique_id == unique_id { self.add_inventory_item(item); }
                         }
                     }
                 }
@@ -1379,7 +1929,7 @@ impl App {
             }
             ServerMessage::GainGold { amount, total } => {
                 self.game.gold = total;
-                self.game.push_chat(format!("拾取金币 {amount}，当前金币 {total}"), 3);
+                self.game.push_chat(format!("获得金币 {amount}，当前金币 {total}"), 3);
                 self.play_sound(10106); // Gold
             }
             ServerMessage::CharacterStats(stats) => {
@@ -1436,7 +1986,8 @@ impl App {
                 }
             }
             ServerMessage::ObjectProjectile { .. } | ServerMessage::ObjectSpell { .. }
-            | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
+            | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
+            | ServerMessage::Poisoned { .. } | ServerMessage::ObjectPoisoned { .. } => {}
             ServerMessage::Magic { spell, cast, .. } => {
                 // C# `S.Magic`：施法者本人的施法结果（方向取本地当前朝向）。
                 if cast {
@@ -1462,9 +2013,7 @@ impl App {
             ServerMessage::KeepAlive { time } => { self.send(ClientMessage::KeepAlive { time }); }
             ServerMessage::Disconnect { reason } => {
                 self.status = format!("服务端断开连接（原因码 {reason}）");
-                self.net = None;
-                self.game.end_trade();
-                self.screen = Screen::Login;
+                self.reset_to_login_screen();
             }
             // ---- 大地图 ----
             ServerMessage::NewMapInfo { map_index, info } => {
@@ -1633,7 +2182,10 @@ impl App {
             }
             ServerMessage::DepositTradeItem { from, to, success } => {
                 if success && from >= 0 && (from as usize) < self.game.inventory.len() {
-                    let item = self.game.inventory.remove(from as usize);
+                    let Some(uid) = self.inventory_item(from as usize).map(|i| i.unique_id) else {
+                        return;
+                    };
+                    let Some(item) = self.inventory_take_by_uid(uid) else { return };
                     if self.game.trade_items.len() < TRADE_SLOTS {
                         self.game.trade_items.resize(TRADE_SLOTS, None);
                     }
@@ -1654,15 +2206,22 @@ impl App {
                         None
                     };
                     if let Some(item) = item {
-                        let pos = if to < 0 { 0 } else { (to as usize).min(self.game.inventory.len()) };
-                        self.game.inventory.insert(pos, item);
+                        if to >= 0 && self.place_inventory_slot(to as usize, &item) {
+                            // 原版按服务端目标槽放回；失败/越界时才走原版 AddItem 兜底。
+                        } else {
+                            self.add_inventory_item(item);
+                        }
                     }
                 }
             }
             ServerMessage::LoseGold { gold } => {
                 self.game.gold = self.game.gold.saturating_sub(gold);
-                self.game.trade_gold = self.game.trade_gold.saturating_add(gold);
-                self.game.trade_locked = false;
+                // 交易与商店都发 LoseGold；只有交易窗口打开时才记入自己交易栏。
+                if self.game.trade_active {
+                    self.game.trade_gold = self.game.trade_gold.saturating_add(gold);
+                    self.game.trade_locked = false;
+                }
+                self.play_sound(10106);
             }
             ServerMessage::GameData(data) => {
                 // 服务端下发它读取的怪物/物品定义与当前地图刷怪点；按批次合并进本地表。
@@ -1712,6 +2271,12 @@ impl App {
         self.confirm_box = Some(ConfirmState { text: text.to_string(), action });
     }
 
+    fn show_notice(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.status = text.clone();
+        self.confirm_box = Some(ConfirmState { text, action: ConfirmAction::Notice });
+    }
+
     /// 大地图左键：本地 A* 寻路（原版 `MapControl.CurrentPath`/`AutoPath`）。
     /// 返回是否成功找到路径；目标是当前地图的可走格时才启动。
     pub(crate) fn start_auto_path(&mut self, x: i32, y: i32) -> bool {
@@ -1751,14 +2316,38 @@ impl App {
         self.friend_list().len().saturating_sub(1) / 12
     }
 
+    fn confirm_amount_box(&mut self) {
+        let Some(box_state) = self.amount_box.clone() else { return };
+        let Some(amount) = box_state.parsed_amount() else { return };
+        self.amount_box = None;
+        self.focus = InputFocus::None;
+        if amount == 0 {
+            return;
+        }
+        match box_state.action {
+            AmountAction::BuyItem { item_index, panel_type } => {
+                self.send(ClientMessage::BuyItem {
+                    item_index,
+                    count: amount.min(u16::MAX as u32) as u16,
+                    panel_type,
+                });
+            }
+        }
+    }
+
     /// 输入框回车：按用途发送对应协议包（同 C# `MirInputBox.OKButton_Click`）。
     pub(crate) fn confirm_input_box(&mut self) {
         let Some(box_state) = self.input_box.clone() else { return };
         let value = box_state.value.trim().to_string();
         self.input_box = None;
         self.focus = InputFocus::None;
-        if value.is_empty() { return; }
+        let empty = value.is_empty();
         match box_state.action {
+            // 原版 GameScene.NPCRequestInput：OK 时无条件回传输入框内容（含空串）。
+            InputAction::NpcInput { npc_id, page_name } => {
+                self.send(ClientMessage::NpcConfirmInput { npc_id, page_name, value });
+            }
+            _ if empty => return,
             InputAction::AddFriend => self.send(ClientMessage::AddFriend { name: value, blocked: false }),
             InputAction::BlockFriend => self.send(ClientMessage::AddFriend { name: value, blocked: true }),
             InputAction::AddMemo(index) => self.send(ClientMessage::AddMemo { index, memo: value }),
@@ -1794,6 +2383,13 @@ impl App {
                 match value.parse::<u32>() {
                     Ok(amount) if amount > 0 => self.send(ClientMessage::TradeGold { amount }),
                     _ => self.push_hint("请输入有效的金币数量"),
+                }
+            }
+            InputAction::DeleteCharacterName { index, name } => {
+                if value == name {
+                    self.send(ClientMessage::DeleteCharacter { index });
+                } else {
+                    self.show_notice("输入不正确");
                 }
             }
         }
@@ -1840,6 +2436,14 @@ impl App {
             ConfirmAction::TradeInvite => {
                 self.send(ClientMessage::TradeReply { accept: yes });
             }
+            ConfirmAction::DeleteCharacter { index, name } => {
+                if yes {
+                    self.open_input_box("请输入角色名。", "", InputAction::DeleteCharacterName {
+                        index, name,
+                    });
+                }
+            }
+            ConfirmAction::Notice => {}
         }
     }
 
@@ -1958,6 +2562,16 @@ impl App {
                 self.screen = Screen::Select;
                 self.select_frame = 0;
                 self.select_frame_at = now;
+                self.select_fade = 0;
+                self.select_fade_at = now;
+                self.entering_game = false;
+                if !self.characters.iter().any(|c| Some(c.index) == self.selected) {
+                    self.selected = self.characters.first().map(|c| c.index);
+                }
+                if let Some(sound) = &self.sound {
+                    sound.stop(10146);
+                    sound.play_ex(10147, true, 0);
+                }
                 self.status = "请选择角色".into();
             } else {
                 self.login_frame += 1;
@@ -1968,6 +2582,12 @@ impl App {
         {
             self.select_frame = (self.select_frame + 1) % 16;
             self.select_frame_at = now;
+        }
+        if self.screen == Screen::Select && self.select_fade < 10
+            && now.duration_since(self.select_fade_at) >= Duration::from_millis(75)
+        {
+            self.select_fade += 1;
+            self.select_fade_at = now;
         }
         if self.screen == Screen::Game && now.duration_since(self.map_anim_at) >= Duration::from_millis(100) {
             self.map_anim = self.map_anim.wrapping_add(1);
@@ -1989,19 +2609,85 @@ impl App {
             InputFocus::RegAccount => Some(&mut self.reg_account),
             InputFocus::RegPassword => Some(&mut self.reg_password),
             InputFocus::RegConfirm => Some(&mut self.reg_confirm),
+            InputFocus::RegUserName => Some(&mut self.reg_user_name),
+            InputFocus::RegBirthDate => Some(&mut self.reg_birth_date),
+            InputFocus::RegQuestion => Some(&mut self.reg_question),
+            InputFocus::RegAnswer => Some(&mut self.reg_answer),
+            InputFocus::RegEmail => Some(&mut self.reg_email),
+            InputFocus::ChangeAccount => Some(&mut self.change_account),
+            InputFocus::ChangeCurrent => Some(&mut self.change_current),
+            InputFocus::ChangeNew1 => Some(&mut self.change_new1),
+            InputFocus::ChangeNew2 => Some(&mut self.change_new2),
             InputFocus::NewName => Some(&mut self.new_name),
             InputFocus::Chat => Some(&mut self.chat_input),
             InputFocus::InputBox => self.input_box.as_mut().map(|b| &mut b.value),
+            InputFocus::Amount => self.amount_box.as_mut().map(|b| &mut b.value),
             InputFocus::None => None,
         }
     }
 
     fn on_text(&mut self, text: &str) {
-        if let Some(field) = self.focused_text() { field.push_str(text); }
+        if self.focus == InputFocus::Amount {
+            if let Some(box_state) = self.amount_box.as_mut() {
+                for c in text.chars().filter(|c| c.is_ascii_digit()) {
+                    if box_state.value.len() >= 10 { break; }
+                    box_state.value.push(c);
+                }
+                if let Ok(value) = box_state.value.parse::<u32>() {
+                    if value > box_state.max {
+                        box_state.value = box_state.max.to_string();
+                    }
+                }
+            }
+            return;
+        }
+        let limit = match self.focus {
+            InputFocus::LoginAccount | InputFocus::RegAccount | InputFocus::ChangeAccount =>
+                MAX_ACCOUNT_ID_LENGTH,
+            InputFocus::LoginPassword | InputFocus::RegPassword | InputFocus::RegConfirm
+            | InputFocus::ChangeCurrent | InputFocus::ChangeNew1 | InputFocus::ChangeNew2 =>
+                MAX_PASSWORD_LENGTH,
+            InputFocus::RegUserName => 20,
+            InputFocus::RegBirthDate => 10,
+            InputFocus::RegQuestion | InputFocus::RegAnswer => 30,
+            InputFocus::RegEmail => 50,
+            InputFocus::NewName => MAX_CHARACTER_NAME_LENGTH,
+            _ => usize::MAX,
+        };
+        if let Some(field) = self.focused_text() {
+            for c in text.chars() {
+                if field.chars().count() >= limit { break; }
+                if !c.is_control() { field.push(c); }
+            }
+        }
     }
 
     fn on_key(&mut self, code: Keycode, mods: Mod) {
         if self.door_opening { return; }
+        if self.amount_box.is_some() {
+            match code {
+                Keycode::Backspace => {
+                    if let Some(box_state) = self.amount_box.as_mut() { box_state.value.pop(); }
+                }
+                Keycode::Return => self.confirm_amount_box(),
+                _ => {}
+            }
+            return;
+        }
+        if self.input_box.is_some() {
+            match code {
+                Keycode::Backspace => { if let Some(b) = &mut self.input_box { b.value.pop(); } }
+                Keycode::Return => self.confirm_input_box(),
+                _ => {}
+            }
+            return;
+        }
+        if self.confirm_box.is_some() {
+            if matches!(code, Keycode::Return | Keycode::Space) {
+                self.confirm_message_box(true);
+            }
+            return;
+        }
         if self.screen == Screen::Game {
             // 原版 `CMain.KeyDown`：~ 键按住标记，用于 tilde 技能模式下触发第二栏。
             if code == Keycode::Grave {
@@ -2072,10 +2758,22 @@ impl App {
                 match self.screen {
                     Screen::Login if self.door_opening => {}
                     Screen::Login if self.register_open => self.register(),
-                    Screen::Login => self.login(),
-                    Screen::Select if self.create_open && !self.new_name.is_empty() => self.create_character(),
+                    Screen::Login if self.change_open => self.send_change_password(),
+                    Screen::Login => {
+                        if !valid_account_id_field(&self.account) {
+                            self.focus = InputFocus::LoginAccount;
+                        } else if !valid_password_field(&self.password) {
+                            self.focus = InputFocus::LoginPassword;
+                        } else {
+                            self.login();
+                        }
+                    }
+                    Screen::Select if self.confirm_box.is_some() => {}
+                    Screen::Select if self.create_open && valid_character_name_field(&self.new_name) => {
+                        self.create_character();
+                    }
                     Screen::Select if self.create_open => self.focus = InputFocus::NewName,
-                    Screen::Select => self.start_game(),
+                    Screen::Select if self.selected.is_some() && !self.entering_game => self.start_game(),
                     Screen::Game if !self.chat_input.is_empty() => {
                         let message = std::mem::take(&mut self.chat_input);
                         self.send(ClientMessage::Chat { message });
@@ -2327,26 +3025,45 @@ impl App {
     }
 
     fn create_character(&mut self) {
-        if self.new_name.trim().is_empty() {
-            self.status = "请输入角色名".into();
+        if !valid_character_name_field(&self.new_name) {
+            self.focus = InputFocus::NewName;
+            self.status = "角色名不可用".into();
             return;
         }
+        self.play_sound(10104);
         self.send(ClientMessage::NewCharacter {
-            name: self.new_name.trim().to_string(), gender: self.gender, class_id: self.class_id,
+            name: self.new_name.clone(), gender: self.gender, class_id: self.class_id,
         });
     }
 
     fn start_game(&mut self) {
+        if self.entering_game {
+            return;
+        }
         if let Some(index) = self.selected {
+            self.entering_game = true;
+            self.entering_spinner_at = Instant::now();
+            self.play_sound(10104);
             self.send(ClientMessage::StartGame { index });
         } else {
-            self.status = "请先选择或创建角色".into();
+            self.show_notice("请先选择或创建角色");
         }
     }
 
     /// ESC：按原版顺序逐层关闭最上层窗口；返回 true 表示应当退出游戏。
     pub(crate) fn escape_pressed(&mut self) -> bool {
         if self.door_opening {
+            false
+        } else if self.amount_box.is_some() {
+            self.amount_box = None;
+            self.focus = InputFocus::None;
+            false
+        } else if self.input_box.is_some() {
+            self.input_box = None;
+            self.focus = InputFocus::None;
+            false
+        } else if self.confirm_box.is_some() {
+            self.confirm_box = None;
             false
         } else if self.screen == Screen::Game {
             if self.input_box.is_some() {
@@ -2383,8 +3100,18 @@ impl App {
                 self.show_guild = false;
             } else if self.show_game_data {
                 self.show_game_data = false;
+            } else if self.game.storage_open {
+                self.game.storage_open = false;
+                self.game.storage_selected = None;
             } else if self.game.npc_dialog.is_some() {
-                self.game.npc_dialog = None;
+                if self.npc_sub_goods_open() {
+                    if let Some(dialog) = self.game.npc_dialog.as_mut() {
+                        dialog.sub_open = false;
+                        dialog.sub_selected = None;
+                    }
+                } else {
+                    self.close_npc_dialog();
+                }
             } else if self.show_option {
                 self.show_option = false;
                 self.volume_drag = None;
@@ -2402,6 +3129,14 @@ impl App {
             false
         } else if self.register_open {
             self.register_open = false;
+            self.focus = InputFocus::LoginAccount;
+            false
+        } else if self.change_open {
+            self.change_open = false;
+            self.focus = InputFocus::LoginAccount;
+            false
+        } else if self.input_key_open {
+            self.input_key_open = false;
             false
         } else if self.create_open {
             self.create_open = false;
@@ -2447,32 +3182,81 @@ impl App {
         }
     }
 
+    fn draw_image_alpha(&mut self, canvas: &mut Canvas<Window>, lib: &str, index: usize,
+                        x: i32, y: i32, offset: bool, alpha: u8, additive: bool) {
+        if alpha == 255 {
+            if additive { self.draw_image_add(canvas, lib, index, x, y, offset); }
+            else { self.draw_image(canvas, lib, index, x, y, offset); }
+            return;
+        }
+        let Some(texture) = self.gfx.image_with_alpha(lib, index, alpha, additive) else { return };
+        let (ox, oy) = if offset { self.gfx.image_offset(lib, index) } else { (0, 0) };
+        let query = texture.query();
+        let _ = canvas.copy(texture.as_ref(), None, Rect::new(
+            x + ox as i32, y + oy as i32, query.width, query.height,
+        ));
+        drop(texture);
+        self.gfx.reset_image_alpha(lib, index, additive);
+    }
+
+    /// 原版 `GameScene.NPCGoods` / `NPCPearlGoods` 的共同商品面板装载逻辑。
+    fn apply_npc_goods(&mut self, items: Vec<UserItemView>, rate: f32, panel_type: u8,
+                       hide_added_stats: Option<bool>, use_pearls: bool) {
+        let Some(dialog) = self.game.npc_dialog.as_mut() else { return };
+        dialog.goods = items;
+        dialog.rate = rate;
+        dialog.panel_type = panel_type;
+        if let Some(hide_added_stats) = hide_added_stats {
+            dialog.hide_added_stats = hide_added_stats;
+        }
+        dialog.use_pearls = use_pearls;
+        dialog.goods_start = 0;
+        dialog.goods_selected = None;
+        dialog.sub_open = false;
+        dialog.sub_goods.clear();
+        dialog.sub_start = 0;
+        dialog.sub_selected = None;
+        let goods = &dialog.goods;
+        let item_data = &self.game.item_data;
+        let mut display: Vec<usize> = Vec::new();
+        // 原版 NPCGoodsDialog.AddGoods：仅金币普通商店按模板去重；珍珠/二手/买回保留全部条目。
+        if panel_type == panel_type::BUY && !use_pearls {
+            for (i, item) in goods.iter().enumerate() {
+                if !display.iter().any(|&j| goods[j].item_index == item.item_index) {
+                    display.push(i);
+                }
+            }
+        } else {
+            display.extend(0..goods.len());
+            if panel_type == panel_type::BUY_SUB {
+                display.sort_by_key(|&i| {
+                    let item = &goods[i];
+                    user_item_price(item, item_data.get(&item.item_index))
+                });
+            }
+        }
+        dialog.display_goods = display;
+        dialog.goods_open = true;
+        self.show_bag = true;
+    }
+
     fn draw_text(&mut self, canvas: &mut Canvas<Window>, text: &str, x: i32, y: i32, size: u16, color: Color) {
         if let Some((texture, w, h)) = self.gfx.text(text, size, color) {
             let _ = canvas.copy(texture.as_ref(), None, Rect::new(x, y, w, h));
         }
     }
 
-    fn draw_button(&mut self, canvas: &mut Canvas<Window>, b: &Button, enabled: bool) {
-        let hover = b.hit(self.mouse.0, self.mouse.1);
-        let (fill, border) = if !enabled {
-            (Color::RGB(48, 48, 48), Color::RGB(80, 80, 80))
-        } else if hover {
-            (Color::RGB(84, 62, 30), Color::RGB(214, 172, 92))
+    /// 带原版输入校验边框色的输入框：空值灰色、非法红色、合法绿色（原版 MirTextBox.BorderColour）。
+    fn draw_validated_input(&mut self, canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32,
+                            text: &str, password: bool, empty: bool, valid: bool) {
+        let border = if empty {
+            Color::RGB(110, 110, 110)
+        } else if valid {
+            Color::RGB(40, 200, 40)
         } else {
-            (Color::RGB(48, 40, 28), Color::RGB(150, 118, 64))
+            Color::RGB(220, 40, 40)
         };
-        canvas.set_draw_color(fill);
-        let _ = canvas.fill_rect(Rect::new(b.x, b.y, b.w as u32, b.h as u32));
         canvas.set_draw_color(border);
-        let _ = canvas.draw_rect(Rect::new(b.x, b.y, b.w as u32, b.h as u32));
-        let tw = b.label.chars().count() as i32 * 11;
-        self.draw_text(canvas, &b.label, b.x + (b.w - tw).max(4) / 2, b.y + 5, 16, Color::RGB(240, 224, 184));
-    }
-
-    fn draw_input(&mut self, canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32,
-                  text: &str, password: bool, focused: bool) {
-        canvas.set_draw_color(if focused { Color::RGB(220, 190, 110) } else { Color::RGB(96, 90, 76) });
         let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
         canvas.set_draw_color(Color::RGB(24, 22, 20));
         let _ = canvas.fill_rect(Rect::new(x + 1, y + 1, (w - 2) as u32, (h - 2) as u32));
@@ -2506,11 +3290,127 @@ impl App {
         self.draw_image(canvas, lib, index, x, y, false);
     }
 
-    fn draw_panel(canvas: &mut Canvas<Window>, x: i32, y: i32, w: i32, h: i32) {
-        canvas.set_draw_color(Color::RGBA(24, 22, 20, 236));
-        let _ = canvas.fill_rect(Rect::new(x, y, w as u32, h as u32));
-        canvas.set_draw_color(Color::RGB(172, 138, 78));
-        let _ = canvas.draw_rect(Rect::new(x, y, w as u32, h as u32));
+    fn draw_version_label(&mut self, canvas: &mut Canvas<Window>) {
+        // 原版 LoginScene.Version：背景左下方小字，不带全宽状态条。
+        let y = SCREEN_H as i32 - 20;
+        self.draw_text(canvas, "版本：RustCrystal 正式 1.0", 5, y, 12, Color::RGB(225, 225, 225));
+    }
+
+    fn draw_login_box(&mut self, canvas: &mut Canvas<Window>, px: i32, py: i32) {
+        self.draw_image(canvas, "Prguse", 1084, px, py, false);
+        self.draw_image(canvas, "Title", 30, px + 98, py + 12, false);
+        self.draw_image(canvas, "Title", 31, px + 52, py + 83, false);
+        self.draw_image(canvas, "Title", 32, px + 43, py + 105, false);
+
+        let account_ok = valid_account_id_field(&self.account);
+        let password_ok = valid_password_field(&self.password);
+        self.draw_validated_input(canvas, px + 85, py + 85, 136, 18, &self.account.clone(), false,
+            self.account.is_empty(), account_ok);
+        self.draw_validated_input(canvas, px + 85, py + 108, 136, 18, &self.password.clone(), true,
+            self.password.is_empty(), password_ok);
+
+        let ready = account_ok && password_ok && self.login_ready && !self.enter_blocked_by_dialog();
+        // 原版 OKButton 显式 Size=42x42；图像帧本身为 48x45，命中区按 42x42。
+        self.draw_lib_button(canvas, "Title", 320, 321, 322, px + 227, py + 81, 42, 42, ready);
+        self.draw_lib_button(canvas, "Title", 323, 324, 325, px + 60, py + 163, 100, 25, true);
+        self.draw_lib_button(canvas, "Title", 326, 327, 328, px + 166, py + 163, 100, 25, true);
+        self.draw_lib_button(canvas, "Title", 332, 333, 334, px + 60, py + 189, 100, 25, true);
+        self.draw_lib_button(canvas, "Title", 329, 330, 331, px + 166, py + 189, 100, 25, true);
+    }
+
+    fn enter_blocked_by_dialog(&self) -> bool {
+        self.register_open || self.change_open || self.input_key_open
+    }
+
+    fn draw_register_box(&mut self, canvas: &mut Canvas<Window>, dx: i32, dy: i32) {
+        self.draw_image(canvas, "Prguse", 63, dx, dy, false);
+        let account_ok = valid_account_id_field(&self.reg_account);
+        let pw1_ok = valid_password_field(&self.reg_password);
+        let pw2_ok = valid_password_field(&self.reg_confirm) && self.reg_password == self.reg_confirm;
+        self.draw_validated_input(canvas, dx + 226, dy + 103, 136, 18, &self.reg_account.clone(), false,
+            self.reg_account.is_empty(), account_ok);
+        self.draw_validated_input(canvas, dx + 226, dy + 129, 136, 18, &self.reg_password.clone(), true,
+            self.reg_password.is_empty(), pw1_ok);
+        self.draw_validated_input(canvas, dx + 226, dy + 155, 136, 18, &self.reg_confirm.clone(), true,
+            self.reg_confirm.is_empty(), pw2_ok);
+        self.draw_validated_input(canvas, dx + 226, dy + 189, 136, 18, &self.reg_user_name.clone(), false,
+            self.reg_user_name.is_empty(), valid_optional_user_name(&self.reg_user_name));
+        self.draw_validated_input(canvas, dx + 226, dy + 215, 136, 18, &self.reg_birth_date.clone(), false,
+            self.reg_birth_date.is_empty(), parse_birth_date(&self.reg_birth_date).is_some());
+        self.draw_validated_input(canvas, dx + 226, dy + 250, 190, 18, &self.reg_question.clone(), false,
+            self.reg_question.is_empty(), valid_optional_question(&self.reg_question));
+        self.draw_validated_input(canvas, dx + 226, dy + 276, 190, 18, &self.reg_answer.clone(), true,
+            self.reg_answer.is_empty(), valid_optional_question(&self.reg_answer));
+        self.draw_validated_input(canvas, dx + 226, dy + 311, 136, 18, &self.reg_email.clone(), false,
+            self.reg_email.is_empty(), valid_optional_email(&self.reg_email));
+
+        // 原版说明框：尺寸 300x70，位于 (15,340)，随当前焦点字段切换。
+        let desc = match self.focus {
+            InputFocus::RegPassword | InputFocus::RegConfirm =>
+                "描述：密码。\n 可用字符：a-z A-Z 0-9。\n 长度：在 5 到 15 个字符之间。",
+            InputFocus::RegUserName =>
+                "描述：用户名。\n 可用字符：全部。\n 长度：在 0 到 20 个字符之间。\n 可选字段。",
+            InputFocus::RegBirthDate =>
+                "描述：出生日期。\n 格式：yyyy-MM-dd。\n 长度：10 个字符。\n 可选字段。",
+            InputFocus::RegQuestion =>
+                "描述：密保问题。\n 可用字符：全部。\n 长度：在 0 到 30 个字符之间。\n 可选字段。",
+            InputFocus::RegAnswer =>
+                "描述：密保答案。\n 可用字符：全部。\n 长度：在 0 到 30 个字符之间。\n 可选字段。",
+            InputFocus::RegEmail =>
+                "描述：电子邮件地址。\n 格式：Example@Example.Com。\n 最大长度：50 个字符。\n 可选字段。",
+            _ => "描述：账号ID。\n 可用字符：a-z A-Z 0-9。\n 长度：在 3 到 15 个字符之间。",
+        };
+        canvas.set_draw_color(Color::RGB(110, 110, 110));
+        let _ = canvas.draw_rect(Rect::new(dx + 15, dy + 340, 300, 70));
+        for (i, line) in desc.lines().enumerate() {
+            self.draw_text(canvas, line, dx + 20, dy + 345 + i as i32 * 15, 13, Color::RGB(225, 225, 225));
+        }
+        self.draw_lib_button(canvas, "Title", 200, 201, 202, dx + 135, dy + 425, 76, 25,
+            self.register_form_valid() && self.login_ready);
+        self.draw_lib_button(canvas, "Title", 203, 204, 205, dx + 409, dy + 425, 76, 25, true);
+    }
+
+    fn draw_change_password_box(&mut self, canvas: &mut Canvas<Window>, dx: i32, dy: i32) {
+        self.draw_image(canvas, "Prguse", 50, dx, dy, false);
+        let account_ok = valid_account_id_field(&self.change_account);
+        let current_ok = valid_password_field(&self.change_current);
+        let new1_ok = valid_password_field(&self.change_new1);
+        let new2_ok = valid_password_field(&self.change_new2) && self.change_new1 == self.change_new2;
+        self.draw_validated_input(canvas, dx + 178, dy + 75, 136, 18, &self.change_account.clone(), false,
+            self.change_account.is_empty(), account_ok);
+        self.draw_validated_input(canvas, dx + 178, dy + 113, 136, 18, &self.change_current.clone(), true,
+            self.change_current.is_empty(), current_ok);
+        self.draw_validated_input(canvas, dx + 178, dy + 151, 136, 18, &self.change_new1.clone(), true,
+            self.change_new1.is_empty(), new1_ok);
+        self.draw_validated_input(canvas, dx + 178, dy + 188, 136, 18, &self.change_new2.clone(), true,
+            self.change_new2.is_empty(), new2_ok);
+        let ready = account_ok && current_ok && new1_ok && new2_ok && self.login_ready;
+        self.draw_lib_button(canvas, "Title", 107, 108, 109, dx + 80, dy + 236, 84, 25, ready);
+        self.draw_lib_button(canvas, "Title", 110, 111, 112, dx + 222, dy + 236, 84, 25, true);
+    }
+
+    fn draw_input_key_panel(&mut self, canvas: &mut Canvas<Window>, dx: i32, dy: i32) {
+        self.draw_image(canvas, "Prguse", 1080, dx, dy, false);
+        // 原版 InputKeyDialog 坐标：Esc(12,12)，Del(140,76)，Rand(76,236)，Enter(140,236)。
+        self.draw_lib_button(canvas, "Title", 300, 301, 302, dx + 12, dy + 12, 32, 32, true);
+        self.draw_centered(canvas, "Esc", dx + 12, dy + 12, 32, 32, 12, Color::WHITE);
+        self.draw_lib_button(canvas, "Title", 303, 304, 305, dx + 140, dy + 76, 64, 32, true);
+        self.draw_centered(canvas, "删除", dx + 140, dy + 76, 64, 32, 12, Color::WHITE);
+        self.draw_lib_button(canvas, "Title", 309, 310, 311, dx + 76, dy + 236, 64, 32, true);
+        self.draw_centered(canvas, "随机", dx + 76, dy + 236, 64, 32, 12, Color::WHITE);
+        self.draw_lib_button(canvas, "Title", 306, 307, 308, dx + 140, dy + 236, 64, 32, true);
+        self.draw_centered(canvas, "回车", dx + 140, dy + 236, 64, 32, 12, Color::WHITE);
+
+        for (i, key) in self.input_key_numbers.clone().iter().enumerate() {
+            let (x, y) = (dx + 12 + (i % 6) as i32 * 32, dy + 44 + (i / 6) as i32 * 32);
+            self.draw_lib_button(canvas, "Prguse", 1081, 1082, 1083, x, y, 32, 30, true);
+            self.draw_centered(canvas, &key.to_string(), x, y, 32, 30, 13, Color::WHITE);
+        }
+        for (i, key) in self.input_key_letters.clone().iter().enumerate() {
+            let (x, y) = (dx + 12 + (i % 6) as i32 * 32, dy + 108 + (i / 6) as i32 * 32);
+            self.draw_lib_button(canvas, "Prguse", 1081, 1082, 1083, x, y, 32, 30, true);
+            self.draw_centered(canvas, &key.to_string(), x, y, 32, 30, 13, Color::WHITE);
+        }
     }
 
     fn draw_login(&mut self, canvas: &mut Canvas<Window>) {
@@ -2522,50 +3422,28 @@ impl App {
             return;
         }
 
-        if !self.register_open {
-            let (px, py) = LOGIN_PANEL;
-            self.draw_image(canvas, "Prguse", 1084, px, py, false);
-            self.draw_image(canvas, "Title", 30, px + 98, py + 12, false);
-            self.draw_image(canvas, "Title", 31, px + 52, py + 83, false);
-            self.draw_image(canvas, "Title", 32, px + 43, py + 105, false);
-
-            self.draw_input(canvas, px + 85, py + 85, 136, 18, &self.account.clone(), false,
-                self.focus == InputFocus::LoginAccount);
-            self.draw_input(canvas, px + 85, py + 108, 136, 18, &self.password.clone(), true,
-                self.focus == InputFocus::LoginPassword);
-
-            let ready = !self.account.trim().is_empty() && !self.password.is_empty();
-            self.draw_lib_button(canvas, "Title", 320, 321, 322,
-                px + 227, py + 81, 48, 45, ready);
-            self.draw_lib_button(canvas, "Title", 323, 324, 325,
-                px + 60, py + 163, 100, 25, true);
-            self.draw_lib_button(canvas, "Title", 326, 327, 328,
-                px + 166, py + 163, 100, 25, true);
-            self.draw_lib_button(canvas, "Title", 332, 333, 334,
-                px + 60, py + 189, 100, 25, true);
-            self.draw_lib_button(canvas, "Title", 329, 330, 331,
-                px + 166, py + 189, 100, 25, true);
+        if !self.login_ready {
+            // 原版连接阶段：背景上显示“正在尝试连接服务器”消息框，登录框尚不可操作。
+            let (mx, my) = ui::message_origin();
+            self.draw_image(canvas, "Prguse", 360, mx, my, false);
+            self.draw_centered(canvas, "正在尝试连接服务器。", mx + 30, my + 40, 390, 80, 14,
+                Color::WHITE);
+            self.draw_lib_button(canvas, "Title", 210, 211, 212, mx + 360, my + 157, 76, 25, true);
+        } else if self.change_open {
+            self.draw_change_password_box(canvas, (SCREEN_W as i32 - 348) / 2, (SCREEN_H as i32 - 268) / 2);
+        } else if self.register_open {
+            self.draw_register_box(canvas, REGISTER_DIALOG.0, REGISTER_DIALOG.1);
         } else {
-            let (dx, dy) = REGISTER_DIALOG;
-            self.draw_image(canvas, "Prguse", 63, dx, dy, false);
-            // 面板自带 ACCOUNT (ID) / PASSWORD / CONFIRM 标签，这里不再叠画中文标签以免压字。
-            self.draw_input(canvas, dx + 226, dy + 103, 136, 18, &self.reg_account.clone(), false,
-                self.focus == InputFocus::RegAccount);
-            self.draw_input(canvas, dx + 226, dy + 129, 136, 18, &self.reg_password.clone(), true,
-                self.focus == InputFocus::RegPassword);
-            self.draw_input(canvas, dx + 226, dy + 155, 136, 18, &self.reg_confirm.clone(), true,
-                self.focus == InputFocus::RegConfirm);
-            self.draw_lib_button(canvas, "Title", 200, 201, 202,
-                dx + 135, dy + 425, 76, 25, true);
-            self.draw_lib_button(canvas, "Title", 203, 204, 205,
-                dx + 409, dy + 425, 76, 25, true);
+            self.draw_login_box(canvas, LOGIN_PANEL.0, LOGIN_PANEL.1);
+            if self.input_key_open {
+                self.draw_input_key_panel(canvas, (SCREEN_W as i32 - 216) / 2 + 285,
+                    (SCREEN_H as i32 - 278) / 2 + 150);
+            }
         }
-
-        let bar_y = SCREEN_H as i32 - 28;
-        Self::draw_panel(canvas, 0, bar_y, SCREEN_W as i32, 28);
-        self.draw_text(canvas, &self.status.clone(), 12, bar_y + 6, 15, Color::RGB(240, 206, 128));
-        self.draw_text(canvas, "RustCrystal SDL3 · 1.0", SCREEN_W as i32 - 190, bar_y + 6, 13,
-            Color::RGB(150, 142, 122));
+        self.draw_version_label(canvas);
+        if let Some(state) = self.confirm_box.clone() {
+            self.draw_message_box(canvas, &state);
+        }
         canvas.present();
     }
 
@@ -2573,18 +3451,7 @@ impl App {
         self.draw_image(canvas, "Prguse", 65, 0, 0, false);
         self.draw_image(canvas, "Title", 40, 468, 20, false);
         // 服务器名标签（原版 ServerLabel，水平居中于 155x17 区域）。
-        self.draw_text(canvas, "热血传奇", 485, 62, 17, Color::RGB(232, 210, 160));
-        // 状态提示框放在顶部“热血传奇”名称下方居中（原版选人界面底部无状态条，底部留给 5 个按钮）。
-        let (sx, sy, sw, sh) = (412, 90, 200, 24);
-        Self::draw_panel(canvas, sx, sy, sw, sh);
-        let status: String = {
-            let mut s: String = self.status.chars().take(13).collect();
-            if self.status.chars().count() > 13 { s.push('…'); }
-            s
-        };
-        let tw = status.chars().count() as i32 * 14;
-        self.draw_text(canvas, &status, sx + (sw - tw).max(4) / 2, sy + 5, 14,
-            Color::RGB(240, 206, 128));
+        self.draw_centered(canvas, "热血传奇", 432, 60, 155, 17, 15, Color::RGB(232, 210, 160));
 
         let entries: Vec<_> = self.characters.iter().take(4).cloned().collect();
         for (i, info) in entries.iter().enumerate() {
@@ -2607,23 +3474,31 @@ impl App {
         if let Some(info) = entries.iter().find(|c| Some(c.index) == self.selected) {
             let base = select_anim_index(info.class_id, info.gender);
             let frame = base + self.select_frame;
-            self.draw_image(canvas, "ChrSel", frame, 260, 420, true);
-            self.draw_image_add(canvas, "ChrSel", frame + 560, 260, 420, true);
-            let last = if info.last_access > 0 { "已记录" } else { "从未登录" };
-            self.draw_text(canvas, "上次登录", 200, 609, 14, Color::RGB(204, 190, 160));
-            self.draw_text(canvas, last, 265, 609, 14, Color::RGB(232, 216, 184));
+            // 原版 CharacterDisplay：16 帧 × 250ms，FadeInDelay=75ms、FadeInRate=0.1。
+            let alpha = ((self.select_fade as u16 * 255 + 5) / 10).min(255) as u8;
+            self.draw_image_alpha(canvas, "ChrSel", frame, 260, 420, true, alpha, false);
+            self.draw_image_alpha(canvas, "ChrSel", frame + 560, 260, 420, true, alpha, true);
+            let last = format_last_access(info.last_access);
+            self.draw_text(canvas, "最后在线:", 200, 609, 14, Color::RGB(204, 190, 160));
+            self.draw_text(canvas, &last, 265, 609, 14, Color::RGB(232, 216, 184));
         }
 
         let xpoints = (SCREEN_W as i32 - 200) / 5;
         let bx = |p: i32| 100 + xpoints * p - xpoints / 2 - 50;
         let by = SCREEN_H as i32 - 32;
         let has_char = self.selected.is_some();
-        self.draw_lib_button(canvas, "Title", 340, 341, 342, bx(1), by, 100, 25, has_char);
-        self.draw_lib_button(canvas, "Title", 343, 344, 345, bx(2), by, 100, 25,
-            self.characters.len() < 4);
-        self.draw_lib_button(canvas, "Title", 346, 347, 348, bx(3), by, 100, 25, has_char);
+        self.draw_lib_button(canvas, "Title", 340, 341, 342, bx(1), by, 100, 25,
+            has_char && !self.entering_game);
+        // 原版 NewCharacterButton / DeleteCharacterButton 始终保持 Enabled=true。
+        self.draw_lib_button(canvas, "Title", 343, 344, 345, bx(2), by, 100, 25, true);
+        self.draw_lib_button(canvas, "Title", 346, 347, 348, bx(3), by, 100, 25, true);
         self.draw_lib_button(canvas, "Title", 349, 350, 351, bx(4), by, 100, 25, true);
         self.draw_lib_button(canvas, "Title", 352, 353, 354, bx(5), by, 100, 25, true);
+
+        if self.entering_game {
+            let frame = 940 + ((self.entering_spinner_at.elapsed().as_millis() / 100) as usize % 9);
+            self.draw_image(canvas, "Prguse", frame, 470, 680, false);
+        }
 
         if self.create_open {
             let (dx, dy) = CREATE_DIALOG;
@@ -2637,8 +3512,9 @@ impl App {
                 self.draw_image_add(canvas, "ChrSel", frame + 560, dx + 120, dy + 250, true);
             }
 
-            self.draw_input(canvas, dx + 325, dy + 268, 240, 20, &self.new_name.clone(), false,
-                self.focus == InputFocus::NewName);
+            let name_valid = valid_character_name_field(&self.new_name);
+            self.draw_validated_input(canvas, dx + 325, dy + 268, 240, 20, &self.new_name.clone(),
+                false, self.new_name.is_empty(), name_valid);
 
             let class_normals = [2426usize, 2429, 2432, 2435, 2438];
             for (i, normal) in class_normals.iter().enumerate() {
@@ -2654,16 +3530,25 @@ impl App {
                 self.draw_lib_toggle(canvas, "Prguse", *normal, normal + 1, normal + 2,
                     x, dy + 343, 44, 42, true, active);
             }
-            // 职业说明位于右上说明框内（原版 MirLabel 位置 279,70，尺寸 278x170）。
-            self.draw_text(canvas, class_description(self.class_id), dx + 280, dy + 76, 14,
-                Color::RGB(206, 194, 166));
+            // 职业说明位于右上说明框内（原版 MirLabel 位置 279,70，尺寸 278x170，自动换行）。
+            for (line_no, line) in wrap_cjk(class_description(self.class_id), 19).into_iter().enumerate() {
+                if line_no >= 9 { break; }
+                self.draw_text(canvas, &line, dx + 280, dy + 76 + line_no as i32 * 17, 14,
+                    Color::RGB(206, 194, 166));
+            }
 
             self.draw_lib_button(canvas, "Title", 360, 361, 362,
-                dx + 160, dy + 425, 60, 25, !self.new_name.trim().is_empty());
+                dx + 160, dy + 425, 60, 25, name_valid);
             self.draw_lib_button(canvas, "Title", 280, 281, 282,
                 dx + 425, dy + 425, 60, 25, true);
         }
 
+        if let Some(state) = self.confirm_box.clone() {
+            self.draw_message_box(canvas, &state);
+        }
+        if let Some(state) = self.input_box.clone() {
+            self.draw_input_box(canvas, &state);
+        }
         canvas.present();
     }
 
@@ -3335,22 +4220,360 @@ impl App {
         canvas.present();
     }
 
-    fn draw_npc_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog) {
-        let (x, y) = (260, 110);
-        canvas.set_draw_color(Color::RGBA(26, 24, 22, 242));
-        let _ = canvas.fill_rect(Rect::new(x, y, 500, 320));
-        canvas.set_draw_color(Color::RGB(180, 148, 88));
-        let _ = canvas.draw_rect(Rect::new(x, y, 500, 320));
-        let mut iy = y + 12;
-        for line in &dialog.lines {
-            for part in parse_dialog_parts(line) {
-                let color = if part.key.is_some() { Color::RGB(255, 224, 128) } else { Color::RGB(228, 216, 188) };
-                self.draw_text(canvas, &part.text, x + 12, iy, 15, color);
-                iy += 22;
+    fn text_width(&mut self, text: &str, size: u16) -> i32 {
+        self.gfx.text(text, size, Color::WHITE).map(|(_, w, _)| w as i32).unwrap_or(0)
+    }
+
+    /// 原版 `NPCDialog.NewText`：8 行可视、420px 自动换行、`<文字/@KEY>` 行内黄色按钮。
+    fn npc_layout_tokens(&mut self, lines: &[String], scroll: usize) -> Vec<NpcDrawToken> {
+        let (text_lines, _) = extract_npc_big_buttons(lines);
+        let mut out = Vec::new();
+        let mut row = 0i32;
+        for line in text_lines.iter().skip(scroll) {
+            if row >= 8 { break; }
+            let mut x = 8i32;
+            for token in parse_npc_tokens(line) {
+                match token {
+                    NpcToken::Text { text, color } => {
+                        for ch in text.chars() {
+                            let piece = ch.to_string();
+                            let w = self.text_width(&piece, 12);
+                            if x + w > 428 && x > 8 {
+                                row += 1;
+                                x = 8;
+                                if row >= 8 { break; }
+                            }
+                            let y = 34 + row * 18;
+                            out.push(NpcDrawToken { text: piece, key: None, link: None, color, x, y, w });
+                            x += w;
+                        }
+                    }
+                    NpcToken::Link { link } => {
+                        let display = self.npc_link_display(&link);
+                        for ch in display.chars() {
+                            let piece = ch.to_string();
+                            let w = self.text_width(&piece, 12);
+                            if x + w > 428 && x > 8 {
+                                row += 1;
+                                x = 8;
+                                if row >= 8 { break; }
+                            }
+                            let y = 34 + row * 18;
+                            out.push(NpcDrawToken {
+                                text: piece, key: None, link: Some(link.clone()),
+                                color: Color::RGB(0, 255, 255), x, y, w,
+                            });
+                            x += w;
+                        }
+                    }
+                    NpcToken::Button { label, key } => {
+                        let w = self.text_width(&label, 12);
+                        if x + w > 428 && x > 8 {
+                            row += 1;
+                            x = 8;
+                            if row >= 8 { break; }
+                        }
+                        let y = 34 + row * 18;
+                        out.push(NpcDrawToken {
+                            text: label, key: Some(key), link: None,
+                            color: Color::RGB(255, 224, 64), x, y, w,
+                        });
+                        x += w;
+                    }
+                }
+            }
+            row += 1;
+        }
+        out
+    }
+
+    /// 原版 `NPCDialog.GetDisplayNameForLink`：优先脚本自带名称，否则查本地定义表。
+    pub(crate) fn npc_link_display(&self, link: &NpcLink) -> String {
+        if let Some(name) = &link.name {
+            return name.clone();
+        }
+        match link.kind {
+            npc_link_kind::MONSTER => self.game.monster_data.get(&link.idx)
+                .map(|m| m.name.clone()).unwrap_or_else(|| format!("Monster {}", link.idx)),
+            npc_link_kind::NPC => self.game.npc_info.get(&link.idx)
+                .map(|n| n.name.clone()).unwrap_or_else(|| format!("NPC {}", link.idx)),
+            npc_link_kind::ITEM => self.game.item_data.get(&link.idx)
+                .map(|i| i.name.clone()).unwrap_or_else(|| format!("物品 {}", link.idx)),
+            _ => link.idx.to_string(),
+        }
+    }
+
+    /// 原版 `NPCDialog.ShowTooltip` 的内容与图标：
+    /// 标题（黄）+ 多行属性（白）+ 物品/怪物/NPC 图标。
+    pub(crate) fn npc_link_tooltip(&self, link: &NpcLink) -> (String, Vec<String>, Option<(String, u16)>) {
+        let unknown = match link.kind {
+            npc_link_kind::MONSTER => format!("怪物编号: {}", link.idx),
+            npc_link_kind::NPC => format!("NPC编号: {}", link.idx),
+            _ => format!("物品编号: {}", link.idx),
+        };
+        match link.kind {
+            npc_link_kind::MONSTER => {
+                let Some(m) = self.game.monster_data.get(&link.idx) else {
+                    return (unknown, vec!["正在加载怪物信息...".into()], None);
+                };
+                let lines = vec![
+                    format!("等级: {}", m.level),
+                    format!("生命: {}", m.max_hp),
+                    format!("经验: {}", m.exp),
+                    format!("攻击: {}~{}", m.min_dc, m.max_dc),
+                    "魔法: 0~0".to_string(),
+                    format!("物防: {}~{}", m.min_ac, m.max_ac),
+                    format!("魔防: {}~{}", m.min_mac, m.max_mac),
+                ];
+                let image = gfx::monster_lib_name(m.image).map(|lib| (lib, 20u16));
+                (m.name.clone(), lines, image)
+            }
+            npc_link_kind::NPC => {
+                let Some(n) = self.game.npc_info.get(&link.idx) else {
+                    return (unknown, vec!["正在加载NPC信息...".into()], None);
+                };
+                let map = if n.map_file.is_empty() { "未知地图".to_string() } else { n.map_file.clone() };
+                let lines = vec![
+                    format!("名称: {}", n.name),
+                    format!("位置: {map}"),
+                    format!("坐标: ({}, {})", n.x, n.y),
+                ];
+                let image = gfx::npc_lib_name(n.image).map(|lib| (lib, 0u16));
+                (n.name.clone(), lines, image)
+            }
+            npc_link_kind::ITEM => {
+                let Some(item) = self.game.item_data.get(&link.idx) else {
+                    return (unknown, vec!["正在加载物品信息...".into()], None);
+                };
+                let mut lines = Vec::new();
+                let kind_name = match item.kind {
+                    0 => "武器", 1 => "衣服", 2 => "头盔", 3 => "项链", 4 => "手镯",
+                    5 => "戒指", 6 => "护身符", 7 => "腰带", 8 => "靴子", 9 => "宝石",
+                    10 => "消耗品", 11 => "书籍", 12 => "任务物品", _ => "",
+                };
+                if !kind_name.is_empty() {
+                    lines.push(format!("类型: {kind_name}"));
+                }
+                if item.required_level > 0 {
+                    lines.push(format!("等级要求 : {}", item.required_level));
+                }
+                if item.required_class > 0 {
+                    let cls = match item.required_class {
+                        1 => "战士", 2 => "法师", 3 => "道士", 4 => "弓手", 5 => "刺客", _ => "",
+                    };
+                    if !cls.is_empty() { lines.push(format!("职业要求 : {cls}")); }
+                }
+                (item.name.clone(), lines, Some(("Items".into(), item.image)))
+            }
+            _ => (unknown, Vec::new(), None),
+        }
+    }
+
+    fn draw_npc_goods_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog,
+                              y: i32, sub: bool) {
+        let indices = if sub { dialog.sub_goods.clone() } else { dialog.display_goods.clone() };
+        let start = if sub { dialog.sub_start } else { dialog.goods_start };
+        let selected = if sub { dialog.sub_selected } else { dialog.goods_selected };
+        let (mx, my) = (0i32, y);
+        self.draw_image(canvas, "Prguse", 1000, mx, my, false);
+        let title_idx = if dialog.panel_type == panel_type::CRAFT { 12 } else { 27 };
+        self.draw_image(canvas, "Title", title_idx, mx + 20, my + 9, false);
+        self.draw_lib_button(canvas, "Prguse2", 360, 361, 362, mx + 217, my + 3, 24, 21, true);
+        if dialog.panel_type != panel_type::CRAFT {
+            self.draw_lib_button(canvas, "Title", 312, 313, 314, mx + 77, my + 304, 80, 25, true);
+        }
+        if indices.len() > 8 {
+            self.draw_lib_button(canvas, "Prguse2", 197, 198, 199, mx + 219, my + 35, 16, 14, true);
+            self.draw_lib_button(canvas, "Prguse2", 207, 208, 209, mx + 219, my + 284, 16, 14, true);
+            let interval = 108 / (indices.len() as i32 - 8).max(1);
+            let bar_y = (49 + start as i32 * interval).clamp(49, 233 - 18);
+            self.draw_lib_button(canvas, "Prguse2", 205, 206, 206, mx + 219, my + bar_y, 12, 18, true);
+        }
+        for row in 0..8usize {
+            let Some(&goods_index) = indices.get(start + row) else { break };
+            let Some(item) = dialog.goods.get(goods_index) else { continue };
+            let cx = mx + 10;
+            let cy = my + 34 + row as i32 * 33;
+            if selected == Some(goods_index) {
+                canvas.set_draw_color(Color::RGB(0, 255, 0));
+                let _ = canvas.draw_rect(Rect::new(cx, cy, 205, 32));
+                let _ = canvas.draw_line((cx + 40, cy), (cx + 40, cy + 32));
+            }
+            let idx = item.image as usize;
+            let (tw, th) = self.gfx.true_size("Items", idx);
+            let ix = cx + (40 - tw) / 2;
+            let iy = cy + (32 - th) / 2;
+            self.draw_image(canvas, "Items", idx, ix, iy, false);
+            if item.count > 1 {
+                self.draw_text(canvas, &item.count.to_string(), cx + 23, cy + 17, 10,
+                    Color::RGB(255, 255, 0));
+            }
+            self.draw_text(canvas, &item.name, cx + 44, cy, 12, Color::WHITE);
+            let info = self.game.item_data.get(&item.item_index);
+            let price = (user_item_price(item, info) as f32 * dialog.rate) as u32;
+            let price_text = if dialog.use_pearls {
+                format!("价格：{price} 颗珍珠")
+            } else {
+                format!("价格：{price} 金币")
+            };
+            self.draw_text(canvas, &price_text, cx + 44, cy + 14, 11,
+                Color::RGB(220, 220, 220));
+            let multiple = dialog.goods.iter().filter(|g| g.item_index == item.item_index).count() > 1;
+            if !sub && multiple {
+                self.draw_image(canvas, "Prguse", 550, cx + 190, cy + 5, false);
             }
         }
-        let close = Button::new(x + 200, y + 282, 100, 28, "关闭");
-        self.draw_button(canvas, &close, true);
+    }
+
+    fn drop_panel_info(&mut self, dialog: &NpcDialog) -> String {
+        let prefix = match dialog.drop_type {
+            panel_type::SELL => "出售：",
+            panel_type::REPAIR => "修理：",
+            panel_type::SPECIAL_REPAIR => "特殊修理：",
+            _ => return String::new(),
+        };
+        let Some(uid) = dialog.drop_selected else { return prefix.to_string() };
+        let Some(item) = self.inventory_item_by_uid(uid).cloned() else { return prefix.to_string() };
+        let info = self.game.item_data.get(&item.item_index);
+        let text = match dialog.drop_type {
+            panel_type::SELL => (user_item_price(&item, info) / 2) as f32 * dialog.rate,
+            panel_type::REPAIR => user_item_repair_price(&item, info) as f32 * dialog.rate,
+            panel_type::SPECIAL_REPAIR => user_item_repair_price(&item, info) as f32 * 3.0 * dialog.rate,
+            _ => 0.0,
+        };
+        format!("{prefix}{}{}", text as u32, "金币")
+    }
+
+    fn inventory_item_by_uid(&self, unique_id: u64) -> Option<&UserItemView> {
+        self.game.inventory.iter().find(|it| it.unique_id == unique_id && it.unique_id != 0)
+    }
+
+    fn draw_npc_drop_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog, y: i32) {
+        if !dialog.drop_open { return; }
+        let (dx, dy) = (264i32, y);
+        self.draw_image(canvas, "Prguse2", 351, dx, dy, false);
+        let info = self.drop_panel_info(dialog);
+        self.draw_text(canvas, &info, dx + 30, dy + 10, 12, Color::WHITE);
+        let hold_normal = if dialog.drop_hold { 295 } else { 293 };
+        self.draw_lib_button(canvas, "Title", hold_normal, 294, 295, dx + 114, dy + 36, 48, 25, true);
+        self.draw_lib_button(canvas, "Title", 290, 291, 292, dx + 114, dy + 62, 48, 25, true);
+        if let Some(uid) = dialog.drop_selected {
+            if let Some(item) = self.inventory_item_by_uid(uid).cloned() {
+                canvas.set_draw_color(Color::RGB(0, 255, 0));
+                let _ = canvas.draw_rect(Rect::new(dx + 38, dy + 72, 36, 32));
+                let idx = item.image as usize;
+                let (tw, th) = self.gfx.true_size("Items", idx);
+                let ix = dx + 38 + (36 - tw) / 2;
+                let iy = dy + 72 + (32 - th) / 2;
+                self.draw_image(canvas, "Items", idx, ix, iy, false);
+            }
+        }
+    }
+
+    fn draw_amount_box(&mut self, canvas: &mut Canvas<Window>) {
+        let Some(state) = self.amount_box.clone() else { return };
+        let (dx, dy) = ((SCREEN_W as i32 - 204) / 2, (SCREEN_H as i32 - 109) / 2);
+        self.draw_image(canvas, "Prguse", 238, dx, dy, false);
+        self.draw_text(canvas, &state.title, dx + 19, dy + 8, 12, Color::WHITE);
+        let (tw, th) = self.gfx.true_size("Items", state.image as usize);
+        let ix = dx + 15 + (38 - tw) / 2;
+        let iy = dy + 34 + (34 - th) / 2;
+        self.draw_image(canvas, "Items", state.image as usize, ix, iy, false);
+        let parsed = state.value.parse::<u32>().ok();
+        let border = match parsed {
+            Some(v) if v == state.max => Color::RGB(255, 165, 0),
+            Some(v) if v >= state.min => Color::RGB(0, 255, 0),
+            _ => Color::RGB(255, 0, 0),
+        };
+        canvas.set_draw_color(border);
+        let _ = canvas.draw_rect(Rect::new(dx + 58, dy + 43, 132, 19));
+        canvas.set_draw_color(Color::RGB(24, 22, 20));
+        let _ = canvas.fill_rect(Rect::new(dx + 59, dy + 44, 130, 17));
+        if self.focus == InputFocus::Amount {
+            let caret = if SystemTime::now().duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_millis() / 500) % 2 == 0).unwrap_or(true) { "|" } else { "" };
+            self.draw_text(canvas, &format!("{}{}", state.value, caret), dx + 62, dy + 46, 12, Color::WHITE);
+        } else {
+            self.draw_text(canvas, &state.value, dx + 62, dy + 46, 12, Color::WHITE);
+        }
+        self.draw_lib_button(canvas, "Title", 200, 201, 202, dx + 23, dy + 76, 76, 25,
+            parsed.is_some());
+        self.draw_lib_button(canvas, "Title", 203, 204, 205, dx + 110, dy + 76, 76, 25, true);
+        self.draw_lib_button(canvas, "Prguse2", 360, 361, 362, dx + 180, dy + 3, 24, 21, true);
+    }
+
+    fn draw_npc_dialog(&mut self, canvas: &mut Canvas<Window>, dialog: &NpcDialog) {
+        let (text_lines, buttons) = extract_npc_big_buttons(&dialog.lines);
+        let (_, has_text, big_y, total_height) = npc_big_button_layout(&dialog.lines);
+        let scrollable = text_lines.len() > 8;
+        self.draw_image(canvas, "Prguse", if scrollable { 385 } else { 384 }, 0, 0, false);
+        let name = self.game.npcs.get(&dialog.object_id)
+            .map(|n| n.name.split('_').next().unwrap_or(&n.name).to_string())
+            .unwrap_or_default();
+        if !name.is_empty() {
+            self.draw_text(canvas, &name, 30, 6, 13, Color::RGB(222, 184, 135));
+        }
+        let tokens = self.npc_layout_tokens(&dialog.lines, dialog.scroll);
+        for token in tokens {
+            let color = if token.key.is_some() {
+                let hovered = Rect::new(token.x, token.y, token.w.max(1) as u32, 18)
+                    .contains((self.mouse.0 as i32, self.mouse.1 as i32));
+                if hovered { Color::RGB(255, 0, 0) } else { Color::RGB(255, 224, 64) }
+            } else if token.link.is_some() {
+                let hovered = Rect::new(token.x, token.y, token.w.max(1) as u32, 18)
+                    .contains((self.mouse.0 as i32, self.mouse.1 as i32));
+                if hovered { Color::RGB(255, 165, 0) } else { Color::RGB(0, 255, 255) }
+            } else {
+                token.color
+            };
+            self.draw_text(canvas, &token.text, token.x, token.y, 12, color);
+        }
+        self.draw_lib_button(canvas, "Prguse2", 360, 361, 362, 413, 3, 24, 21, true);
+        self.draw_lib_button(canvas, "Prguse2", 257, 258, 259, 390, 3, 24, 21, true);
+        if scrollable {
+            self.draw_lib_button(canvas, "Prguse2", 197, 198, 199, 417, 34, 16, 14, true);
+            self.draw_lib_button(canvas, "Prguse2", 207, 208, 209, 417, 175, 16, 14, true);
+            let interval = 108 / (text_lines.len() as i32 - 8).max(1);
+            let bar_y = (48 + dialog.scroll as i32 * interval).clamp(47, 155);
+            self.draw_lib_button(canvas, "Prguse2", 205, 206, 206, 417, bar_y, 12, 18, true);
+        }
+        if !buttons.is_empty() {
+            let minimum = if has_text { 0 } else { 4 };
+            let count = buttons.len().max(minimum);
+            let rows = count.min(8);
+            let mut offset = 0i32;
+            for i in 0..rows {
+                let idx = if count == 1 { 836 } else if i == 0 { 838 } else if i == count - 1 { 840 } else { 839 };
+                let bg_x = 1 + if count == 1 { -1 } else { 0 };
+                self.draw_image(canvas, "Title", idx, bg_x, big_y + offset, false);
+                offset += match idx { 836 => 47, 838 => 43, 840 => 44, _ => 40 };
+            }
+            self.draw_image(canvas, "Title", 837, 0, big_y + offset, false);
+            for row in 0..8usize {
+                let Some(button) = buttons.get(dialog.big_scroll + row) else { break };
+                let bx = 98i32;
+                let by = big_y + 7 + row as i32 * 40;
+                let hit = Rect::new(bx, by, 252, 33).contains((self.mouse.0 as i32, self.mouse.1 as i32));
+                let frame = if self.mouse_down && hit { 843 } else if hit { 842 } else { 841 };
+                self.draw_image(canvas, "Title", frame, bx, by, false);
+                self.draw_centered(canvas, &button.label, bx, by + 4, 252, 25, 12, button.color);
+            }
+            if buttons.len() > 8 {
+                self.draw_lib_button(canvas, "Prguse2", 197, 198, 199, 1 + 438 - 26, big_y + 17, 16, 14, true);
+                self.draw_lib_button(canvas, "Prguse2", 207, 208, 209, 1 + 438 - 26,
+                    big_y + (total_height - big_y) - 57, 16, 14, true);
+            }
+        }
+        if dialog.goods_open {
+            self.draw_npc_goods_dialog(canvas, dialog, total_height, false);
+            if dialog.sub_open {
+                self.draw_npc_goods_dialog(canvas, dialog, total_height, true);
+            }
+        }
+        if dialog.drop_open {
+            self.draw_npc_drop_dialog(canvas, dialog, total_height);
+        }
+        self.draw_amount_box(canvas);
     }
 }
 
@@ -3359,29 +4582,492 @@ impl App {
 // ---------------------------------------------------------------------------
 
 impl App {
+    fn npc_call(&mut self, dialog: &NpcDialog, key: &str) {
+        if key.eq_ignore_ascii_case("@exit") {
+            self.close_npc_dialog();
+            return;
+        }
+        let now = Instant::now();
+        if now < self.npc_click_at {
+            return;
+        }
+        self.npc_click_at = now + Duration::from_secs(5);
+        self.play_sound(10103);
+        self.send(ClientMessage::CallNpc { object_id: dialog.object_id, key: key.to_string() });
+    }
+
+    fn npc_buy_selected(&mut self, sub: bool) {
+        let Some(dialog) = self.game.npc_dialog.clone() else { return };
+        let selected = if sub { dialog.sub_selected } else { dialog.goods_selected };
+        let Some(goods_index) = selected else { return };
+        let Some(item) = dialog.goods.get(goods_index).cloned() else { return };
+        // 原版 NPCGoodsDialog.CheckSubGoods：珍珠商店不开包装子列表。
+        if !sub && dialog.panel_type == panel_type::BUY && !dialog.use_pearls {
+            let matching: Vec<usize> = dialog.goods.iter().enumerate()
+                .filter(|(_, g)| g.item_index == item.item_index)
+                .map(|(i, _)| i).collect();
+            if matching.len() > 1 || dialog.sub_open {
+                let mut sorted = matching;
+                sorted.sort_by_key(|&i| {
+                    let g = &dialog.goods[i];
+                    user_item_price(g, self.game.item_data.get(&g.item_index))
+                });
+                if let Some(d) = self.game.npc_dialog.as_mut() {
+                    d.sub_open = true;
+                    d.sub_goods = sorted;
+                    d.sub_start = 0;
+                    d.sub_selected = None;
+                }
+                return;
+            }
+        }
+        let info = self.game.item_data.get(&item.item_index).cloned();
+        let stack_size = info.as_ref().map(|i| i.stack_size).unwrap_or(1).max(1);
+        let total = user_item_price(&item, info.as_ref());
+        let unit_price = ((total as f64 / item.count.max(1) as f64) * dialog.rate as f64) as u64;
+        let unit_price = unit_price.max(0);
+        let buy_panel = if dialog.panel_type == panel_type::BUY_SUB {
+            panel_type::BUY_SUB
+        } else {
+            panel_type::BUY
+        };
+        let balance = if dialog.use_pearls {
+            self.game.pearl_count.max(0) as u64
+        } else {
+            self.game.gold as u64
+        };
+        let lack_text = if dialog.use_pearls { "你的珍珠不足。" } else { "金币不足。" };
+        if stack_size > 1 {
+            let affordable = if unit_price > 0 {
+                (balance / unit_price).min(stack_size as u64)
+            } else {
+                stack_size as u64
+            };
+            let max_quantity = affordable.min(u16::MAX as u64) as u32;
+            if max_quantity == 0 {
+                self.push_hint(lack_text);
+                return;
+            }
+            let default_amount = (item.count as u32).min(max_quantity).max(1);
+            self.open_amount_box("购买数量：", item.image, max_quantity, default_amount,
+                AmountAction::BuyItem { item_index: item.unique_id, panel_type: buy_panel });
+        } else {
+            let cost = (total as f64 * dialog.rate as f64) as u64;
+            if balance < cost {
+                self.push_hint(lack_text);
+                return;
+            }
+            let free = (0..86usize).filter(|&i| self.inventory_item(i).is_none()).count();
+            if free == 0 {
+                self.push_hint("存储空间不足。");
+                return;
+            }
+            self.play_sound(10103);
+            self.send(ClientMessage::BuyItem {
+                item_index: item.unique_id, count: 1, panel_type: buy_panel,
+            });
+        }
+    }
+
+    fn npc_drop_pick(&mut self, unique_id: u64) {
+        let Some(dialog) = self.game.npc_dialog.as_mut() else { return };
+        if !dialog.drop_open { return; }
+        dialog.drop_selected = Some(unique_id);
+        let hold = dialog.drop_hold;
+        self.play_sound(10103);
+        if hold {
+            self.npc_confirm_drop();
+        }
+    }
+
+    fn npc_confirm_drop(&mut self) {
+        let Some(dialog) = self.game.npc_dialog.clone() else { return };
+        let Some(unique_id) = dialog.drop_selected else { return };
+        let Some(item) = self.inventory_item_by_uid(unique_id).cloned() else { return };
+        let info = self.game.item_data.get(&item.item_index).cloned();
+        match dialog.drop_type {
+            panel_type::SELL => {
+                let price = ((user_item_price(&item, info.as_ref()) / 2) as f64
+                    * dialog.rate as f64) as u64;
+                if self.game.gold as u64 + price > u32::MAX as u64 {
+                    self.push_hint("无法携带更多金币。");
+                    return;
+                }
+                self.play_sound(10103);
+                self.send(ClientMessage::SellItem { unique_id, count: item.count });
+            }
+            panel_type::REPAIR => {
+                let cost = (user_item_repair_price(&item, info.as_ref()) as f64
+                    * dialog.rate as f64) as u64;
+                if (self.game.gold as u64) < cost {
+                    self.push_hint("金币不足。");
+                    return;
+                }
+                self.play_sound(10103);
+                self.send(ClientMessage::RepairItem { unique_id });
+            }
+            panel_type::SPECIAL_REPAIR => {
+                let cost = (user_item_repair_price(&item, info.as_ref()) as f64 * 3.0
+                    * dialog.rate as f64) as u64;
+                if (self.game.gold as u64) < cost {
+                    self.push_hint("金币不足。");
+                    return;
+                }
+                self.play_sound(10103);
+                self.send(ClientMessage::SRepairItem { unique_id });
+            }
+            _ => return,
+        }
+        if let Some(d) = self.game.npc_dialog.as_mut() {
+            d.drop_selected = None;
+        }
+    }
+
+    fn npc_goods_click_at(&mut self, ix: i32, iy: i32, y: i32, sub: bool, double: bool,
+                          left: bool) -> bool {
+        let gy = iy - y;
+        if !(0..244).contains(&ix) || !(0..334).contains(&gy) {
+            return false;
+        }
+        if !left { return true; }
+        let Some((indices_len, start, is_craft)) = self.game.npc_dialog.as_ref().map(|dialog| {
+            let len = if sub { dialog.sub_goods.len() } else { dialog.display_goods.len() };
+            let start = if sub { dialog.sub_start } else { dialog.goods_start };
+            (len, start, dialog.panel_type == panel_type::CRAFT)
+        }) else { return false };
+        if Rect::new(217, 3, 24, 21).contains((ix, gy)) {
+            if sub {
+                if let Some(d) = self.game.npc_dialog.as_mut() {
+                    d.sub_open = false;
+                    d.sub_selected = None;
+                }
+            } else if let Some(d) = self.game.npc_dialog.as_mut() {
+                d.goods_open = false;
+            }
+            self.play_sound(10103);
+            return true;
+        }
+        if indices_len > 8 && Rect::new(219, 35, 16, 14).contains((ix, gy)) {
+            if let Some(d) = self.game.npc_dialog.as_mut() {
+                if sub { d.sub_start = d.sub_start.saturating_sub(1); }
+                else { d.goods_start = d.goods_start.saturating_sub(1); }
+            }
+            return true;
+        }
+        if indices_len > 8 && Rect::new(219, 284, 16, 14).contains((ix, gy)) {
+            if let Some(d) = self.game.npc_dialog.as_mut() {
+                if sub {
+                    if d.sub_start + 8 < indices_len { d.sub_start += 1; }
+                } else if d.goods_start + 8 < indices_len {
+                    d.goods_start += 1;
+                }
+            }
+            return true;
+        }
+        if !is_craft && Rect::new(77, 304, 80, 25).contains((ix, gy)) {
+            self.npc_buy_selected(sub);
+            return true;
+        }
+        for row in 0..8usize {
+            let cy = 34 + row as i32 * 33;
+            if Rect::new(10, cy, 205, 32).contains((ix, gy)) {
+                let goods_index = {
+                    let Some(d) = self.game.npc_dialog.as_ref() else { return true };
+                    let list = if sub { &d.sub_goods } else { &d.display_goods };
+                    list.get(start + row).copied()
+                };
+                let Some(goods_index) = goods_index else { return true };
+                if let Some(d) = self.game.npc_dialog.as_mut() {
+                    if sub { d.sub_selected = Some(goods_index); }
+                    else { d.goods_selected = Some(goods_index); }
+                }
+                self.play_sound(10103);
+                if double {
+                    self.npc_buy_selected(sub);
+                }
+                return true;
+            }
+        }
+        true
+    }
+
+    fn npc_drop_click_at(&mut self, ix: i32, iy: i32, y: i32, left: bool) -> bool {
+        if !(264..440).contains(&ix) || !(y..y + 147).contains(&iy) {
+            return false;
+        }
+        if !left { return true; }
+        let dx = 264;
+        let dy = y;
+        if Rect::new(dx + 114, dy + 36, 48, 25).contains((ix, iy)) {
+            if let Some(d) = self.game.npc_dialog.as_mut() { d.drop_hold = !d.drop_hold; }
+            self.play_sound(10103);
+            return true;
+        }
+        if Rect::new(dx + 114, dy + 62, 48, 25).contains((ix, iy)) {
+            self.npc_confirm_drop();
+            return true;
+        }
+        if Rect::new(dx + 20, dy + 55, 75, 75).contains((ix, iy)) {
+            if let Some(uid) = self.game.selected_item {
+                self.npc_drop_pick(uid);
+            }
+            return true;
+        }
+        true
+    }
+
+    fn npc_click(&mut self, ix: i32, iy: i32, double: bool, left: bool) -> bool {
+        let Some(dialog) = self.game.npc_dialog.clone() else { return false };
+        let (text_lines, buttons) = extract_npc_big_buttons(&dialog.lines);
+        let (_, has_text, big_y, total_height) = npc_big_button_layout(&dialog.lines);
+        if Rect::new(0, 0, 440, total_height as u32).contains((ix, iy)) {
+            if !left { return true; }
+            if Rect::new(413, 3, 24, 21).contains((ix, iy)) {
+                self.play_sound(10103);
+                self.close_npc_dialog();
+                return true;
+            }
+            if Rect::new(390, 3, 24, 21).contains((ix, iy)) {
+                self.play_sound(10103);
+                self.show_help = true;
+                if let Some(page) = ui::HELP_TITLES.iter().position(|t| *t == "购买") {
+                    self.help_page = page;
+                }
+                return true;
+            }
+            for token in self.npc_layout_tokens(&dialog.lines, dialog.scroll) {
+                if token.key.is_none() && token.link.is_none() { continue; }
+                if Rect::new(token.x, token.y, token.w.max(1) as u32, 18).contains((ix, iy)) {
+                    if let Some(key) = token.key {
+                        self.npc_call(&dialog, &key);
+                    }
+                    // 原版 NewLink.Click 仅隐藏 tooltip，不触发 CallNPC。
+                    return true;
+                }
+            }
+            if !buttons.is_empty() {
+                if buttons.len() > 8
+                    && Rect::new(1 + 438 - 26, big_y + 17, 16, 14).contains((ix, iy))
+                {
+                    if let Some(d) = self.game.npc_dialog.as_mut() {
+                        d.big_scroll = d.big_scroll.saturating_sub(1);
+                    }
+                    return true;
+                }
+                if buttons.len() > 8
+                    && Rect::new(1 + 438 - 26, big_y + (total_height - big_y) - 57, 16, 14)
+                        .contains((ix, iy))
+                {
+                    if let Some(d) = self.game.npc_dialog.as_mut() {
+                        if d.big_scroll + 8 < buttons.len() { d.big_scroll += 1; }
+                    }
+                    return true;
+                }
+                for row in 0..8usize {
+                    let by = big_y + 7 + row as i32 * 40;
+                    if Rect::new(98, by, 252, 33).contains((ix, iy)) {
+                        if let Some(button) = buttons.get(dialog.big_scroll + row) {
+                            self.npc_call(&dialog, &button.key);
+                        }
+                        return true;
+                    }
+                }
+            }
+            let _ = (text_lines.len(), has_text);
+            return true;
+        }
+        if dialog.goods_open {
+            if dialog.sub_open && self.npc_goods_click_at(ix, iy, total_height, true, double, left) {
+                return true;
+            }
+            if self.npc_goods_click_at(ix, iy, total_height, false, double, left) {
+                return true;
+            }
+        }
+        if dialog.drop_open && self.npc_drop_click_at(ix, iy, total_height, left) {
+            return true;
+        }
+        false
+    }
+
+    fn scroll_npc(&mut self, delta: i32) -> bool {
+        let Some(dialog) = self.game.npc_dialog.clone() else { return false };
+        let (mx, my) = (self.mouse.0 as i32, self.mouse.1 as i32);
+        let (text_lines, buttons) = extract_npc_big_buttons(&dialog.lines);
+        let (_, _, _, total_height) = npc_big_button_layout(&dialog.lines);
+        if dialog.sub_open && (0..244).contains(&mx)
+            && (total_height..total_height + 334).contains(&my)
+        {
+            if let Some(d) = self.game.npc_dialog.as_mut() {
+                let len = d.sub_goods.len();
+                if delta > 0 { d.sub_start = d.sub_start.saturating_sub(1); }
+                else if d.sub_start + 8 < len { d.sub_start += 1; }
+            }
+            return true;
+        }
+        if dialog.goods_open && (0..244).contains(&mx)
+            && (total_height..total_height + 334).contains(&my)
+        {
+            if let Some(d) = self.game.npc_dialog.as_mut() {
+                let len = d.display_goods.len();
+                if delta > 0 { d.goods_start = d.goods_start.saturating_sub(1); }
+                else if d.goods_start + 8 < len { d.goods_start += 1; }
+            }
+            return true;
+        }
+        if (0..440).contains(&mx) && (0..total_height).contains(&my) {
+            if text_lines.len() > 8 {
+                if let Some(d) = self.game.npc_dialog.as_mut() {
+                    let max_start = text_lines.len() - 8;
+                    if delta > 0 { d.scroll = d.scroll.saturating_sub(1); }
+                    else if d.scroll < max_start { d.scroll += 1; }
+                }
+            } else if buttons.len() > 8 {
+                if let Some(d) = self.game.npc_dialog.as_mut() {
+                    if delta > 0 { d.big_scroll = d.big_scroll.saturating_sub(1); }
+                    else if d.big_scroll + 8 < buttons.len() { d.big_scroll += 1; }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn init_input_key(&mut self) {
+        if self.input_key_letters.is_empty() {
+            self.input_key_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect();
+            self.input_key_numbers = "0123456789".chars().collect();
+        }
+    }
+
+    fn shuffle_input_key(&mut self) {
+        self.init_input_key();
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64).unwrap_or(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for v in [&mut self.input_key_letters, &mut self.input_key_numbers] {
+            for i in (1..v.len()).rev() {
+                let j = (next() as usize) % (i + 1);
+                v.swap(i, j);
+            }
+        }
+    }
+
+    fn input_key_append(&mut self, ch: char) {
+        if self.focus != InputFocus::LoginAccount {
+            self.focus = InputFocus::LoginPassword;
+        }
+        let ch = ch.to_ascii_lowercase();
+        let current = if self.focus == InputFocus::LoginAccount {
+            self.account.clone()
+        } else {
+            self.password.clone()
+        };
+        let limit = if self.focus == InputFocus::LoginAccount {
+            MAX_ACCOUNT_ID_LENGTH
+        } else {
+            MAX_PASSWORD_LENGTH
+        };
+        if current.chars().count() >= limit {
+            return;
+        }
+        self.play_sound(10104);
+        if let Some(field) = self.focused_text() {
+            field.push(ch);
+        }
+    }
+
+    fn input_key_delete(&mut self) {
+        if self.focus != InputFocus::LoginAccount {
+            self.focus = InputFocus::LoginPassword;
+        }
+        if let Some(field) = self.focused_text() {
+            field.pop();
+        }
+    }
+
+    fn input_key_click(&mut self, ix: i32, iy: i32) -> bool {
+        let (dx, dy) = ((SCREEN_W as i32 - 216) / 2 + 285, (SCREEN_H as i32 - 278) / 2 + 150);
+        if !Rect::new(dx, dy, 216, 278).contains((ix, iy)) {
+            return false;
+        }
+        if Rect::new(dx + 12, dy + 12, 32, 32).contains((ix, iy)) {
+            self.input_key_open = false;
+            self.play_sound(10104);
+            return true;
+        }
+        if Rect::new(dx + 140, dy + 76, 64, 32).contains((ix, iy)) {
+            self.input_key_delete();
+            return true;
+        }
+        if Rect::new(dx + 76, dy + 236, 64, 32).contains((ix, iy)) {
+            self.shuffle_input_key();
+            self.play_sound(10104);
+            return true;
+        }
+        if Rect::new(dx + 140, dy + 236, 64, 32).contains((ix, iy)) {
+            self.login();
+            return true;
+        }
+        for (i, key) in self.input_key_numbers.clone().iter().enumerate() {
+            let (x, y) = (dx + 12 + (i % 6) as i32 * 32, dy + 44 + (i / 6) as i32 * 32);
+            if Rect::new(x, y, 32, 30).contains((ix, iy)) {
+                self.input_key_append(*key);
+                return true;
+            }
+        }
+        for (i, key) in self.input_key_letters.clone().iter().enumerate() {
+            let (x, y) = (dx + 12 + (i % 6) as i32 * 32, dy + 108 + (i / 6) as i32 * 32);
+            if Rect::new(x, y, 32, 30).contains((ix, iy)) {
+                self.input_key_append(*key);
+                return true;
+            }
+        }
+        true
+    }
+
     fn login_click(&mut self, x: f32, y: f32) {
         if self.door_opening { return; }
         let (ix, iy) = (x as i32, y as i32);
-        if !self.register_open {
-            let (px, py) = LOGIN_PANEL;
-            if Rect::new(px + 227, py + 81, 48, 45).contains((ix, iy)) {
-                self.login();
-            } else if Rect::new(px + 60, py + 163, 100, 25).contains((ix, iy)) {
-                self.register_open = true;
-                self.focus = InputFocus::RegAccount;
-                self.status = "请填写注册信息".into();
-            } else if Rect::new(px + 166, py + 163, 100, 25).contains((ix, iy)) {
-                self.status = "修改密码功能暂未开放".into();
-            } else if Rect::new(px + 60, py + 189, 100, 25).contains((ix, iy)) {
-                self.status = "按键设置暂未开放，使用 WASD / 方向键移动".into();
-            } else if Rect::new(px + 166, py + 189, 100, 25).contains((ix, iy)) {
+        // 只有模态确认框/输入框才在登录场景走通用面板命中；避免旧游戏面板状态吞点击。
+        if (self.confirm_box.is_some() || self.input_box.is_some())
+            && self.panel_click(ix, iy, true, false)
+        {
+            return;
+        }
+        if !self.login_ready {
+            let (mx, my) = ui::message_origin();
+            if Rect::new(mx + 360, my + 157, 76, 25).contains((ix, iy)) {
                 self.quit_requested = true;
-            } else if Rect::new(px + 85, py + 85, 136, 18).contains((ix, iy)) {
-                self.focus = InputFocus::LoginAccount;
-            } else if Rect::new(px + 85, py + 108, 136, 18).contains((ix, iy)) {
-                self.focus = InputFocus::LoginPassword;
             }
-        } else {
+            return;
+        }
+        if self.change_open {
+            let (dx, dy) = ((SCREEN_W as i32 - 348) / 2, (SCREEN_H as i32 - 268) / 2);
+            if Rect::new(dx + 178, dy + 75, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::ChangeAccount;
+            } else if Rect::new(dx + 178, dy + 113, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::ChangeCurrent;
+            } else if Rect::new(dx + 178, dy + 151, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::ChangeNew1;
+            } else if Rect::new(dx + 178, dy + 188, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::ChangeNew2;
+            } else if Rect::new(dx + 80, dy + 236, 84, 25).contains((ix, iy)) {
+                self.send_change_password();
+            } else if Rect::new(dx + 222, dy + 236, 84, 25).contains((ix, iy)) {
+                self.change_open = false;
+                self.focus = InputFocus::LoginAccount;
+                self.play_sound(10104);
+            }
+            return;
+        }
+        if self.register_open {
             let (dx, dy) = REGISTER_DIALOG;
             if Rect::new(dx + 226, dy + 103, 136, 18).contains((ix, iy)) {
                 self.focus = InputFocus::RegAccount;
@@ -3389,18 +5075,71 @@ impl App {
                 self.focus = InputFocus::RegPassword;
             } else if Rect::new(dx + 226, dy + 155, 136, 18).contains((ix, iy)) {
                 self.focus = InputFocus::RegConfirm;
+            } else if Rect::new(dx + 226, dy + 189, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegUserName;
+            } else if Rect::new(dx + 226, dy + 215, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegBirthDate;
+            } else if Rect::new(dx + 226, dy + 250, 190, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegQuestion;
+            } else if Rect::new(dx + 226, dy + 276, 190, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegAnswer;
+            } else if Rect::new(dx + 226, dy + 311, 136, 18).contains((ix, iy)) {
+                self.focus = InputFocus::RegEmail;
             } else if Rect::new(dx + 135, dy + 425, 76, 25).contains((ix, iy)) {
                 self.register();
             } else if Rect::new(dx + 409, dy + 425, 76, 25).contains((ix, iy)) {
                 self.register_open = false;
                 self.focus = InputFocus::LoginAccount;
-                self.status = "已返回登录".into();
+                self.play_sound(10104);
             }
+            return;
+        }
+        if self.input_key_open && self.input_key_click(ix, iy) {
+            return;
+        }
+
+        let (px, py) = LOGIN_PANEL;
+        if Rect::new(px + 227, py + 81, 42, 42).contains((ix, iy)) {
+            self.login();
+        } else if Rect::new(px + 60, py + 163, 100, 25).contains((ix, iy)) {
+            self.play_sound(10104);
+            self.register_open = true;
+            self.input_key_open = false;
+            self.focus = InputFocus::RegAccount;
+        } else if Rect::new(px + 166, py + 163, 100, 25).contains((ix, iy)) {
+            self.play_sound(10104);
+            self.change_open = true;
+            self.input_key_open = false;
+            self.change_account.clear();
+            self.change_current.clear();
+            self.change_new1.clear();
+            self.change_new2.clear();
+            self.focus = InputFocus::ChangeAccount;
+        } else if Rect::new(px + 60, py + 189, 100, 25).contains((ix, iy)) {
+            self.play_sound(10104);
+            self.input_key_open = !self.input_key_open;
+            if self.input_key_open {
+                self.init_input_key();
+                if self.focus != InputFocus::LoginAccount && self.focus != InputFocus::LoginPassword {
+                    self.focus = InputFocus::LoginAccount;
+                }
+            }
+        } else if Rect::new(px + 166, py + 189, 100, 25).contains((ix, iy)) {
+            self.quit_requested = true;
+        } else if Rect::new(px + 85, py + 85, 136, 18).contains((ix, iy)) {
+            self.focus = InputFocus::LoginAccount;
+        } else if Rect::new(px + 85, py + 108, 136, 18).contains((ix, iy)) {
+            self.focus = InputFocus::LoginPassword;
         }
     }
 
     fn select_click(&mut self, x: f32, y: f32) {
         let (ix, iy) = (x as i32, y as i32);
+        // 删除确认框/输入角色名框为模态层（panel_click 已实现按钮命中）。
+        if self.confirm_box.is_some() || self.input_box.is_some() {
+            self.panel_click(ix, iy, true, false);
+            return;
+        }
         if self.create_open {
             let (dx, dy) = CREATE_DIALOG;
             for i in 0..5 {
@@ -3408,8 +5147,8 @@ impl App {
                     if self.class_id != i as u8 {
                         self.class_id = i as u8;
                         self.reset_select_anim();
+                        self.play_sound(10103);
                     }
-                    self.status = format!("已选择职业：{}", class_name(self.class_id));
                 }
             }
             for i in 0..2 {
@@ -3417,21 +5156,23 @@ impl App {
                     if self.gender != i as u8 {
                         self.gender = i as u8;
                         self.reset_select_anim();
+                        self.play_sound(10103);
                     }
                 }
             }
             if Rect::new(dx + 325, dy + 268, 240, 20).contains((ix, iy)) {
                 self.focus = InputFocus::NewName;
             } else if Rect::new(dx + 160, dy + 425, 60, 25).contains((ix, iy)) {
-                if !self.new_name.trim().is_empty() {
+                if valid_character_name_field(&self.new_name) {
                     self.create_character();
                 } else {
                     self.focus = InputFocus::NewName;
-                    self.status = "请输入角色名".into();
+                    self.status = "角色名不可用".into();
                 }
             } else if Rect::new(dx + 425, dy + 425, 60, 25).contains((ix, iy)) {
                 self.create_open = false;
                 self.focus = InputFocus::None;
+                self.play_sound(10104);
             }
             return;
         }
@@ -3444,8 +5185,8 @@ impl App {
                     if self.selected != Some(info.index) {
                         self.selected = Some(info.index);
                         self.reset_select_anim();
+                        self.play_sound(10103);
                     }
-                    self.status = format!("已选择角色：{}", info.name);
                 }
             }
         }
@@ -3454,24 +5195,26 @@ impl App {
         let bx = |p: i32| 100 + xpoints * p - xpoints / 2 - 50;
         let by = SCREEN_H as i32 - 32;
         if Rect::new(bx(1), by, 100, 25).contains((ix, iy)) {
-            if self.selected.is_some() { self.start_game(); }
+            if self.selected.is_some() && !self.entering_game { self.start_game(); }
         } else if Rect::new(bx(2), by, 100, 25).contains((ix, iy)) {
-            if self.characters.len() < 4 {
-                // 打开创建人物对话框时重置为默认的战士/男（原版 NewCharacterDialog.Show）。
-                self.create_open = true;
-                self.class_id = 0;
-                self.gender = 0;
-                self.new_name.clear();
-                self.focus = InputFocus::NewName;
-                self.reset_select_anim();
-                self.status = "请输入角色名并选择职业".into();
-            }
+            // 原版 NewCharacterButton 始终可点，是否还能创建由服务端上限校验决定。
+            self.play_sound(10104);
+            self.create_open = true;
+            self.class_id = 0;
+            self.gender = 0;
+            self.new_name.clear();
+            self.focus = InputFocus::NewName;
+            self.reset_select_anim();
         } else if Rect::new(bx(3), by, 100, 25).contains((ix, iy)) {
-            if let Some(index) = self.selected {
-                self.send(ClientMessage::DeleteCharacter { index });
+            self.play_sound(10104);
+            if let Some(info) = self.characters.iter().find(|c| Some(c.index) == self.selected).cloned() {
+                // 原版删除角色二次确认：MessageBox 确认后，再输入完整角色名。
+                self.open_confirm(&format!("您确定要删除角色 {} 吗？", info.name),
+                    ConfirmAction::DeleteCharacter { index: info.index, name: info.name });
             }
         } else if Rect::new(bx(4), by, 100, 25).contains((ix, iy)) {
-            self.status = "制作群信息暂未开放".into();
+            // 原版 CreditsButton.Click 为空处理。
+            self.play_sound(10104);
         } else if Rect::new(bx(5), by, 100, 25).contains((ix, iy)) {
             self.quit_requested = true;
         }
@@ -3867,29 +5610,265 @@ struct WorldEntity {
     marker: WorldMarker,
 }
 
-/// 把 Crystal 的 `<显示文字/@KEY>` 拆成可点击按钮和普通文本。
-fn parse_dialog_parts(line: &str) -> Vec<DialogPart> {
-    let mut parts = Vec::new();
-    let mut rest = line;
-    while let Some(start) = rest.find('<') {
-        let before = rest[..start].trim_end_matches('\\').trim();
-        if !before.is_empty() { parts.push(DialogPart { text: before.to_string(), key: None }); }
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('>') else { break };
-        let inner = &after[..end];
-        let (text, key) = if let Some(pos) = inner.find("/@") {
-            let label = inner[..pos].trim().to_string();
-            let key = inner[pos + 2..].trim().to_ascii_uppercase();
-            (label, if key.is_empty() { None } else { Some(format!("@{key}")) })
-        } else {
-            (inner.trim().to_string(), None)
-        };
-        if !text.is_empty() { parts.push(DialogPart { text, key }); }
-        rest = &after[end + 1..];
+/// .NET `Color.FromName` 在原版 NPC 脚本里常用的命名颜色。
+fn npc_named_color(name: &str) -> Color {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "KHAKI" => Color::RGB(240, 230, 140),
+        "GREENYELLOW" => Color::RGB(173, 255, 47),
+        "SEAGREEN" => Color::RGB(46, 139, 87),
+        "LIGHTSTEELBLUE" => Color::RGB(176, 196, 222),
+        "GOLD" => Color::RGB(255, 215, 0),
+        "ROYALBLUE" => Color::RGB(65, 105, 225),
+        "GREEN" => Color::RGB(0, 128, 0),
+        "RED" => Color::RGB(255, 0, 0),
+        "YELLOW" => Color::RGB(255, 255, 0),
+        "BLUE" => Color::RGB(0, 0, 255),
+        "ORANGE" => Color::RGB(255, 165, 0),
+        "CYAN" | "AQUA" => Color::RGB(0, 255, 255),
+        "WHITE" => Color::RGB(255, 255, 255),
+        "BLACK" => Color::RGB(0, 0, 0),
+        "LIME" => Color::RGB(0, 255, 0),
+        "DARKRED" => Color::RGB(139, 0, 0),
+        "DARKBLUE" => Color::RGB(0, 0, 139),
+        "DARKGREEN" => Color::RGB(0, 100, 0),
+        "PURPLE" => Color::RGB(128, 0, 128),
+        "MAGENTA" => Color::RGB(255, 0, 255),
+        "PINK" => Color::RGB(255, 192, 203),
+        "BROWN" => Color::RGB(165, 42, 42),
+        "BURLYWOOD" => Color::RGB(222, 184, 135),
+        "TOMATO" => Color::RGB(255, 99, 71),
+        "CORAL" => Color::RGB(255, 127, 80),
+        "LIMEGREEN" => Color::RGB(50, 205, 50),
+        "CRIMSON" => Color::RGB(220, 20, 60),
+        "SILVER" => Color::RGB(192, 192, 192),
+        "GRAY" | "GREY" => Color::RGB(128, 128, 128),
+        "LIGHTGREEN" => Color::RGB(144, 238, 144),
+        "LIGHTBLUE" => Color::RGB(173, 216, 230),
+        "LATEGRAY" => Color::RGB(119, 136, 153),
+        _ => Color::RGB(255, 255, 255),
     }
-    let tail = rest.trim_end_matches('\\').trim();
-    if !tail.is_empty() { parts.push(DialogPart { text: tail.to_string(), key: None }); }
-    parts
+}
+
+/// 原版 `NPCDialog.MonsterLink/NPCLink/ItemLink` 的富链接。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NpcLink {
+    kind: u8,
+    idx: i32,
+    name: Option<String>,
+}
+
+mod npc_link_kind {
+    pub const MONSTER: u8 = 0;
+    pub const NPC: u8 = 1;
+    pub const ITEM: u8 = 2;
+}
+
+#[derive(Clone, Debug)]
+enum NpcToken {
+    Text { text: String, color: Color },
+    Button { label: String, key: String },
+    Link { link: NpcLink },
+}
+
+#[derive(Clone, Debug)]
+struct NpcBigButton {
+    label: String,
+    key: String,
+    color: Color,
+}
+
+#[derive(Clone, Debug)]
+struct NpcDrawToken {
+    text: String,
+    key: Option<String>,
+    link: Option<NpcLink>,
+    color: Color,
+    x: i32,
+    y: i32,
+    w: i32,
+}
+
+/// 原版 `NPCDialog.B`：`<<文字/@KEY[/Color]>>` 大按钮。返回移除大按钮后的文本行和大按钮列表。
+fn extract_npc_big_buttons(lines: &[String]) -> (Vec<String>, Vec<NpcBigButton>) {
+    let mut buttons = Vec::new();
+    let mut out = Vec::new();
+    for line in lines {
+        let mut rest = line.as_str();
+        let mut remaining = String::new();
+        while let Some(pos) = rest.find("<<") {
+            remaining.push_str(&rest[..pos]);
+            let after = &rest[pos + 2..];
+            let Some(end) = after.find(">>") else {
+                remaining.push_str(&rest[pos..]);
+                rest = "";
+                break;
+            };
+            let inner = &after[..end];
+            if let Some(kpos) = inner.find("/@@").or_else(|| inner.find("/@")) {
+                let label = inner[..kpos].trim().to_string();
+                let tail = &inner[kpos + 1..];
+                let mut pieces = tail.split('/');
+                let key = scripts::normalize_key(pieces.next().unwrap_or(""));
+                let color = pieces.next().map(npc_named_color).unwrap_or(Color::RGB(65, 105, 225));
+                if !label.is_empty() && key != "@" {
+                    buttons.push(NpcBigButton { label, key, color });
+                }
+            } else {
+                remaining.push_str(&rest[pos..pos + 2 + end + 2]);
+            }
+            rest = &after[end + 2..];
+        }
+        remaining.push_str(rest);
+        if !remaining.trim().is_empty() {
+            out.push(remaining);
+        }
+    }
+    (out, buttons)
+}
+
+/// 原版 `NPCDialog.MonsterLink / NPCLink / ItemLink`：
+/// `[MONSTER:idx|name]` / `[NPC:idx|name]` / `[ITEM:idx|name]` 与
+/// `<$MONSTER:idx>` / `<$NPC:idx>` / `<$ITEM:idx>`（忽略大小写）。
+fn parse_npc_link(line: &str, start: usize) -> Option<(NpcLink, usize)> {
+    let rest = &line[start..];
+    let upper = rest.to_ascii_uppercase();
+    let (kind, prefix, terminator) = if upper.starts_with("[MONSTER:") {
+        (npc_link_kind::MONSTER, "[MONSTER:".len(), ']')
+    } else if upper.starts_with("[NPC:") {
+        (npc_link_kind::NPC, "[NPC:".len(), ']')
+    } else if upper.starts_with("[ITEM:") {
+        (npc_link_kind::ITEM, "[ITEM:".len(), ']')
+    } else if upper.starts_with("<$MONSTER:") {
+        (npc_link_kind::MONSTER, "<$MONSTER:".len(), '>')
+    } else if upper.starts_with("<$NPC:") {
+        (npc_link_kind::NPC, "<$NPC:".len(), '>')
+    } else if upper.starts_with("<$ITEM:") {
+        (npc_link_kind::ITEM, "<$ITEM:".len(), '>')
+    } else {
+        return None;
+    };
+    let prefix_len = prefix;
+    let end_rel = rest.find(terminator)?;
+    let body = &rest[prefix_len..end_rel];
+    let (idx_str, name) = match body.split_once('|') {
+        Some((idx, label)) => (idx, Some(label.to_string())),
+        None => (body, None),
+    };
+    let idx = idx_str.trim().parse::<i32>().ok()?;
+    Some((NpcLink { kind, idx, name }, start + end_rel + 1))
+}
+
+/// 把 `<文字/@KEY>`、`{文字/Color}` 与富链接解析成行内 token；普通文本保持原样。
+fn parse_npc_tokens(line: &str) -> Vec<NpcToken> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some((link, end)) = parse_npc_link(line, i) {
+            if !plain.is_empty() {
+                out.push(NpcToken::Text { text: std::mem::take(&mut plain), color: Color::WHITE });
+            }
+            out.push(NpcToken::Link { link });
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel) = line[i + 1..].find('>') {
+                let end = i + 1 + rel;
+                let inner = &line[i + 1..end];
+                if let Some(pos) = inner.find("/@@").or_else(|| inner.find("/@")) {
+                    if !plain.is_empty() {
+                        out.push(NpcToken::Text { text: std::mem::take(&mut plain), color: Color::WHITE });
+                    }
+                    let label = inner[..pos].trim().to_string();
+                    let key = scripts::normalize_key(&inner[pos + 1..]);
+                    if !label.is_empty() && key != "@" {
+                        out.push(NpcToken::Button { label, key });
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'{' {
+            if let Some(rel) = line[i + 1..].find('}') {
+                let end = i + 1 + rel;
+                let inner = &line[i + 1..end];
+                if let Some(pos) = inner.rfind('/') {
+                    let text = inner[..pos].to_string();
+                    let color = npc_named_color(&inner[pos + 1..]);
+                    if !plain.is_empty() {
+                        out.push(NpcToken::Text { text: std::mem::take(&mut plain), color: Color::WHITE });
+                    }
+                    if !text.is_empty() {
+                        out.push(NpcToken::Text { text, color });
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    if !plain.is_empty() {
+        out.push(NpcToken::Text { text: plain, color: Color::WHITE });
+    }
+    out
+}
+
+/// 商品原版 `UserItem.Price()`：满持久且无附加属性时就是模板单价 × 数量。
+fn user_item_price(item: &UserItemView, info: Option<&ItemDataView>) -> u32 {
+    let price = info.map(|i| i.price).unwrap_or(0) as f32;
+    let durability = info.map(|i| i.durability).unwrap_or(0) as f32;
+    let mut p = price;
+    if durability > 0.0 && item.max_dura > 0 {
+        let mut cur = item.max_dura as f32 * ((price / 2.0) / durability);
+        cur = (cur / 2.0 + (cur / 2.0) * (item.current_dura as f32 / item.max_dura as f32)
+            + price / 2.0).floor();
+        p = cur;
+    }
+    (p * item.count.max(1) as f32) as u32
+}
+
+/// 原版 `UserItem.RepairPrice()`（不含 Rate 与特殊修理 ×3）。
+fn user_item_repair_price(item: &UserItemView, info: Option<&ItemDataView>) -> u32 {
+    let Some(info) = info else { return 0 };
+    if info.durability == 0 || item.max_dura == 0 {
+        return 0;
+    }
+    let price = info.price as f32;
+    let durability = info.durability as f32;
+    let p = (item.max_dura as f32 * ((price / 2.0) / durability) + price / 2.0).floor() as u64;
+    let cost = p.saturating_mul(item.count.max(1) as u64)
+        .saturating_sub(user_item_price(item, Some(info)) as u64);
+    cost.min(u32::MAX as u64) as u32
+}
+
+/// 大按钮对话框布局：返回 `(大按钮, 是否还有正文, BigDialog 相对 Y, NPC 总高度)`。
+fn npc_big_button_layout(lines: &[String]) -> (Vec<NpcBigButton>, bool, i32, i32) {
+    let (text_lines, buttons) = extract_npc_big_buttons(lines);
+    let has_text = !text_lines.is_empty();
+    if buttons.is_empty() {
+        return (buttons, has_text, 0, 224);
+    }
+    let minimum = if has_text { 0 } else { 4 };
+    let count = buttons.len().max(minimum);
+    let rows = count.min(8);
+    let big_y = if has_text { 224 - 33 } else { 27 };
+    let mut height = 0i32;
+    for i in 0..rows {
+        let idx = if count == 1 { 836 } else if i == 0 { 838 } else if i == count - 1 { 840 } else { 839 };
+        height += match idx {
+            836 => 47,
+            838 => 43,
+            840 => 44,
+            _ => 40,
+        };
+    }
+    height += 32; // footer Title/837
+    (buttons, has_text, big_y, big_y + height)
 }
 
 fn item_slot_hint(name: &str) -> u8 {
@@ -3904,6 +5883,134 @@ fn item_slot_hint(name: &str) -> u8 {
     else { 0 }
 }
 
+fn valid_account_id_field(value: &str) -> bool {
+    (MIN_ACCOUNT_ID_LENGTH..=MAX_ACCOUNT_ID_LENGTH).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn valid_password_field(value: &str) -> bool {
+    (MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fa5}').contains(&c)
+}
+
+/// 原版 `NewCharacterDialog` 的 `Reg`：
+/// `^[A-Za-z0-9]|[\u4e00-\u9fa5]{3,15}$`，且 TextBox.MaxLength=15。
+fn valid_character_name_field(name: &str) -> bool {
+    let count = name.chars().count();
+    if count == 0 || count > MAX_CHARACTER_NAME_LENGTH {
+        return false;
+    }
+    let starts_ascii_alnum = name.chars().next()
+        .map(|c| c.is_ascii_alphanumeric())
+        .unwrap_or(false);
+    let chinese_suffix = name.chars().rev().take_while(|c| is_cjk(*c)).count();
+    starts_ascii_alnum || (3..=15).contains(&chinese_suffix)
+}
+
+fn valid_optional_user_name(value: &str) -> bool {
+    value.chars().count() <= 20
+}
+
+fn valid_optional_question(value: &str) -> bool {
+    value.chars().count() <= 30
+}
+
+fn valid_optional_email(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    if value.chars().count() > 50 || !value.is_ascii() {
+        return false;
+    }
+    // 原版正则：\w+([-+.]\w+)*@\w+([-.]\w+)*\.\w+([-.]\w+)*
+    let Some((local, domain)) = value.split_once('@') else { return false };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let valid_atom = |part: &str, seps: &[char]| {
+        !part.is_empty()
+            && part.split(seps).all(|piece| {
+                !piece.is_empty() && piece.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    if !valid_atom(local, &['-', '+', '.']) {
+        return false;
+    }
+    let Some((host, suffix)) = domain.rsplit_once('.') else { return false };
+    if host.is_empty() || suffix.is_empty() {
+        return false;
+    }
+    if !suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    valid_atom(host, &['-', '.'])
+}
+
+/// 解析 `yyyy-MM-dd`（也接受 `yyyy/MM/dd`）为 .NET `DateTime.ToBinary()` 的 ticks；
+/// 空字符串返回 `Some(0)`，非法日期返回 `None`。
+fn parse_birth_date(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    if text.len() > 10 {
+        return None;
+    }
+    let parts: Vec<&str> = text.split(|c| c == '-' || c == '/').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let year: i32 = parts[0].parse().ok()?;
+    let month: u32 = parts[1].parse().ok()?;
+    let day: u32 = parts[2].parse().ok()?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day > month_days[(month - 1) as usize] {
+        return None;
+    }
+    // 公历日期 → 自 0001-01-01 起的天数（Howard Hinnant 算法）。
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86_400 * 10_000_000)
+}
+
+/// .NET `DateTime.ToBinary()`（本地时间 ticks）→ `yyyy/MM/dd HH:mm:ss`。
+/// 0 表示从未登录；无法解析的旧值只显示占位。
+fn format_last_access(ticks: i64) -> String {
+    if ticks <= 0 {
+        return "从未登录".into();
+    }
+    let ticks = if ticks >= 0x4000_0000_0000_0000 { ticks & 0x3fff_ffff_ffff_ffff } else { ticks };
+    let total_seconds = ticks / 10_000_000;
+    let days = total_seconds / 86_400;
+    let secs = total_seconds % 86_400;
+    let (hour, minute, second) = (secs / 3_600, (secs % 3_600) / 60, secs % 60);
+    // days since 0001-01-01 → civil date.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += if month <= 2 { 1 } else { 0 };
+    format!("{year:04}/{month:02}/{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
 fn class_name(class_id: u8) -> &'static str {
     match class_id {
         0 => "战士", 1 => "法师", 2 => "道士", 3 => "刺客", 4 => "弓手", _ => "未知",
@@ -3912,13 +6019,33 @@ fn class_name(class_id: u8) -> &'static str {
 
 fn class_description(class_id: u8) -> &'static str {
     match class_id {
-        0 => "战士：高生命与物理攻击，近身作战",
-        1 => "法师：高魔法输出，群体伤害见长",
-        2 => "道士：治疗与增益兼备，可召唤助手",
-        3 => "刺客：身法灵活，暴击与爆发突出",
-        4 => "弓手：远程物理输出，走位压制",
-        _ => "请选择职业",
+        0 => "战士是力量和生命力极为强大的职业。他们在战斗中不易被击杀，并且能够使用各种重型武器和盔甲。因此，战士擅长近身物理伤害攻击。虽然在远程攻击方面较弱，但为战士专门打造的多样装备正好弥补了他们在远程战斗中的不足。",
+        1 => "法师的力量和耐力较低，但能使用强大的法术。他们的攻击性法术非常有效，但因为施法需要时间，容易在此期间暴露于敌人的攻击之下。因此，实力较弱的法师必须保持安全距离来攻击敌人。",
+        2 => "道士精通天文、医术等多种学问，除武功外也颇有造诣。他们通常不直接与敌人交战，而是以辅助队友为特长。道士可以召唤强大的生物，并且拥有很高的魔法抗性，是攻防均衡的职业。",
+        3 => "刺客属于神秘组织，其历史鲜为人知。他们能在不被察觉的情况下隐藏自己并发动攻击，擅长迅速击杀目标。由于生命力和力量较弱，刺客必须避免与多个敌人正面交战。",
+        4 => "弓箭手拥有极高的精准度与力量，擅长使用弓类技能从远距离造成致命伤害。与法师相似，他们依靠敏锐的直觉来闪避袭来的攻击，因为他们在正面战中容易暴露。然而，弓箭手的强大体能与致命的瞄准让任何被击中的敌人心生畏惧。",
+        _ => "",
     }
+}
+
+fn wrap_cjk(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut count = 0usize;
+        for ch in paragraph.chars() {
+            if count >= max_chars {
+                lines.push(std::mem::take(&mut line));
+                count = 0;
+            }
+            line.push(ch);
+            count += 1;
+        }
+        if !line.is_empty() || paragraph.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// 选人动画 ChrSel 帧索引，与原版 SelectScene.UpdateInterface 一致。
@@ -3973,6 +6100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sound_dir = app.resource_root.join("Sound");
         if let Some(engine) = SoundEngine::new(sound_dir, &audio) {
             engine.set_volume(app.volume);
+            engine.play_ex(10146, true, 0);
             app.sound = Some(engine);
         }
     }
@@ -4040,8 +6168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::MouseWheel { y, .. } => {
                     if app.screen == Screen::Game {
                         let delta = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 };
-                        if !app.scroll_big_map(delta) {
-                            app.scroll_chat(delta);
+                        if !app.scroll_npc(delta) {
+                            if !app.scroll_big_map(delta) {
+                                app.scroll_chat(delta);
+                            }
                         }
                     }
                 }
@@ -4057,15 +6187,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if app.quit_requested { break 'running; }
         let want_input = app.focus != InputFocus::None && app.screen != Screen::Game
-            || app.focus == InputFocus::Chat || app.focus == InputFocus::InputBox;
+            || app.focus == InputFocus::Chat || app.focus == InputFocus::InputBox
+            || app.focus == InputFocus::Amount;
         if want_input != text_input_on {
             text_input_on = want_input;
             if want_input { video.text_input().start(canvas.window()); }
             else { video.text_input().stop(canvas.window()); }
         }
 
-        app.pump_network();
         let now = Instant::now();
+        app.ensure_login_connection(now);
+        app.pump_network();
         if let Some(sound) = &app.sound { sound.update(); }
         app.update_mouse_movement(now);
         app.update_auto_attack(now);
@@ -4338,6 +6470,326 @@ mod tests {
         // 法师光效叠加帧 = 动作帧 + 560（与 C# CharacterDisplay.Index + 560 一致）。
         assert_eq!(select_anim_index(1, 0) + 560, 600);
         assert_eq!(select_anim_index(1, 1) + 560, 880);
+    }
+
+    #[test]
+    fn login_field_validation_matches_crystal_limits() {
+        assert!(valid_account_id_field("abc"));
+        assert!(valid_account_id_field("Abc123456789XYZ"));
+        assert!(!valid_account_id_field("ab"));
+        assert!(!valid_account_id_field("Abc123456789XYZW"));
+        assert!(!valid_account_id_field("bad_id"));
+        assert!(valid_password_field("12345"));
+        assert!(!valid_password_field("1234"));
+        assert!(!valid_password_field("bad pass"));
+        assert!(valid_character_name_field("A"));
+        assert!(valid_character_name_field("甲乙丙"));
+        assert!(valid_character_name_field("PK甲"));
+        assert!(!valid_character_name_field("甲"));
+        assert!(!valid_character_name_field("甲乙"));
+        assert!(!valid_character_name_field("甲,乙丙"));
+        assert!(!valid_character_name_field(&"甲".repeat(16)));
+        assert!(parse_birth_date("").is_some());
+        assert!(parse_birth_date("2000-02-29").is_some());
+        assert!(parse_birth_date("2001-02-29").is_none());
+        assert!(parse_birth_date("2024-13-01").is_none());
+        let midnight = parse_birth_date("2024-01-02").unwrap();
+        assert_eq!(format_last_access(midnight + (3 * 3600 + 4 * 60 + 5) * 10_000_000),
+            "2024/01/02 03:04:05");
+        assert_eq!(format_last_access(0), "从未登录");
+    }
+
+    #[test]
+    fn login_buttons_open_register_password_and_input_key_dialogs() {
+        let mut app = test_app();
+        app.screen = Screen::Login;
+        app.login_ready = true;
+        let (px, py) = LOGIN_PANEL;
+        app.account = "ab".into();
+        app.password = "12345".into();
+        app.login_click((px + 230) as f32, (py + 90) as f32);
+        assert_eq!(app.focus, InputFocus::LoginAccount, "非法账号点 OK 应回到账号框");
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action), Some(ConfirmAction::Notice)));
+        app.confirm_message_box(true);
+        app.account = "abc".into();
+        app.login_click((px + 70) as f32, (py + 170) as f32);
+        assert!(app.register_open);
+        assert_eq!(app.focus, InputFocus::RegAccount);
+        let (rdx, rdy) = REGISTER_DIALOG;
+        app.login_click((rdx + 420) as f32, (rdy + 432) as f32);
+        assert!(!app.register_open);
+        app.login_click((px + 176) as f32, (py + 170) as f32);
+        assert!(app.change_open);
+        assert_eq!(app.focus, InputFocus::ChangeAccount);
+        let (cdx, cdy) = ((SCREEN_W as i32 - 348) / 2, (SCREEN_H as i32 - 268) / 2);
+        app.login_click((cdx + 230) as f32, (cdy + 242) as f32);
+        assert!(!app.change_open);
+        app.login_click((px + 70) as f32, (py + 196) as f32);
+        assert!(app.input_key_open);
+        assert_eq!(app.input_key_letters.len(), 26);
+        assert_eq!(app.input_key_numbers.len(), 10);
+        app.focus = InputFocus::LoginPassword;
+        app.input_key_append('q');
+        assert_eq!(app.password, "12345q");
+        app.input_key_delete();
+        assert_eq!(app.password, "12345");
+        let mut letters = app.input_key_letters.clone();
+        let mut numbers = app.input_key_numbers.clone();
+        app.shuffle_input_key();
+        let mut after_letters = app.input_key_letters.clone();
+        let mut after_numbers = app.input_key_numbers.clone();
+        letters.sort();
+        after_letters.sort();
+        numbers.sort();
+        after_numbers.sort();
+        assert_eq!(letters, after_letters);
+        assert_eq!(numbers, after_numbers);
+        let (kdx, kdy) = ((SCREEN_W as i32 - 216) / 2 + 285, (SCREEN_H as i32 - 278) / 2 + 150);
+        assert!(app.input_key_click(kdx + 20, kdy + 50));
+        assert_eq!(app.password.chars().count(), 6);
+        assert!(app.input_key_click(kdx + 20, kdy + 20));
+        assert!(!app.input_key_open);
+    }
+
+    #[test]
+    fn register_dialog_validates_all_optional_fields() {
+        let mut app = test_app();
+        app.reg_account = "newuser".into();
+        app.reg_password = "abc123".into();
+        app.reg_confirm = "abc123".into();
+        assert!(app.register_form_valid(), "所有可选项为空也应允许注册");
+        app.reg_birth_date = "2001-02-29".into();
+        assert!(!app.register_form_valid());
+        app.reg_birth_date = "2000-02-29".into();
+        app.reg_email = "bad-email".into();
+        assert!(!app.register_form_valid());
+        app.reg_email = "a.b+tag@example.com".into();
+        app.reg_user_name = "玩家".into();
+        app.reg_question = "问题".into();
+        app.reg_answer = "答案".into();
+        assert!(app.register_form_valid());
+        app.reg_confirm = "abc124".into();
+        assert!(!app.register_form_valid());
+    }
+
+    #[test]
+    fn select_sorts_and_prepends_characters_and_spinner_follows_start_game() {
+        let mut app = test_app();
+        app.screen = Screen::Login;
+        app.handle_event(Ok(ServerMessage::LoginSuccess { characters: vec![
+            SelectInfo { index: 1, name: "旧角色".into(), level: 10, class_id: 0, gender: 0, last_access: 100 },
+            SelectInfo { index: 2, name: "新角色".into(), level: 20, class_id: 1, gender: 1, last_access: 200 },
+        ] }));
+        assert_eq!(app.characters.iter().map(|c| c.index).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(app.selected, Some(2));
+        assert!(app.door_opening);
+        let t0 = app.login_frame_at;
+        for i in 1..=19u64 {
+            app.tick_animation_at(t0 + Duration::from_millis(100 * i));
+        }
+        assert_eq!(app.screen, Screen::Select);
+        assert_eq!(app.select_fade, 0);
+        app.tick_animation_at(t0 + Duration::from_millis(1975));
+        assert_eq!(app.select_fade, 1);
+        app.handle_event(Ok(ServerMessage::NewCharacterSuccess {
+            info: SelectInfo { index: 3, name: "插队角色".into(), level: 1, class_id: 2, gender: 0, last_access: 0 },
+        }));
+        assert_eq!(app.characters[0].index, 3);
+        assert_eq!(app.selected, Some(3));
+        app.start_game();
+        assert!(app.entering_game);
+        let at = app.entering_spinner_at;
+        app.start_game();
+        assert_eq!(app.entering_spinner_at, at, "载入动画期间重复点击不应重发 StartGame");
+        app.handle_event(Ok(ServerMessage::StartGame { result: 2, resolution: 1024, assist: true }));
+        assert!(!app.entering_game);
+    }
+
+    #[test]
+    fn select_new_delete_and_credits_buttons_follow_original_enabled_logic() {
+        let mut app = test_app();
+        app.screen = Screen::Select;
+        let mut chars = Vec::new();
+        for i in 0..4 {
+            chars.push(SelectInfo { index: i + 1, name: format!("角色{i}"), level: 1,
+                class_id: i as u8, gender: 0, last_access: i as i64 });
+        }
+        app.characters = chars;
+        app.selected = Some(4);
+        let bx = |p: i32| 100 + ((SCREEN_W as i32 - 200) / 5) * p - ((SCREEN_W as i32 - 200) / 5) / 2 - 50;
+        let by = SCREEN_H as i32 - 32 + 10;
+        app.select_click((bx(2) + 10) as f32, by as f32);
+        assert!(app.create_open, "满 4 个角色时新建按钮仍可点，由服务端拒绝");
+        assert!(app.new_name.is_empty());
+        let (dx, dy) = CREATE_DIALOG;
+        app.select_click((dx + 430) as f32, (dy + 432) as f32);
+        assert!(!app.create_open);
+        app.select_click((bx(4) + 10) as f32, by as f32);
+        assert!(app.confirm_box.is_none(), "Credits 在原版为空处理，不应弹提示");
+        app.select_click((bx(3) + 10) as f32, by as f32);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::DeleteCharacter { index: 4, .. })));
+        app.confirm_message_box(true);
+        assert!(matches!(app.input_box.as_ref().map(|b| &b.action),
+            Some(InputAction::DeleteCharacterName { index: 4, .. })));
+        app.input_box.as_mut().unwrap().value = "错误名字".into();
+        app.confirm_input_box();
+        assert!(app.input_box.is_none());
+    }
+
+    #[test]
+    fn npc_markup_big_button_and_color_layout_match_original() {
+        let lines = vec![
+            "你好，冒险者。<购买/@Buy>".to_string(),
+            "{金币/GOLD} <<创建英雄/@CreateHero/Green>>".to_string(),
+        ];
+        let (text_lines, buttons) = extract_npc_big_buttons(&lines);
+        assert_eq!(text_lines.len(), 2);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label, "创建英雄");
+        assert_eq!(buttons[0].key, "@CREATEHERO");
+        assert_eq!(buttons[0].color, Color::RGB(0, 128, 0));
+        let tokens = parse_npc_tokens(&text_lines[0]);
+        assert!(matches!(&tokens[0], NpcToken::Text { text, .. } if text == "你好，冒险者。"));
+        assert!(matches!(&tokens[1], NpcToken::Button { label, key }
+            if label == "购买" && key == "@BUY"));
+        let color = parse_npc_tokens(&text_lines[1]);
+        assert!(matches!(&color[0], NpcToken::Text { text, color }
+            if text == "金币" && *color == Color::RGB(255, 215, 0)));
+        let (_, has_text, big_y, total_height) = npc_big_button_layout(&lines);
+        assert!(has_text);
+        assert_eq!(big_y, 224 - 33);
+        assert_eq!(total_height, 191 + 47 + 32, "单按钮 836 高 47 + footer 837 高 32");
+        let only_big = vec!["<<传送/@Move/Red>>".to_string()];
+        let (_, has_text, big_y, total_height) = npc_big_button_layout(&only_big);
+        assert!(!has_text);
+        assert_eq!(big_y, 27);
+        assert_eq!(total_height, 27 + 43 + 40 + 40 + 44 + 32, "无正文至少 4 行大按钮");
+    }
+
+    #[test]
+    fn npc_response_resets_and_goods_panel_groups_and_buys_stacks() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.last_npc_object_id = Some(7);
+        app.game.npcs.insert(7, NpcView {
+            name: "药店老板_测试".into(), x: 1, y: 1, image: 0, direction: 0,
+        });
+        app.game.item_data.insert(658, ItemDataView {
+            id: 658, name: "金创药(小)".into(), price: 100, stack_size: 10,
+            kind: 13, ..Default::default()
+        });
+        app.handle_event(Ok(ServerMessage::NpcResponse {
+            lines: vec!["你好旅行者。".into(), "<购买/@BUY> {金币/GOLD}".into()],
+        }));
+        let dialog = app.game.npc_dialog.as_ref().unwrap();
+        assert_eq!(dialog.object_id, 7);
+        assert_eq!(dialog.scroll, 0);
+        assert!(!dialog.goods_open);
+        assert!(!dialog.drop_open);
+        let goods = vec![
+            UserItemView { unique_id: 100, item_index: 658, name: "金创药(小)".into(),
+                image: 112, count: 1, ..Default::default() },
+            UserItemView { unique_id: 101, item_index: 658, name: "金创药(小)".into(),
+                image: 112, count: 5, ..Default::default() },
+        ];
+        app.handle_event(Ok(ServerMessage::NpcGoods {
+            items: goods, rate: 1.0, panel_type: panel_type::BUY, hide_added_stats: false,
+        }));
+        let dialog = app.game.npc_dialog.as_ref().unwrap();
+        assert!(dialog.goods_open);
+        assert_eq!(dialog.display_goods, vec![0], "普通商店同模板只显示一条，可打开子列表选包装数量");
+        assert!(app.show_bag);
+        // 点第一行选中、点购买打开包装子列表。
+        assert!(app.npc_click(20, 224 + 34 + 5, false, true));
+        assert_eq!(app.game.npc_dialog.as_ref().unwrap().goods_selected, Some(0));
+        assert!(app.npc_click(80, 224 + 304 + 5, false, true));
+        let dialog = app.game.npc_dialog.as_ref().unwrap();
+        assert!(dialog.sub_open);
+        assert_eq!(dialog.sub_goods, vec![0, 1]);
+        // 选 5 个一组的商品，购买数量框默认 5、最多 10（金币足够且受堆叠上限约束）。
+        app.game.gold = 100_000;
+        assert!(app.npc_click(20, 224 + 34 + 33 + 5, false, true));
+        assert!(app.npc_click(80, 224 + 304 + 5, false, true));
+        let box_state = app.amount_box.as_ref().expect("堆叠商品应弹出购买数量框");
+        assert_eq!(box_state.value, "5");
+        assert_eq!(box_state.max, 10);
+        assert_eq!(box_state.action, AmountAction::BuyItem {
+            item_index: 101, panel_type: panel_type::BUY,
+        });
+        app.confirm_amount_box();
+        assert!(app.amount_box.is_none());
+    }
+
+    #[test]
+    fn npc_sell_and_repair_panel_prices_and_inventory_placement_match_original() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.gold = 100_000;
+        app.game.item_data.insert(221, ItemDataView {
+            id: 221, name: "木剑".into(), price: 1000, durability: 10000,
+            stack_size: 1, kind: 1, ..Default::default()
+        });
+        let sword = UserItemView {
+            unique_id: 777, item_index: 221, name: "木剑".into(), image: 30,
+            count: 2, current_dura: 5000, max_dura: 10000,
+            ..Default::default()
+        };
+        app.add_inventory_item(sword);
+        assert_eq!(app.inventory_item(6).map(|i| i.unique_id), Some(777),
+            "非消耗品按原版 AddItem 放入主背包第一格（槽位 6）");
+        assert_eq!(user_item_price(app.inventory_item(6).unwrap(),
+            app.game.item_data.get(&221)), 1750, "半持久木剑 ×2：Price()=875×2");
+        assert_eq!(user_item_repair_price(app.inventory_item(6).unwrap(),
+            app.game.item_data.get(&221)), 250, "RepairPrice ×2");
+        app.game.last_npc_object_id = Some(9);
+        app.handle_event(Ok(ServerMessage::NpcResponse { lines: vec!["需要修理吗?".into()] }));
+        app.handle_event(Ok(ServerMessage::NpcRepair { rate: 1.0 }));
+        let dialog = app.game.npc_dialog.as_ref().unwrap();
+        assert!(dialog.drop_open);
+        assert_eq!(dialog.drop_type, panel_type::REPAIR);
+        assert_eq!(app.inventory_origin(), (445, 0));
+        app.npc_drop_pick(777);
+        let info = app.drop_panel_info(&app.game.npc_dialog.clone().unwrap());
+        assert_eq!(info, "修理：250金币");
+        app.npc_confirm_drop();
+        assert!(app.game.npc_dialog.as_ref().unwrap().drop_selected.is_none());
+        app.handle_event(Ok(ServerMessage::NpcRepair { rate: 1.0 }));
+        app.npc_drop_pick(777);
+        assert_eq!(app.drop_panel_info(&app.game.npc_dialog.clone().unwrap()), "修理：250金币");
+        app.handle_event(Ok(ServerMessage::NpcSRepair { rate: 1.0 }));
+        app.npc_drop_pick(777);
+        assert_eq!(app.drop_panel_info(&app.game.npc_dialog.clone().unwrap()), "特殊修理：750金币");
+        app.handle_event(Ok(ServerMessage::NpcSell));
+        app.game.npc_dialog.as_mut().unwrap().drop_open = true;
+        app.npc_drop_pick(777);
+        assert_eq!(app.drop_panel_info(&app.game.npc_dialog.clone().unwrap()), "出售：875金币");
+    }
+
+    #[test]
+    fn npc_big_button_click_sets_five_second_cooldown_and_close_clears_merchant_state() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.last_npc_object_id = Some(3);
+        app.handle_event(Ok(ServerMessage::NpcResponse {
+            lines: vec!["<<创建英雄/@CreateHero/Green>>".into()],
+        }));
+        let before = Instant::now();
+        assert!(app.npc_click(110, 27 + 7 + 5, false, true));
+        assert!(app.npc_click_at > before + Duration::from_secs(4),
+            "点击 NPC 按钮后 5 秒内应防连点");
+        // 关闭按钮 (413,3,24,21) 应同时关闭对话与商品/数量框。
+        app.amount_box = Some(AmountBoxState {
+            title: "购买数量：".into(), image: 112, value: "1".into(), min: 0, max: 1,
+            action: AmountAction::BuyItem { item_index: 1, panel_type: panel_type::BUY },
+        });
+        app.focus = InputFocus::Amount;
+        assert!(app.escape_pressed() == false);
+        assert!(app.amount_box.is_none());
+        assert!(app.game.npc_dialog.is_some(), "Esc 先关数量框，再关 NPC");
+        assert!(app.escape_pressed() == false);
+        assert!(app.game.npc_dialog.is_none());
+        assert_eq!(app.inventory_origin(), (0, 0));
     }
 
     #[test]
@@ -5027,11 +7479,13 @@ mod tests {
             UserItemView { unique_id: 2, item_index: 221, count: 1, ..Default::default() },
         ];
         app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 1, to: 3, success: true }));
-        assert_eq!(app.game.inventory.len(), 1);
+        assert_eq!(app.game.inventory.len(), 2, "背包槽位保留，原槽置空");
+        assert_eq!(app.game.inventory[1].unique_id, 0);
         assert_eq!(app.game.trade_item(3).map(|i| i.unique_id), Some(2));
         // 失败回包不移动物品。
         app.handle_event(Ok(ServerMessage::DepositTradeItem { from: 0, to: 4, success: false }));
-        assert_eq!(app.game.inventory.len(), 1);
+        assert_eq!(app.game.inventory.len(), 2);
+        assert_eq!(app.game.inventory[1].unique_id, 0);
         assert!(app.game.trade_item(4).is_none());
         // 取回：交易栏 from=3 插回背包 to=1。
         app.handle_event(Ok(ServerMessage::RetrieveTradeItem { from: 3, to: 1, success: true }));
@@ -5076,5 +7530,272 @@ mod tests {
         assert!(!app.escape_pressed());
         assert!(!app.game.trade_active);
         assert!(app.game.chat.iter().any(|c| c.contains("已取消交易")));
+    }
+
+    #[test]
+    fn npc_request_input_opens_mir_input_box_and_confirms() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let frames = rustcrystal_common::protocol::take_frames(&mut buf).unwrap();
+                for (id, body) in frames {
+                    if let Some(rustcrystal_common::protocol::ClientMessage::NpcConfirmInput {
+                        npc_id, page_name, value,
+                    }) = rustcrystal_common::protocol::decode_client(id, &body).unwrap() {
+                        return (npc_id, page_name, value);
+                    }
+                }
+            }
+        });
+
+        let mut app = test_app();
+        app.net = Some(NetClient::connect("127.0.0.1", addr.port()).unwrap());
+        app.screen = Screen::Game;
+        app.handle_event(Ok(ServerMessage::NpcResponse {
+            lines: vec!["请输入名字：".into(), "<确认/@@ask_name>".into()],
+        }));
+        assert!(app.game.npc_dialog.is_some());
+        app.handle_event(Ok(ServerMessage::NpcRequestInput {
+            npc_id: 42, page_name: "[@@ASK_NAME]".into(),
+        }));
+        let box_state = app.input_box.as_ref().expect("应弹出 MirInputBox");
+        assert_eq!(box_state.title, "请输入所需信息。");
+        assert!(matches!(&box_state.action,
+            InputAction::NpcInput { npc_id: 42, page_name } if page_name == "[@@ASK_NAME]"));
+        assert_eq!(app.focus, InputFocus::InputBox);
+        assert!(app.game.npc_dialog.is_some(), "输入框模态不应关闭 NPC 对话框");
+        app.on_text("旅人");
+        app.confirm_input_box();
+        assert!(app.input_box.is_none());
+        assert_eq!(app.focus, InputFocus::None);
+        let (npc_id, page_name, value) = server.join().unwrap();
+        assert_eq!((npc_id, page_name.as_str(), value.as_str()), (42, "[@@ASK_NAME]", "旅人"));
+
+        // ESC 仅关闭输入框，保留 NPC 对话。
+        app.handle_event(Ok(ServerMessage::NpcRequestInput {
+            npc_id: 42, page_name: "[@@ASK_NAME]".into(),
+        }));
+        assert!(!app.escape_pressed());
+        assert!(app.input_box.is_none());
+        assert!(app.game.npc_dialog.is_some());
+
+        // [@@输入页] 的行内按钮与大按钮均保留双 @ 前缀。
+        let tokens = parse_npc_tokens("<确认/@@ask_name>");
+        assert!(matches!(&tokens[0], NpcToken::Button { label, key }
+            if label == "确认" && key == "@@ASK_NAME"));
+        let (_, big_buttons) = extract_npc_big_buttons(&["<<确认/@@ask_name/Red>>".into()]);
+        assert_eq!(big_buttons.len(), 1);
+        assert_eq!(big_buttons[0].key, "@@ASK_NAME");
+    }
+
+    #[test]
+    fn npc_rich_links_parse_and_show_original_tooltips() {
+        let line = "击杀 [MONSTER:101|稻草人] 找 [NPC:5] 得 <$ITEM:221>";
+        let tokens = parse_npc_tokens(line);
+        assert!(tokens.iter().any(|t| matches!(t, NpcToken::Link { link }
+            if link.kind == npc_link_kind::MONSTER && link.idx == 101
+                && link.name.as_deref() == Some("稻草人"))));
+        assert!(tokens.iter().any(|t| matches!(t, NpcToken::Link { link }
+            if link.kind == npc_link_kind::NPC && link.idx == 5)));
+        assert!(tokens.iter().any(|t| matches!(t, NpcToken::Link { link }
+            if link.kind == npc_link_kind::ITEM && link.idx == 221)));
+
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.monster_data.insert(101, MonsterDataView {
+            id: 101, name: "稻草人".into(), image: 101, level: 7,
+            max_hp: 260, exp: 120, min_dc: 2, max_dc: 5,
+            min_ac: 1, max_ac: 3, min_mac: 0, max_mac: 1, ..Default::default()
+        });
+        app.game.npc_info.insert(5, NpcDataView {
+            id: 5, name: "商人_史密斯".into(), image: 12,
+            map_index: 0, map_file: "0".into(), x: 288, y: 616,
+        });
+        app.game.item_data.insert(221, ItemDataView {
+            id: 221, name: "木剑".into(), kind: 0, image: 221,
+            required_level: 1, ..Default::default()
+        });
+
+        assert_eq!(app.npc_link_display(&NpcLink { kind: npc_link_kind::NPC, idx: 5, name: None }),
+                   "商人_史密斯");
+        assert_eq!(app.npc_link_display(&NpcLink { kind: npc_link_kind::ITEM, idx: 221, name: None }),
+                   "木剑");
+        let (monster_title, monster_lines, monster_img) = app.npc_link_tooltip(&NpcLink {
+            kind: npc_link_kind::MONSTER, idx: 101, name: None,
+        });
+        assert_eq!(monster_title, "稻草人");
+        assert!(monster_lines.contains(&"等级: 7".into()));
+        assert!(monster_lines.contains(&"生命: 260".into()));
+        assert!(monster_lines.contains(&"攻击: 2~5".into()));
+        assert!(monster_img.is_some());
+        let (npc_title, npc_lines, _) = app.npc_link_tooltip(&NpcLink {
+            kind: npc_link_kind::NPC, idx: 5, name: None,
+        });
+        assert_eq!((npc_title.as_str(), npc_lines[2].as_str()), ("商人_史密斯", "坐标: (288, 616)"));
+        let (item_title, item_lines, _) = app.npc_link_tooltip(&NpcLink {
+            kind: npc_link_kind::ITEM, idx: 221, name: None,
+        });
+        assert_eq!(item_title, "木剑");
+        assert!(item_lines.contains(&"类型: 武器".into()));
+        assert!(item_lines.contains(&"等级要求 : 1".into()));
+
+        app.handle_event(Ok(ServerMessage::NpcResponse { lines: vec![line.into()] }));
+        let lines = app.game.npc_dialog.clone().unwrap().lines;
+        let drawn = app.npc_layout_tokens(&lines, 0);
+        let link_token = drawn.iter().find(|t| t.link.is_some()).unwrap();
+        let (ax, ay, text, _) = app.npc_link_tooltip_at(link_token.x, link_token.y + 1).unwrap();
+        assert_eq!((ax, ay), (link_token.x + 20, link_token.y + 20));
+        assert!(text.starts_with("稻草人\n等级: 7"));
+        // 原版 NewLink.Click 只隐藏 tooltip，不发送 CallNPC（防连点计时不变）。
+        let before = app.npc_click_at;
+        assert!(app.npc_click(link_token.x, link_token.y + 1, false, true));
+        assert_eq!(app.npc_click_at, before);
+
+        // 现有行内按钮/命名颜色/大按钮不受影响。
+        let markup = vec!["{金币/GOLD} <购买/@BUY> <<开始/@START/Green>>".to_string()];
+        let (text_lines, big) = extract_npc_big_buttons(&markup);
+        assert_eq!(text_lines.len(), 1);
+        let markup_tokens = parse_npc_tokens(&text_lines[0]);
+        assert!(markup_tokens.iter().any(|t| matches!(t, NpcToken::Button { key, .. } if key == "@BUY")));
+        assert!(markup_tokens.iter().any(|t| matches!(t, NpcToken::Text { color, .. }
+            if *color == Color::RGB(255, 215, 0))));
+        assert_eq!((big[0].key.as_str(), big[0].color), ("@START", Color::RGB(0, 128, 0)));
+    }
+
+    #[test]
+    fn npc_pearl_goods_and_hide_added_stats_match_original() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.last_npc_object_id = Some(11);
+        app.game.gold = 5_000;
+        app.game.item_data.insert(221, ItemDataView {
+            id: 221, name: "木剑".into(), price: 1000, durability: 10000,
+            stack_size: 1, kind: 1, min_dc: 8, max_dc: 12, ..Default::default()
+        });
+        app.handle_event(Ok(ServerMessage::NpcResponse {
+            lines: vec!["看看你需要什么.".into()],
+        }));
+        app.handle_event(Ok(ServerMessage::NpcGoods {
+            items: vec![], rate: 1.0, panel_type: panel_type::BUY, hide_added_stats: true,
+        }));
+        {
+            let dialog = app.game.npc_dialog.as_ref().unwrap();
+            assert!(dialog.hide_added_stats);
+            assert!(!dialog.use_pearls);
+        }
+        // 隐藏附加属性时仍显示物品基础定义属性（当前 UserItemView 无 AddedStats 字段）。
+        let sword = UserItemView {
+            unique_id: 30, item_index: 221, name: "木剑".into(), image: 30,
+            count: 1, current_dura: 10000, max_dura: 10000, ..Default::default()
+        };
+        let tip = app.item_tooltip_text_with(&sword, true);
+        assert!(tip.contains("木剑") && tip.contains("攻击"), "提示应保留基础属性：{tip}");
+        assert_eq!(tip, app.item_tooltip_text_with(&sword, false));
+
+        app.handle_event(Ok(ServerMessage::UpdateIntelligentCreatureList { pearl_count: 30 }));
+        assert_eq!(app.game.pearl_count, 30);
+        app.handle_event(Ok(ServerMessage::NpcPearlGoods {
+            items: vec![sword], rate: 1.0, panel_type: panel_type::BUY,
+        }));
+        {
+            let dialog = app.game.npc_dialog.as_ref().unwrap();
+            assert!(dialog.use_pearls, "NPCPearlGoods 应启用珍珠面板");
+            assert!(dialog.hide_added_stats, "珍珠包无 HideAddedStats，不覆盖原状态");
+            assert_eq!(dialog.display_goods, vec![0]);
+        }
+        assert!(app.npc_click(20, 224 + 34 + 5, false, true));
+        app.npc_buy_selected(false);
+        assert!(app.game.chat.iter().any(|c| c == "你的珍珠不足。"));
+        app.game.pearl_count = 2_000;
+        app.npc_buy_selected(false);
+        assert!(app.amount_box.is_none(), "非堆叠珍珠商品直接发送购买请求");
+        assert_eq!(app.game.gold, 5_000, "客户端不应预扣金币");
+    }
+
+    #[test]
+    fn npc_storage_packets_drive_grid_and_transfer() {
+        use rustcrystal_common::protocol::decode_client;
+        use crate::ui::{inventory_cell_pos, storage_cell_pos};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut sent = Vec::new();
+            while sent.len() < 2 {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                for (id, body) in rustcrystal_common::protocol::take_frames(&mut buf).unwrap() {
+                    if let Some(msg) = decode_client(id, &body).unwrap() {
+                        sent.push(msg);
+                    }
+                }
+            }
+            sent
+        });
+
+        let mut app = test_app();
+        app.net = Some(NetClient::connect("127.0.0.1", addr.port()).unwrap());
+        app.screen = Screen::Game;
+        app.game.inventory = vec![UserItemView::default(); 86];
+        let sword = UserItemView {
+            unique_id: 777, item_index: 1, name: "木剑".into(), image: 1,
+            count: 1, current_dura: 20, max_dura: 20, ..Default::default()
+        };
+        app.game.inventory[6] = sword.clone();
+
+        // S.UserStorage(130) 保留服务端下发的 80 格长度；S.NPCStorage(110) 打开面板。
+        app.handle_event(Ok(ServerMessage::UserStorage { items: vec![None; 80] }));
+        assert_eq!(app.game.storage.len(), 80);
+        assert!(app.show_bag);
+        app.handle_event(Ok(ServerMessage::NpcStorage));
+        assert!(app.game.storage_open);
+
+        // 选中背包格 6（第一页第 0 格）后点击仓储格 3 → 发送 C.StoreItem。
+        let (bx, by) = app.inventory_origin();
+        let (ix, iy) = inventory_cell_pos(0, 0);
+        let (ix, iy) = (bx + ix, by + iy);
+        assert!(app.game_click_btn(ix as f32 + 5.0, iy as f32 + 5.0, 0, false));
+        assert_eq!(app.game.selected_item, Some(777));
+        let (sx, sy) = storage_cell_pos(3);
+        assert!(app.game_click_btn(sx as f32 + 5.0, sy as f32 + 5.0, 0, false));
+
+        // 回包按 original 下标移动，不压缩背包/仓储数组。
+        app.handle_event(Ok(ServerMessage::StoreItem { from: 6, to: 3, success: true }));
+        assert_eq!(app.game.inventory[6].unique_id, 0);
+        assert_eq!(app.game.storage.len(), 80);
+        assert_eq!(app.game.storage[3].unique_id, 777);
+
+        // 选中仓储格 3 后点击背包空格 6 → 发送 C.TakeBackItem。
+        assert!(app.game_click_btn(sx as f32 + 5.0, sy as f32 + 5.0, 0, false));
+        assert_eq!(app.game.storage_selected, Some(3));
+        assert!(app.game_click_btn(ix as f32 + 5.0, iy as f32 + 5.0, 0, false));
+        app.handle_event(Ok(ServerMessage::TakeBackItem { from: 3, to: 6, success: true }));
+        assert_eq!(app.game.storage[3].unique_id, 0);
+        assert_eq!(app.game.inventory[6].unique_id, 777);
+        assert_eq!(app.game.inventory[6].name, "木剑");
+
+        let sent = server.join().unwrap();
+        assert!(sent.iter().any(|m| matches!(m,
+            ClientMessage::StoreItem { from: 6, to: 3 })));
+        assert!(sent.iter().any(|m| matches!(m,
+            ClientMessage::TakeBackItem { from: 3, to: 6 })));
+
+        // ESC 关闭仓储面板。
+        assert!(!app.escape_pressed());
+        assert!(!app.game.storage_open);
+        assert_eq!(app.game.storage_selected, None);
     }
 }

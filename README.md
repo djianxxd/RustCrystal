@@ -1,8 +1,8 @@
 # RustCrystal
 
-用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
+用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace -- --test-threads=1` 共 211 项测试全部通过（client 70、common 43、server 87、tools 11）。服务端端到端测试请串行运行，默认并行会因多个真实世界实例争抢 CPU 导致 PK 等时序用例长时间等待。
+> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace -- --test-threads=1` 共 280 项测试全部通过（client 83、common 50、server 105、tools 13、microgateway 29）。服务端端到端测试请串行运行，默认并行会因多个真实世界实例争抢 CPU 导致 PK 等时序用例长时间等待。
 
 ## 目录结构
 
@@ -17,10 +17,16 @@ rustcrystal/
 │   ├── src/{main,ui,gfx}.rs
 │   └── native/           # Windows MSVC 链接用 SDL3.lib 与运行用 SDL3.dll
 ├── scripts/              # 发布脚本
-│   └── build-dist.ps1    # 构建 release 并组装 dist/client 与 dist/server
+│   └── build-dist.ps1    # 构建 release 并组装 dist/client、dist/server 与 dist/microgateway
+├── microgateway/         # 微端资源分发网关（C# MicroGateway 的 Rust 重写）
+│   ├── src/{main,lib,config,ini,logging,library,server,package,runtime,gui}.rs
+│   ├── tests/http_gateway.rs
+│   ├── MicroGateway.ini  # 默认配置模板
+│   └── README.md         # 协议、索引格式与兼容性说明
 ├── dist/                 # 分离后的发布目录（由脚本生成）
 │   ├── client/           # exe + SDL3.dll + Data/Fonts/Map/Sound
-│   └── server/           # exe
+│   ├── server/           # exe
+│   └── microgateway/     # 微端网关 exe、默认 ini 与说明
 ├── DOC/                  # 项目文档（架构、协议、玩法、开发说明）
 └── data/                 # 运行时生成的账号库（accounts.txt）
 ```
@@ -46,7 +52,7 @@ cargo test  --workspace -- --test-threads=1 --nocapture
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 ```
 
-脚本会构建 release 版本，并把客户端与服务端分别放到 `dist/client` 与 `dist/server`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`、`Magic.Lib`、`Magic2.Lib`、`Magic3.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe`、`data/accounts.txt`，以及从原版服务端复制的 `Configs/`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/NPCs/*.txt` 和客户端已有的 `.map`，可直接独立加载 NPC 脚本。若原版服务端目录不在默认位置，可用 `-ServerRoot` 指定。
+脚本会构建 release 版本，并把客户端、服务端与微端网关分别放到 `dist/client`、`dist/server` 与 `dist/microgateway`。客户端目录包含 `rustcrystal-client.exe`、`SDL3.dll`，以及从 C# 原版复制的 `Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库（`Items.Lib`、`StateItem.Lib`、`MagIcon.Lib`、`MagIcon2.Lib`、`MMap.Lib`、`UI_32bit.Lib`、`Magic.Lib`、`Magic2.Lib`、`Magic3.Lib`，优先取自完整的 `Build/ClientData/Data`）、`Data/Map/WemadeMir2` 地图图块库（`Tiles`、`Smtiles`、`Objects*`，优先取自完整的 `Build/ClientData/Data/Map/WemadeMir2`）、实体图库（`DNItems.Lib`、`Dragon.Lib` 与 `Monster/`、`NPC/`、`Flag/`、`Gate/`、`Siege/`、`Pet/`）、玩家纸娃娃图库（`CArmour/`、`CHair/`、`CWeapon/`、`CWeaponEffect/`、`CHumEffect/` 为必需，`AArmour/`、`ARArmour/`、`AHair/`、`ARHair/`、`AWeapon/`、`ARWeapon/` 按目录可用则复制）、`Map/*.map`、`Sound/*` 和 `Fonts/simhei.ttf`；服务端目录包含 `rustcrystal-server.exe`、`data/accounts.txt`，以及从原版服务端复制的 `Configs/`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/NPCs/*.txt` 和客户端已有的 `.map`，可直接独立加载 NPC 脚本；微端网关目录包含 `microgateway.exe`、`MicroGateway.ini` 与说明文档。若原版服务端目录不在默认位置，可用 `-ServerRoot` 指定。
 
 也可手动指定原版客户端资源根目录：
 
@@ -64,7 +70,7 @@ cargo run -p rustcrystal-server -- \
 ```
 
 在服务端窗口点击「加载数据」读取 `Configs/Setup.ini`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/Drops` 与 `Maps/*.map`，再点击「启动服务」。
-服务端默认允许进游戏且不校验客户端版本；首次登录会自动建号（演示用途），账号保存在 `data/accounts.txt`。
+服务端默认允许进游戏且不校验客户端版本；首次登录不会自动建号，请在客户端登录框点 Account 注册（服务端控制台仍可手动开启“首次登录自动建号（演示）”，账号保存在 `data/accounts.txt`）。
 
 可选参数：`--accounts <路径>` 指定账号库文件。
 
@@ -87,6 +93,23 @@ cargo run -p rustcrystal-client -- \
 ```
 
 可用参数：`--host`、`--port`、`--resources <目录>`（默认 exe 所在目录）、`--maps <目录>`（默认 exe 同级的 `Map`）。客户端依次进入登录（含注册按钮）、选人（创建/开始/删除角色，使用 `ChrSel` 原版动画）、游戏画面。
+
+### 启动微端网关（C# MicroGateway 的 Rust 重写）
+
+原版 `F:\code\Mir2\Crystal\MicroGateway` 已在本工作区重写为独立 crate `microgateway`，与原版客户端协议兼容：
+
+```powershell
+# 图形界面（默认；直接双击或 cargo run）
+cargo run -p rustcrystal-microgateway
+
+# 控制台模式，指向完整客户端资源目录
+cargo run -p rustcrystal-microgateway -- --console --root F:\code\Mir2\Crystal\Build\ClientData
+
+# 生成资源包索引（增量 SHA-256 缓存、分片清单、.gz、可选 zip）
+cargo run -p rustcrystal-microgateway -- --build-index --root F:\code\Mir2\Crystal\Build\ClientData
+```
+
+支持 `/api/file`（Range/gzip）、`/api/libheader`、`/api/libimage`、`POST /api/libimages`、`/api/health`、访问码、CORS、并发限流、人工延迟、每日日志与高密度紧凑 egui 管理界面（默认 820×480，设置区可折叠）。发布脚本会把 `microgateway.exe` 放到 `dist/microgateway`；该目录未复制 12 GB 资源，部署时编辑 `MicroGateway.ini` 的 `ResourceRoot` 或传入 `--root`。完整协议、索引字段与差异说明见 [microgateway/README.md](microgateway/README.md)。
 
 ## 已实现功能
 
@@ -119,8 +142,12 @@ cargo run -p rustcrystal-client -- \
 | 25 | 服务端释放技能（仅服务端，阶段 33）：按 C# `MirConnection.Magic`/`HumanObject.Magic`/`CanCast`/`MagicCost`/`CompleteMagic`/`LevelMagic` 对齐施法全链路——死亡丢弃、`ActionTime`/`SpellTime` 锁定进入重试队列并在世界 tick 解锁重放、射程与冷却 `CastTime+GetDelay`、蓝耗惩罚与 `Plague`、延迟伤害（`GetPower` 银行家舍入/`CanFly`/`Undead` ±1.5）与 `MAC` 魔法躲避/防御/暴击、`Healing` 延时累加 `HealAmount` 并回血、`LevelMagic` 升级 `S.MagicDelay`+`S.MagicLeveled`、`S.Magic`+DataRange 内 `S.ObjectMagic`、`C.MagicKey` 快捷栏绑定；FireBall/GreatFireBall/ThunderBolt/FlameDisruptor/SoulFireBall（`GetAmulet` 读装备栏并 `DeleteItem` 扣符）/Healing 逐条对齐，其余技能暂保留纵切近似 |
 | 26 | 服务端释放技能续作（仅服务端，阶段 34）：按 C# `HumanObject.Magic`/`Map.CompleteMagic` 把 7 个群攻/直线/群疗技能从 `legacy_effect` 替换为延时结算——HellFire 4 步每步 +100ms、3 级三线、`ValidPoint` 落点非法终止；FireBang/IceStorm 目标点 3×3 仅可走格；Lightning 沿方向 6 格每格只打首个可攻击目标；ThunderStorm/FlameField 5×5 且 ThunderStorm 非不死 `/10`；MassHealing 3×3 友方未满血累加 `HealAmount`；`spellTargetLock` 取目标当前位置、空目标回退请求坐标；`train` 汇入 `LevelMagic`；协议无变更 |
 | 27 | 持续法术与 Buff 基础设施（仅服务端，阶段 35）：修正 Rust 扩展包号冲突（删除 `StatusEffect(127)`，`CharacterStats`/`GainGold`/`ObjectGold`/`EquippedItem`/`GameData` 迁移至 287–291），补齐 C# 原版 `ObjectEffect(124)`/`ObjectProjectile(125)`/`AddBuff(144)`/`RemoveBuff(145)`/`PauseBuff(146)`/`ObjectSpell(149)`/`SetConcentration(216)`/`SetElemental(217)` 及 `ClientBuff` 字节布局；新增完整 `BuffType`/59 项 `BuffInfo`/`CharacterBuff`/叠层/1000ms 计时/安全区暂停 `PauseBuff`/`RefreshBuffs` 属性叠加并接入世界 tick；新增 `SpellObject` 框架（`ObjectSpell` 广播、逐跳火墙 tick、到期/施法者离线移除）；暴击/治疗广播 `ObjectEffect`；群攻群疗纳入宠物目标、AoE 按 `enter_seq` 排序；角色/怪物新增 `OperateTime` 字段与清零辅助；客户端最小解码适配（Buff 列表与 `ObjectEffect` 飘字） |
+| 28 | 微端资源网关（独立 crate `microgateway`）：用 Rust/Axum 重写 C# `MicroGateway`——`/api/file` 静态下载与 Range、预压缩 JSON gzip 协商、`.Lib` v2/v3 头/单帧/批量帧协议、路径穿越三层校验、访问码与 CORS、并发限流/人工延迟、每日访问日志、资源包索引（增量 SHA-256 缓存、分片清单、`.gz`、zip 与 sidecar）、INI 配置与 egui 桌面管理界面；CLI 参数与原版对齐，索引字段/摘要/缓存经原版可执行文件对照验证 |
+| 29 | 登录/选角/开门动画与 NPC 对话/商店重做：登录握手门控、Account/Pass/ViewKey/Close/OK 全功能（8 字段注册、改密协议、软键盘、校验框、镜像风格提示、19 帧×100ms 开门）；选角排序/最后在线/渐显/16 帧×250ms、完整创建人物（5 职业×2 性别）、删除二确认、开始游戏转圈；NPC 原版 384/385 对话框、行内按钮/命名颜色/大按钮、8 行商品（去重/包装子列表/滚轮/数量框）、出售/普通修理/特殊修理面板、买回、`Price()/RepairPrice()` 原版计价、`DataRange` 校验、真实 `GameData.db` 与 `Envir/NPCs` 集成测试 |
+| 30 | 道士技能、中毒/复生与召唤宠物（仅服务端，阶段 36）：把剩余 21 个道士技能从 `legacy_effect` 替换为真实实现（EnergyRepulsor 72、Poisoning 63、SummonSkeleton 65/SummonShinsu 78/SummonHolyDeva 80、Hiding 67/MassHiding 68/SoulShield 69/BlessedArmour 71、Purification 74、Revelation 70、PoisonCloud 83、TrapHexagon 73、Reincarnation 79、Hallucination 76、EnergyShield 84、UltimateEnhancer 77、Plague 82、Curse 81、PetEnhancer 85、HealingCircle 86）；新增真实 `PoisonList` 中毒位掩码/速率/SLOW 减速恢复与 `S.Poisoned(96)`/`S.ObjectPoisoned(97)`、`MonsterBuff` 与 `player_blocked_move`/`player_blocked_cast`/`monster_incapacitated`、`GetAmulet/GetPoison/ConsumeItem` 14 槽道具读取、真实 `Monsters` 表召唤宠物与 `RecallPet`/`NoPets` 地图限制、PoisonCloud/HealingCircle/TrapHexagon/Reincarnation 的 `SpellObject` 分支与复生全流程（108/109/147/207/208 协议、半血原地复活 `ObjectRevived`、取消/超时清理）；`attempt_cast` 修正召唤朝向格快照；新增 12 项 magic 单测与 2 项协议布局测试 |
 
-详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)。
+详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)；对照原版 C# 服务端/客户端的已完成与未完成矩阵见 [DOC/PARITY_AUDIT.md](DOC/PARITY_AUDIT.md)。
+本轮 NPC/商店与登录选角工作交接见 [DOC/HANDOFF_NPC.md](DOC/HANDOFF_NPC.md)。
 
 ## 操作说明
 
@@ -136,7 +163,7 @@ cargo run -p rustcrystal-client -- \
 - 技能：数字键 `1`–`8` 施放；技能栏 `F1`–`F8`（第二栏默认 `Ctrl+F1`–`F8`，可在设置中切换为按住 `~` + `F1`–`F8`）
 - 系统设置：主界面设置按钮或 `F12` / `O`（技能模式、技能栏/特效/掉落名/角色名/HP 文本开关、音量条、窗口缩放）
 - 主菜单：主界面菜单按钮（退出游戏 / 登出）
-- NPC 对话：点击 `<文字/@KEY>` 按钮跳转脚本页，`@exit` 关闭
+- NPC 对话：点击 NPC 打开原版样式对话框；点击 `<文字/@KEY>` / 大按钮跳转脚本页，`@exit` 关闭。商店页点击「购买」打开商品面板，单击选中、双击或购买按钮购买（堆叠商品在数量框输入数量）；出售/修理页从背包或腰带点选物品后确认，Hold 按钮可连续确认；`@BuyBack` 页可买回刚卖出的物品（保留原耐久）
 
 ## 数据来源
 
@@ -157,7 +184,7 @@ cargo run -p rustcrystal-client -- \
 - 登录、选人界面、游戏内地图、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的纸娃娃均使用原版 `.Lib` 帧与动画；音效已按原版 `SoundList.lst` + `.wav` 接入（脚步/挥砍/受击/拾取/死亡/施法及服务端 `PlaySound`）；施法动作与施法瞬间特效已按 C# `PlayerObject` 施法分支接入 `Magic`/`Magic2`/`Magic3`（含地图格特效、延迟与方向偏移），但施法后的常驻状态光效（魔法盾、元素屏障、护盾等重复播放特效）与投掷物飞行轨迹尚未接入；骑乘/垂钓/弓箭专属动作段尚未接入，刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
 - 技能脚本按 Spell 值分类的纵切实现；召唤兽无独立技能。
 - 装备专属效果依赖名称关键词与属性列，未覆盖完整 Crystal 装备特效表。
-- NPC 脚本未支持 `#INSERT/#INCLUDE`、Lua、任务系统、脚本变量与复杂商店规则。
+- NPC 基础对话、商品购买/数量框、出售、普通/特殊修理和买回已按原版接通；尚未支持 `#INSERT/#INCLUDE`、Lua、任务系统、`NPCRequestInput/NPCConfirmInput`、`[MONSTER/NPC/ITEM]` 富链接悬浮提示、二手商品/珍珠商店、限购补货、合成/精炼/觉醒/仓库/寄售/任务等特殊页和全部脚本变量/复杂指令。
 - 刷怪点按 C# `MapRespawn` 全量生成并逐点计时补刷；`ROUTE[...]` 巡逻路线行走（含路线点停留延时、8 方向逐格靠近）、`TICKS(n)` 全局波次补刷（`Envir/SpawnTick.txt` 玩家数倍率）与 `SAVETIME` 跨重启进度（`Configs/RespawnSaves.txt`）均已接入；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步怪物/NPC/掉落/其他玩家并移除视野外对象；怪物稀有度（`Configs/MonsterRarity.ini`）与 `SpawnMultiplier` 已生效。非实体事件包（移动/受击等）仍广播给同图全部玩家，客户端忽略未知 object_id；当前 MapInfo 数据未配置 `TICKS`/`SAVETIME` 刷怪点（功能由测试覆盖）。
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
 - 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内互换/合并格子的 `MoveItem/MergeItem` 服务端已实现，客户端界面未接入（需先取回再重新放入）。

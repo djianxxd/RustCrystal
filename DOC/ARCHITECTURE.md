@@ -1,6 +1,6 @@
 # 架构说明
 
-RustCrystal 是一个 Cargo workspace，包含三个 crate。整体设计目标是“纵切复刻”：以原 C# Crystal 项目的真实数据为输入，用 Rust 重建服务端与客户端的关键链路。服务端管理窗口使用 `eframe/egui`；客户端使用 SDL3，登录/选人直接读取 C# 原版 `.Lib` 图库帧。
+RustCrystal 是一个 Cargo workspace，除服务端、客户端、公共库与工具集外，还包含独立重写的微端网关 crate `microgateway`。整体设计目标是“纵切复刻”：以原 C# Crystal 项目的真实数据为输入，用 Rust 重建服务端、客户端与资源分发链路。服务端和微端网关的管理窗口使用 `eframe/egui`；客户端使用 SDL3，登录/选人直接读取 C# 原版 `.Lib` 图库帧。
 
 ## Crate 划分
 
@@ -47,7 +47,19 @@ SDL3 客户端，两个源文件：
 - `gfx.rs`：加载 `.Lib` 帧为 SDL 纹理（`Rc<Texture>` 缓存），用 `ab_glyph` 栅格化中文文本；`ensure_lib()` 支持带子目录的库键（`Monster/003`、`NPC/00`、`DNItems`），`true_size()` 返回帧的非透明包围盒尺寸（对应 C# `MImage.GetTrueSize`），`frame_def()` / `has_frame_table()` 暴露库内嵌帧表；地图图库按 C# `MapLibs` 槽位映射到 `Data/Map/WemadeMir2`（0=Tiles、1=Smtiles、2=Objects、3..28=Objects2..27、90=Objects_32bit），提供 `map_image()` / `map_image_add()` / `map_size()` / `map_offset()`，纹理缓存超过约 4200 项时清理旧地图纹理；`npc_lib_name()` / `monster_lib_name()` / `gold_item_frame()` 给出与 C# 一致的图库与金币帧映射；玩家纸娃娃命名 `player_body_lib()` / `player_hair_lib()` / `player_weapon_libs()` / `player_weapon_effect_lib()` / `player_wing_lib()` 与帧偏移 `player_layer_offsets()` 复刻 C# `PlayerObject.SetLibraries`。
 - `native/`：`SDL3.lib`（MSVC 链接导入库）与 `SDL3.dll`（运行时依赖）。
 
-发布时由 `scripts/build-dist.ps1` 构建 release，并把客户端与服务端分别放入 `dist/client` 与 `dist/server`；客户端目录额外携带从 C# 原版复制的 `Data`、`Fonts`、`Map`、`Sound`。
+### `microgateway`（`rustcrystal-microgateway` / `microgateway.exe`）
+
+独立 HTTP 资源分发进程，对应 C# `MicroGateway`，不改动游戏服务端：
+
+- `server.rs`：Axum/Tokio HTTP 外壳；`/`、`/api/health`、`/api/file`（Range 206/416、预压缩 JSON `.gz` 协商）、`/api/libheader`、`/api/libimage`、`POST /api/libimages`，以及 OPTIONS/CORS、访问码、路径穿越三层防护、并发信号量（排队 30 秒、待处理上限 4×）、人工延迟和响应体结束才释放的并发配额。
+- `library.rs`：`.Lib` v2/v3 头部解析、帧偏移缓存、单帧/批量原始块读取（含 `shadow & 0x80` 遮罩块），按文件长度 + 修改时间失效；头部响应追加 `.NET LastWriteTimeUtc.Ticks` 指纹。
+- `package.rs`：`--build-index` 资源扫描、分包规则（core/data/lib/obj/maps/sound/misc）、SHA-256 并行计算与 `.hash-cache.json` 增量复用、分片清单、`.gz` 旁文件、列表摘要与可选 zip/sidecar。
+- `config.rs` / `ini.rs`：默认值 < INI < 命令行、路径解析与回退、`GatewaySettings` 校验与原地 INI 编辑（保留注释顺序）。
+- `logging.rs`：访问日志/系统日志（控制台 + 每日 UTF-8 文件）、`code`/`token` 查询脱敏、供 GUI 使用的有界 `LogBuffer`。
+- `runtime.rs`：后台 Tokio 运行时与 `start`/`stop`，供 CLI 与 GUI 共用同一套启动逻辑和统计。
+- `gui.rs`：egui 管理窗口（设置、启停、状态、日志另存、打开目录、后台重建索引进度条）；默认 `gui` feature，可用 `--no-default-features` 构建纯 CLI。
+
+发布时由 `scripts/build-dist.ps1` 构建 release，并把客户端、服务端与微端网关分别放入 `dist/client`、`dist/server` 与 `dist/microgateway`；客户端目录额外携带从 C# 原版复制的 `Data`、`Fonts`、`Map`、`Sound`，微端网关目录携带 `microgateway.exe`、默认 `MicroGateway.ini` 与说明文档。
 
 ## 世界与地图模型
 

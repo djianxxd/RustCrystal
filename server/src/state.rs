@@ -34,6 +34,9 @@ pub struct CharacterItem {
     pub cursed: bool,
     /// C# `UserItem.WeddingRing`（-1 = 非婚戒）；不可卸下、不可被替换、死亡不掉落。
     pub wedding_ring: i32,
+    /// C# `UserItem.BuybackExpiryDate` 的时间戳（毫秒，对应 `RuntimeState.time_ms`）。
+    /// 到期后由 `npc::process_goods_timers` 转入对应 NPC 的二手商品列表。
+    pub buyback_expiry_date_ms: u64,
 }
 
 impl Default for CharacterItem {
@@ -48,6 +51,7 @@ impl Default for CharacterItem {
             identified: true,
             cursed: false,
             wedding_ring: -1,
+            buyback_expiry_date_ms: 0,
         }
     }
 }
@@ -355,6 +359,12 @@ pub struct Character {
     pub active_reincarnation: bool,
     pub reincarnation_target: Option<u64>,
     pub reincarnation_expire_time_ms: u64,
+    /// C# `HumanObject.CurrentPoison`：最近一次广播给客户端的中毒位掩码（`S.Poisoned`）。
+    pub current_poison: u16,
+    /// C# `CharacterInfo.LastLogoutDate.ToBinary()`：选人界面“最后在线”与排序依据。
+    pub last_access: i64,
+    /// C# `CharacterInfo.PearlCount`：珍珠商店货币余额（默认 0，兼容旧档第 31 列缺失）。
+    pub pearl_count: i32,
 }
 
 /// 一次经验结算的结果（对应 C# `PlayerObject.GainExperience` 的升级循环）。
@@ -404,7 +414,7 @@ impl Character {
             level: self.level,
             class_id: self.class_id,
             gender: self.gender,
-            last_access: 0,
+            last_access: self.last_access,
         }
     }
 }
@@ -456,13 +466,43 @@ pub struct GuildRecord {
     pub members: Vec<GuildMemberRecord>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// 账号仓储基础格数（C# `Globals.StorageGridSize` / `AccountInfo.Storage`）。
+pub const STORAGE_SLOTS: usize = 80;
+
+pub fn empty_storage() -> Vec<Option<CharacterItem>> {
+    vec![None; STORAGE_SLOTS]
+}
+
+/// C# `AccountInfo.IsValidStorageIndex`：基础 80 格；租用扩展仓库后可用第 80..159 格。
+pub fn is_valid_storage_index(index: usize, has_expanded_storage: bool) -> bool {
+    let level = index / STORAGE_SLOTS;
+    level <= if has_expanded_storage { 1 } else { 0 }
+}
+
+#[derive(Clone, Debug)]
 pub struct Account {
     pub password_hash: u64,
     pub characters: Vec<Character>,
     pub friends: Vec<FriendRecord>,
     /// 账号级收件箱（纵切简化：邮件按账号而非角色存放）。
     pub mails: Vec<MailRecord>,
+    /// 账号级仓储（C# `AccountInfo.Storage = new UserItem[80]`），空格保留槽位下标。
+    pub storage: Vec<Option<CharacterItem>>,
+    /// C# `AccountInfo.HasExpandedStorage`。
+    pub has_expanded_storage: bool,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Self {
+            password_hash: 0,
+            characters: Vec::new(),
+            friends: Vec::new(),
+            mails: Vec::new(),
+            storage: empty_storage(),
+            has_expanded_storage: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,6 +589,8 @@ pub struct Session {
     /// 最近对话的 NPC 与页面，供脚本按钮跳转使用。
     pub npc_object_id: Option<u32>,
     pub npc_page: String,
+    /// C# `PlayerObject.NPCData["NPCInputStr"]`：输入页 `[@@...]` 确认后的临时输入值。
+    pub npc_input_str: Option<String>,
     /// 是否允许组队（原版 `PlayerObject.AllowGroup`，默认开启）。
     pub allow_group: bool,
     /// 当前收到的组队邀请发起者 session id（原版 `GroupInvitation`）。
@@ -1114,6 +1156,45 @@ fn calc_weight(level: i32, base: f32, gain: f32) -> i32 {
     (base + (level as f32 / gain) * level as f32) as i32
 }
 
+/// C# `Settings.LoadGoods()`（`Configs/GoodsSystem.ini [Goods]`）的商品转售配置。
+#[derive(Clone, Copy, Debug)]
+pub struct GoodsConfig {
+    pub on: bool,
+    pub max_stored: u32,
+    pub buy_back_time_minutes: u32,
+    pub buy_back_max_stored: u32,
+    pub hide_added_stats: bool,
+}
+
+impl Default for GoodsConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            max_stored: 15,
+            buy_back_time_minutes: 60,
+            buy_back_max_stored: 20,
+            hide_added_stats: true,
+        }
+    }
+}
+
+impl GoodsConfig {
+    pub fn load(root: &Path) -> Self {
+        let mut config = Self::default();
+        let Ok(ini) = rustcrystal_common::data::IniConfig::load(
+            &root.join("Configs").join("GoodsSystem.ini"),
+        ) else {
+            return config;
+        };
+        config.on = ini.bool("Goods", "On", config.on);
+        config.max_stored = ini.i32("Goods", "MaxStored", config.max_stored as i32).max(0) as u32;
+        config.buy_back_time_minutes = ini.i32("Goods", "BuyBackTime", config.buy_back_time_minutes as i32).max(0) as u32;
+        config.buy_back_max_stored = ini.i32("Goods", "BuyBackMaxStored", config.buy_back_max_stored as i32).max(0) as u32;
+        config.hide_added_stats = ini.bool("Goods", "HideAddedStats", config.hide_added_stats);
+        config
+    }
+}
+
 pub struct RuntimeState {
     pub accounts: HashMap<String, Account>,
     pub sessions: HashMap<u64, Session>,
@@ -1148,6 +1229,14 @@ pub struct RuntimeState {
     pub respawn_saves_path: PathBuf,
     /// 启动时读入的 SAVETIME 刷怪进度，键为 (地图文件名, 刷怪编号)。
     pub respawn_saves: HashMap<(String, i32), RespawnSaveEntry>,
+    /// NPC 商店买回（原版 `NPCObject.BuyBack[玩家]`，这里按 NPC + session 暂存，重启清空）。
+    pub npc_buyback: HashMap<(u32, u64), Vec<CharacterItem>>,
+    /// NPC 二手商品（原版 `NPCObject.UsedGoods`：买回过期后转入并按 NPC 全局共享）。
+    pub npc_used_goods: HashMap<u32, Vec<CharacterItem>>,
+    /// 下次 `NPCObject.ProcessGoods` 结算时刻（`RuntimeState.time_ms`）。
+    pub next_goods_process_ms: u64,
+    /// C# `Configs/GoodsSystem.ini [Goods]` 商品转售配置。
+    pub goods_config: GoodsConfig,
     /// 怪物稀有度配置（`Configs/MonsterRarity.ini`）。
     pub monster_rarity: MonsterRarity,
     /// 刷怪数量倍率（C# `Envir.SpawnMultiplier`，`Setup.ini [Game] SpawnMultiplier`）。
@@ -1217,6 +1306,10 @@ impl RuntimeState {
             world: GameWorld::default(),
             groups: Vec::new(),
             guilds: Vec::new(),
+            npc_buyback: HashMap::new(),
+            npc_used_goods: HashMap::new(),
+            next_goods_process_ms: 0,
+            goods_config: GoodsConfig::load(root),
             rng: 0x9E3779B97F4A7C15,
             next_item_unique_id,
             next_mail_id,
@@ -1790,6 +1883,29 @@ fn decode_bag(raw: &str) -> Vec<Option<CharacterItem>> {
     }
 }
 
+/// 仓储存档：稀疏 `槽位@物品|...`，保持槽位下标；旧档无此列时默认 80 空格。
+fn encode_storage(storage: &[Option<CharacterItem>]) -> String {
+    storage.iter().enumerate()
+        .filter_map(|(slot, item)| item.as_ref().map(|it| format!("{}@{}", slot, encode_item(it))))
+        .collect::<Vec<_>>().join("|")
+}
+
+fn decode_storage(raw: &str) -> Vec<Option<CharacterItem>> {
+    let mut storage = empty_storage();
+    for entry in raw.split('|').filter(|s| !s.is_empty()) {
+        let mut sp = entry.splitn(2, '@');
+        if let (Some(slot), Some(item_raw)) = (
+            sp.next().and_then(|v| v.parse::<usize>().ok()),
+            sp.next(),
+        ) {
+            if slot < storage.len() {
+                storage[slot] = decode_item(item_raw);
+            }
+        }
+    }
+    storage
+}
+
 fn decode_item(raw: &str) -> Option<CharacterItem> {
     let p: Vec<&str> = raw.split(':').collect();
     if p.len() < 5 {
@@ -1806,6 +1922,7 @@ fn decode_item(raw: &str) -> Option<CharacterItem> {
         identified: p.get(6).map(|v| *v != "0").unwrap_or(true),
         cursed: p.get(7).map(|v| *v == "1").unwrap_or(false),
         wedding_ring: p.get(8).and_then(|v| v.parse().ok()).unwrap_or(-1),
+        buyback_expiry_date_ms: 0,
     })
 }
 
@@ -1821,10 +1938,12 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
         let Ok(hash) = u64::from_str_radix(fields[1], 16) else { continue };
         let mut account = Account {
             password_hash: hash,
-            characters: Vec::new(),
-            friends: Vec::new(),
-            mails: Vec::new(),
+            ..Default::default()
         };
+        if let Some(raw) = fields.get(5) {
+            account.storage = decode_storage(raw);
+        }
+        account.has_expanded_storage = fields.get(6).map(|v| *v == "1").unwrap_or(false);
         if let Some(raw) = fields.get(4) {
             account.mails = raw.split(';').filter(|s| !s.is_empty())
                 .filter_map(decode_mail).collect();
@@ -1906,6 +2025,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     bind_map: parts.get(26).copied().unwrap_or("0").to_string(),
                     bind_x: parts.get(27).and_then(|v| v.parse().ok()).unwrap_or(0),
                     bind_y: parts.get(28).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    last_access: parts.get(29).and_then(|v| v.parse().ok()).unwrap_or(0),
                     brown_until_ms: 0,
                     pk_point_at_ms: 0,
                     last_hitter: 0,
@@ -1925,6 +2045,8 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     active_reincarnation: false,
                     reincarnation_target: None,
                     reincarnation_expire_time_ms: 0,
+                    current_poison: 0,
+                    pearl_count: parts.get(30).and_then(|v| v.parse().ok()).unwrap_or(0),
                 });
             }
         }
@@ -1949,6 +2071,9 @@ fn load_max_item_id(accounts: &HashMap<String, Account>) -> u64 {
             for item in &mail.items {
                 max_id = max_id.max(item.unique_id);
             }
+        }
+        for item in account.storage.iter().filter_map(|slot| slot.as_ref()) {
+            max_id = max_id.max(item.unique_id);
         }
     }
     max_id
@@ -2043,7 +2168,7 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
             let mag = c.magics.iter()
                 .map(|m| format!("{}:{}:{}:{}:{}", m.spell, m.level, m.experience, m.key, m.cast_time_ms))
                 .collect::<Vec<_>>().join("|");
-            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
                 inv, equ, mag, c.gold,
@@ -2051,15 +2176,17 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
                 if c.allow_marriage { 1 } else { 0 },
                 if c.allow_mentor { 1 } else { 0 }, c.pk_points,
                 c.a_mode, c.p_mode, if c.dead { 1 } else { 0 },
-                c.bind_map, c.bind_x, c.bind_y)
+                c.bind_map, c.bind_x, c.bind_y, c.last_access, c.pearl_count)
         }).collect::<Vec<_>>().join(";");
         let friends = account.friends.iter().map(|f| {
             format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },
                 escape_friend(&f.memo), escape_friend(&f.name))
         }).collect::<Vec<_>>().join(";");
         let mails = account.mails.iter().map(encode_mail).collect::<Vec<_>>().join(";");
-        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}",
-            name, account.password_hash, chars, friends, mails));
+        let storage = encode_storage(&account.storage);
+        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}\t{}\t{}",
+            name, account.password_hash, chars, friends, mails, storage,
+            if account.has_expanded_storage { 1 } else { 0 }));
     }
     lines.join("\n")
 }
@@ -2095,6 +2222,7 @@ mod tests {
             identified: false,
             cursed: true,
             wedding_ring: 8,
+            buyback_expiry_date_ms: 0,
         };
         let encoded = encode_item(&item);
         assert_eq!(encoded, "9:1256:1:50:50:3:0:1:8");
@@ -2127,9 +2255,7 @@ mod tests {
         let mut state = RuntimeState::new(Path::new("target"), path.clone(), false);
         state.accounts.insert("async_user".into(), Account {
             password_hash: 0x1234_5678,
-            characters: Vec::new(),
-            friends: Vec::new(),
-            mails: Vec::new(),
+            ..Default::default()
         });
         state.save();
         state.flush_persistence();
@@ -2211,5 +2337,37 @@ mod tests {
             ) => {}
             other => panic!("队列溢出后服务端应关闭套接字，客户端读取结果：{other:?}"),
         }
+    }
+
+    #[test]
+    fn storage_archive_is_backward_compatible_and_respects_expansion() {
+        assert!(is_valid_storage_index(0, false));
+        assert!(is_valid_storage_index(79, false));
+        assert!(!is_valid_storage_index(80, false));
+        assert!(is_valid_storage_index(80, true));
+        assert!(is_valid_storage_index(159, true));
+        assert!(!is_valid_storage_index(160, true));
+
+        let name = format!("rustcrystal-storage-archive-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        // 旧档只有 5 个制表符字段，应默认补出 80 格空仓储。
+        fs::write(&path, "legacy_user\t0000000000001234\t\t\t").unwrap();
+        let mut accounts = load_accounts(&path);
+        let account = accounts.get_mut("legacy_user").unwrap();
+        assert_eq!(account.storage.len(), STORAGE_SLOTS);
+        assert!(!account.has_expanded_storage);
+        assert!(account.storage.iter().all(|slot| slot.is_none()));
+        account.storage[12] = Some(CharacterItem { unique_id: 4_242, item_index: 1, ..Default::default() });
+        account.has_expanded_storage = true;
+        save_accounts(&path, &accounts).unwrap();
+
+        let reloaded = load_accounts(&path);
+        let account = reloaded.get("legacy_user").unwrap();
+        assert_eq!(account.storage.len(), STORAGE_SLOTS);
+        assert_eq!(account.storage[12].as_ref().map(|it| it.unique_id), Some(4_242));
+        assert!(account.has_expanded_storage);
+        assert_eq!(load_max_item_id(&reloaded), 4_242);
+        let _ = fs::remove_file(&path);
     }
 }

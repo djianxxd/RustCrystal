@@ -52,7 +52,9 @@ impl ServerApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
-        let allow_new_account = true;
+        // 原版登录不会替不存在的账号自动建号；需要在登录框点 Account 注册。
+        // 服务端控制台仍可勾选“首次登录自动建号（演示）”显式开启。
+        let allow_new_account = false;
         let shared_state = Arc::new(Mutex::new(RuntimeState::new(
             &root,
             accounts_path.clone(),

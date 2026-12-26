@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "server", "client", "Tools"]
+members = ["common", "server", "client", "Tools", "microgateway"]
 resolver = "2"
 
 [workspace.package]

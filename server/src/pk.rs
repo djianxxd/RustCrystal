@@ -780,6 +780,9 @@ mod tests {
             active_reincarnation: false,
             reincarnation_target: None,
             reincarnation_expire_time_ms: 0,
+            current_poison: 0,
+            last_access: 0,
+            pearl_count: 0,
         };
         assert_eq!(name_colour(&state, &c), name_colour::WHITE);
         c.pk_points = 100;
@@ -840,13 +843,16 @@ mod tests {
                 active_reincarnation: false,
                 reincarnation_target: None,
                 reincarnation_expire_time_ms: 0,
+                current_poison: 0,
+                last_access: 0,
+                pearl_count: 0,
             }],
-            friends: vec![], mails: vec![],
+            ..Default::default()
         });
         state.sessions.insert(1, crate::state::Session {
             id: 1, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("a".into()), char_index: Some(1), object_id: 7,
-            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
             group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: std::collections::HashSet::new(), world_ready: true,
@@ -898,21 +904,24 @@ mod tests {
             active_reincarnation: false,
             reincarnation_target: None,
             reincarnation_expire_time_ms: 0,
+            current_poison: 0,
+            last_access: 0,
+            pearl_count: 0,
         };
         state.accounts.insert("a".into(), crate::state::Account {
             password_hash: 0, characters: vec![mk(1, "甲", attack_mode::ALL, false)],
-            friends: vec![], mails: vec![],
+            ..Default::default()
         });
         state.accounts.insert("b".into(), crate::state::Account {
             password_hash: 0, characters: vec![mk(1, "乙", attack_mode::PEACE, false)],
-            friends: vec![], mails: vec![],
+            ..Default::default()
         });
         let (tx1, _) = std::sync::mpsc::sync_channel(256);
         let (tx2, _) = std::sync::mpsc::sync_channel(256);
         state.sessions.insert(10, crate::state::Session {
             id: 10, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("a".into()), char_index: Some(1), object_id: 100,
-            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
             group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
@@ -923,7 +932,7 @@ mod tests {
         state.sessions.insert(20, crate::state::Session {
             id: 20, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("b".into()), char_index: Some(1), object_id: 200,
-            npc_object_id: None, npc_page: String::new(), allow_group: true,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None, allow_group: true,
             group_invite: None, marriage_invite: None, divorce_invite: None, mentor_invite: None,
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
