@@ -745,6 +745,17 @@ mod tests {
                 mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
                 heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
                 attack_time_ms: 0,
+                operate_time_ms: 0,
+                enter_seq: 0,
+            
+                poisons: Vec::new(),
+                hidden: false,
+                rev_time_ms: 0,
+                reincarnation_host: None,
+                reincarnation_ready: false,
+                active_reincarnation: false,
+                reincarnation_target: None,
+                reincarnation_expire_time_ms: 0,
             }],
             friends: vec![], mails: vec![],
         });
@@ -757,7 +768,8 @@ mod tests {
             visible: std::collections::HashSet::new(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
-            unlock_curse: false, tx: std::sync::mpsc::channel().0,
+            unlock_curse: false,
+            tx: crate::state::SessionOutbox::for_test(std::sync::mpsc::sync_channel(256).0),
         });
         Arc::new(Mutex::new(state))
     }

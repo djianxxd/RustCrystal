@@ -65,6 +65,43 @@ fn trade_partner(guard: &RuntimeState, session_id: u64) -> Option<u64> {
     guard.sessions.get(&session_id).and_then(|s| s.trade_partner)
 }
 
+/// 读取一个物品网格的快照，用于合并前规划与失败时不落半截状态。
+fn grid_snapshot(guard: &RuntimeState, session_id: u64, grid: u8) -> Option<Slots> {
+    let (account, index) = character_key(guard, session_id)?;
+    let character = guard.accounts.get(&account)?
+        .characters.iter().find(|c| c.index == index)?;
+    match grid {
+        grid_type::INVENTORY => Some(character.inventory.clone()),
+        grid_type::EQUIPMENT => Some(character.equipment.clone()),
+        grid_type::TRADE => Some(guard.sessions.get(&session_id)?.trade_items.clone()),
+        _ => None,
+    }
+}
+
+/// 把规划好的网格写回；调用前须在同一把 `RuntimeState` 锁内完成快照与校验。
+fn write_grid(guard: &mut RuntimeState, session_id: u64, grid: u8, slots: Slots) -> bool {
+    let Some((account, index)) = character_key(guard, session_id) else { return false };
+    match grid {
+        grid_type::INVENTORY | grid_type::EQUIPMENT => {
+            let Some(character) = guard.accounts.get_mut(&account)
+                .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
+            else { return false };
+            if grid == grid_type::INVENTORY {
+                character.inventory = slots;
+            } else {
+                character.equipment = slots;
+            }
+            true
+        }
+        grid_type::TRADE => {
+            let Some(session) = guard.sessions.get_mut(&session_id) else { return false };
+            session.trade_items = slots;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn resolve_grid<'a>(guard: &'a mut RuntimeState, session_id: u64, grid: u8) -> Option<GridRef<'a>> {
     match grid {
         grid_type::INVENTORY => {
@@ -209,39 +246,71 @@ pub fn merge_item(
         let mut success = false;
         let allowed = |g: u8| matches!(g, grid_type::INVENTORY | grid_type::EQUIPMENT | grid_type::TRADE);
         if allowed(grid_from) && allowed(grid_to) {
-            // 先按物品 ID 定位源与目标，再计算合并（与 C# 查找顺序一致）。
-            let from_info = find_in_grid(&guard, session_id, grid_from, id_from);
-            let to_info = find_in_grid(&guard, session_id, grid_to, id_to);
-            if let (Some((from_pos, from_item, from_stack_size)), Some((to_pos, to_item, to_stack_size))) = (from_info, to_info) {
-                if from_stack_size > 1
-                    && from_item.item_index == to_item.item_index
-                    && to_item.count < to_stack_size
+            // 先纯计算合并结果，不直接改状态：任一查找/校验失败都不能留下半截物品。
+            // 支持 INVENTORY / EQUIPMENT / TRADE，且同网格同槽位必须拒绝，避免把源清空后再
+            // 解引用同一槽位导致 panic。
+            let plan = (|| -> Option<(Slots, Slots)> {
+                let from_slots = grid_snapshot(&guard, session_id, grid_from)?;
+                let to_slots = if grid_from == grid_to {
+                    from_slots.clone()
+                } else {
+                    grid_snapshot(&guard, session_id, grid_to)?
+                };
+                let from_pos = position_uid(&from_slots, id_from)?;
+                let to_pos = position_uid(&to_slots, id_to)?;
+                if grid_from == grid_to && from_pos == to_pos {
+                    return None;
+                }
+                let from_item = from_slots.get(from_pos)?.clone()?;
+                let to_item = to_slots.get(to_pos)?.clone()?;
+                let from_stack_size = guard.entities.items.get(&from_item.item_index)
+                    .map(|i| i.stack_size.max(1)).unwrap_or(1);
+                let to_stack_size = guard.entities.items.get(&to_item.item_index)
+                    .map(|i| i.stack_size.max(1)).unwrap_or(1);
+                if from_stack_size <= 1
+                    || from_item.item_index != to_item.item_index
+                    || to_item.count >= to_stack_size
                 {
-                    // C#：若涉及 Equipment 格，目标物品必须是 Amulet 才可合并。
-                    let to_kind = guard.entities.items.get(&to_item.item_index).map(|i| i.kind).unwrap_or(0);
-                    let equip_ok = !(grid_from == grid_type::EQUIPMENT || grid_to == grid_type::EQUIPMENT)
-                        || to_kind == ITEM_TYPE_AMULET;
-                    if equip_ok {
-                        let space = to_stack_size - to_item.count;
-                        let consumed_all = from_item.count <= space;
-                        {
-                            let mut gf = resolve_grid(&mut guard, session_id, grid_from).unwrap();
-                            let sf = gf.slots();
-                            if consumed_all {
-                                sf[from_pos] = None;
-                            } else {
-                                sf[from_pos].as_mut().unwrap().count -= space;
-                            }
-                        }
-                        {
-                            let mut gt = resolve_grid(&mut guard, session_id, grid_to).unwrap();
-                            let st = gt.slots();
-                            if consumed_all {
-                                st[to_pos].as_mut().unwrap().count += from_item.count;
-                            } else {
-                                st[to_pos].as_mut().unwrap().count = to_stack_size;
-                            }
-                        }
+                    return None;
+                }
+                // C#：若涉及 Equipment 格，目标物品必须是 Amulet 才可合并。
+                let to_kind = guard.entities.items.get(&to_item.item_index)
+                    .map(|i| i.kind).unwrap_or(0);
+                if (grid_from == grid_type::EQUIPMENT || grid_to == grid_type::EQUIPMENT)
+                    && to_kind != ITEM_TYPE_AMULET
+                {
+                    return None;
+                }
+                let space = to_stack_size - to_item.count;
+                let consumed_all = from_item.count <= space;
+                let mut next_from = from_slots.clone();
+                if consumed_all {
+                    next_from[from_pos] = None;
+                } else {
+                    next_from.get_mut(from_pos)?.as_mut()?.count -= space;
+                }
+                // 同网格时目标副本必须包含刚完成的源格变化，否则写回后会残留源物品。
+                let mut next_to = if grid_from == grid_to {
+                    next_from.clone()
+                } else {
+                    to_slots.clone()
+                };
+                let target = next_to.get_mut(to_pos)?.as_mut()?;
+                if consumed_all {
+                    target.count = target.count.checked_add(from_item.count)?;
+                } else {
+                    target.count = to_stack_size;
+                }
+                Some((next_from, next_to))
+            })();
+            if let Some((next_from, next_to)) = plan {
+                let committed = if grid_from == grid_to {
+                    write_grid(&mut guard, session_id, grid_to, next_to)
+                } else {
+                    write_grid(&mut guard, session_id, grid_from, next_from)
+                        && write_grid(&mut guard, session_id, grid_to, next_to)
+                };
+                if committed {
                         success = true;
                         out.push(ServerMessage::MergeItem {
                             grid_from, grid_to, id_from, id_to, success: true,
@@ -252,7 +321,6 @@ pub fn merge_item(
                             out.push(stats);
                         }
                         guard.save();
-                    }
                 }
             }
         }
@@ -273,31 +341,6 @@ pub fn merge_item(
     if let Some((partner, message)) = partner_out {
         send(state, partner, message);
     }
-}
-
-/// 在指定网格中按 `unique_id` 定位物品，返回 `(槽位, 物品, 模板 StackSize)`。
-fn find_in_grid(guard: &RuntimeState, session_id: u64, grid: u8, unique_id: u64) -> Option<(usize, CharacterItem, u16)> {
-    let (pos, item) = match grid {
-        grid_type::INVENTORY => {
-            let c = character_clone(guard, session_id)?;
-            let pos = bag_position_by_uid(&c.inventory, unique_id)?;
-            (pos, c.inventory[pos].clone()?)
-        }
-        grid_type::TRADE => {
-            let s = guard.sessions.get(&session_id)?;
-            let pos = position_uid(&s.trade_items, unique_id)?;
-            (pos, s.trade_items[pos].clone()?)
-        }
-        grid_type::EQUIPMENT => {
-            let c = character_clone(guard, session_id)?;
-            let pos = position_uid(&c.equipment, unique_id)?;
-            (pos, c.equipment[pos].clone()?)
-        }
-        _ => return None,
-    };
-    let stack_size = guard.entities.items.get(&item.item_index)
-        .map(|i| i.stack_size.max(1)).unwrap_or(1);
-    Some((pos, item, stack_size))
 }
 
 /// `C.SplitItem(21)` → `S.SplitItem1(45)` + `S.SplitItem(44)`（C# `PlayerObject.SplitItem`）。
@@ -635,7 +678,10 @@ pub fn remove_item(
 mod tests {
     use super::*;
     use rustcrystal_common::data::ItemInfo;
-    use std::path::PathBuf;
+    use crate::state::{Account, Character, Session, SessionOutbox, Stage};
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Arc, Mutex};
 
     fn test_state() -> RuntimeState {
         RuntimeState::new(
@@ -657,6 +703,60 @@ mod tests {
 
     fn item(unique_id: u64, item_index: i32) -> CharacterItem {
         CharacterItem { unique_id, item_index, count: 1, current_dura: 10, max_dura: 10, ..Default::default() }
+    }
+
+    /// 构造一个进入游戏阶段的单角色状态与消息接收端，用于验证合并包的完整链路。
+    fn merge_test_state(account_file: &str) -> (SharedState, mpsc::Receiver<Vec<u8>>, u64) {
+        let accounts = PathBuf::from("target").join(account_file);
+        let _ = std::fs::remove_file(&accounts);
+        let mut guard = RuntimeState::new(Path::new("target"), accounts, false);
+        let entities = Arc::make_mut(&mut guard.entities);
+        entities.items.insert(4, ItemInfo {
+            id: 4, kind: ITEM_TYPE_AMULET, name: "护身符".into(), stack_size: 5, ..Default::default()
+        });
+        entities.items.insert(5, ItemInfo {
+            id: 5, kind: 1, name: "木剑".into(), stack_size: 1, ..Default::default()
+        });
+        let character = Character {
+            index: 1,
+            name: "合并测试".into(),
+            inventory: vec![None; BAG_SLOTS as usize],
+            equipment: vec![None; 14],
+            ..Default::default()
+        };
+        guard.accounts.insert("merger".into(), Account {
+            password_hash: 0,
+            characters: vec![character],
+            friends: Vec::new(),
+            mails: Vec::new(),
+        });
+        let (tx, rx) = mpsc::sync_channel(256);
+        let session_id = 1;
+        guard.sessions.insert(session_id, Session {
+            id: session_id, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+            account: Some("merger".into()), char_index: Some(1), object_id: 7,
+            npc_object_id: None, npc_page: String::new(), allow_group: true, group_invite: None,
+            marriage_invite: None, divorce_invite: None, mentor_invite: None,
+            world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
+            visible: HashSet::new(), world_ready: true, allow_trade: true, trade_invite: None,
+            trade_partner: None, trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
+            next_trade_at: None, unlock_curse: false, tx: SessionOutbox::for_test(tx),
+        });
+        (Arc::new(Mutex::new(guard)), rx, session_id)
+    }
+
+    fn decoded_messages(rx: &mpsc::Receiver<Vec<u8>>) -> Vec<ServerMessage> {
+        use rustcrystal_common::protocol::{decode_server, take_frames};
+        let mut bytes = Vec::new();
+        while let Ok(payload) = rx.try_recv() {
+            bytes.extend_from_slice(&payload);
+        }
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        take_frames(&mut bytes).unwrap().into_iter()
+            .filter_map(|(id, body)| decode_server(id, &body).unwrap())
+            .collect()
     }
 
     #[test]
@@ -751,5 +851,90 @@ mod tests {
         entities.items.insert(99, old);
         c.equipment[0].as_mut().unwrap().item_index = 99;
         assert!(guard.equip_block_reason(&c, &guard.entities.items[&1], 0, 5).is_none());
+    }
+
+    #[test]
+    fn merging_item_with_itself_is_rejected_without_panic_or_state_change() {
+        let (state, rx, sid) = merge_test_state("rustcrystal-inventory-merge-self.txt");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("merger").unwrap().characters[0].inventory[6] = Some(
+                CharacterItem { unique_id: 11, item_index: 4, count: 2, ..Default::default() }
+            );
+        }
+        merge_item(&state, &logs, sid, grid_type::INVENTORY, grid_type::INVENTORY, 11, 11);
+
+        let guard = state.lock().unwrap();
+        let source = guard.accounts.get("merger").unwrap().characters[0].inventory[6]
+            .as_ref().expect("同格合并失败后原物品应保持不变");
+        assert_eq!((source.unique_id, source.count), (11, 2));
+        let replies = decoded_messages(&rx);
+        assert!(replies.iter().any(|m| matches!(m,
+            ServerMessage::MergeItem { grid_from, grid_to, id_from, id_to, success: false }
+                if *grid_from == grid_type::INVENTORY && *grid_to == grid_type::INVENTORY
+                    && *id_from == 11 && *id_to == 11
+        )));
+    }
+
+    #[test]
+    fn merging_inventory_amulet_into_equipment_slot_works_and_persists() {
+        let (state, rx, sid) = merge_test_state("rustcrystal-inventory-merge-equipment.txt");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            let c = &mut guard.accounts.get_mut("merger").unwrap().characters[0];
+            c.inventory[6] = Some(
+                CharacterItem { unique_id: 12, item_index: 4, count: 3, ..Default::default() }
+            );
+            c.equipment[9] = Some(
+                CharacterItem { unique_id: 13, item_index: 4, count: 1, ..Default::default() }
+            );
+        }
+        merge_item(&state, &logs, sid, grid_type::INVENTORY, grid_type::EQUIPMENT, 12, 13);
+
+        {
+            let guard = state.lock().unwrap();
+            let c = &guard.accounts.get("merger").unwrap().characters[0];
+            assert!(c.inventory[6].is_none(), "来源护身符应全部并入装备槽");
+            let equipped = c.equipment[9].as_ref().expect("装备栏护身符应保留");
+            assert_eq!((equipped.unique_id, equipped.count), (13, 4));
+        }
+        let replies = decoded_messages(&rx);
+        assert!(replies.iter().any(|m| matches!(m,
+            ServerMessage::MergeItem { grid_from, grid_to, id_from, id_to, success: true }
+                if *grid_from == grid_type::INVENTORY && *grid_to == grid_type::EQUIPMENT
+                    && *id_from == 12 && *id_to == 13
+        )));
+    }
+
+    #[test]
+    fn merging_two_stacks_in_same_inventory_clears_source_and_updates_target() {
+        let (state, rx, sid) = merge_test_state("rustcrystal-inventory-merge-same-grid.txt");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            let c = &mut guard.accounts.get_mut("merger").unwrap().characters[0];
+            c.inventory[6] = Some(
+                CharacterItem { unique_id: 14, item_index: 4, count: 2, ..Default::default() }
+            );
+            c.inventory[7] = Some(
+                CharacterItem { unique_id: 15, item_index: 4, count: 3, ..Default::default() }
+            );
+        }
+        merge_item(&state, &logs, sid, grid_type::INVENTORY, grid_type::INVENTORY, 15, 14);
+
+        {
+            let guard = state.lock().unwrap();
+            let c = &guard.accounts.get("merger").unwrap().characters[0];
+            assert_eq!(c.inventory[6].as_ref().map(|it| (it.unique_id, it.count)), Some((14, 5)));
+            assert!(c.inventory[7].is_none(), "同网格合并后源格必须清空");
+        }
+        let replies = decoded_messages(&rx);
+        assert!(replies.iter().any(|m| matches!(m,
+            ServerMessage::MergeItem { grid_from, grid_to, id_from, id_to, success: true }
+                if *grid_from == grid_type::INVENTORY && *grid_to == grid_type::INVENTORY
+                    && *id_from == 15 && *id_to == 14
+        )));
     }
 }

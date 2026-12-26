@@ -1,13 +1,15 @@
 //! TCP 监听与登录/选人/进游戏/移动/聊天的最小服务端流程。
 //! 包 ID 与字段顺序沿用 Crystal，旧客户端也能走完握手与登录。
 
-use crate::state::{hash_password, RuntimeState, Stage};
+use crate::state::{
+    hash_password, RuntimeState, SessionOutbox, Stage, SESSION_OUTBOX_CAPACITY,
+};
 use rustcrystal_common::data::{load_map_grid, MapGrid, MapInfoEntry};
 use rustcrystal_common::protocol::{self, ClientMessage, ServerMessage};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -125,6 +127,8 @@ impl Runtime {
             for session in guard.sessions.values() {
                 let _ = session.tx.send(ServerMessage::Disconnect { reason: 0 }.encode());
             }
+            // 先排空此前排队的异步保存，避免旧快照在下面同步写入刷怪进度后再覆盖它。
+            guard.flush_persistence();
             // 停服前先落盘当前/已访问地图的 SAVETIME 刷怪进度（清空 worlds 就读不到了）。
             guard.save_respawn_saves();
             guard.sessions.clear();
@@ -133,6 +137,7 @@ impl Runtime {
             guard.worlds.clear();
             guard.grids.clear();
             guard.save();
+            guard.flush_persistence();
         }
         push_log(&self.logs, "[网络] 服务已停止");
     }
@@ -203,7 +208,25 @@ fn serve_client(
     stream.set_read_timeout(Some(Duration::from_millis(200))).ok();
     stream.set_nodelay(true).ok();
 
-    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = mpsc::channel();
+    let (sync_tx, rx) = mpsc::sync_channel::<Vec<u8>>(SESSION_OUTBOX_CAPACITY);
+    let Ok(mut writer) = stream.try_clone() else {
+        push_log(&logs, "[连接] 无法复制写端套接字，连接关闭");
+        return;
+    };
+    let Ok(shutdown_stream) = stream.try_clone() else {
+        push_log(&logs, "[连接] 无法创建队列溢出关闭句柄，连接关闭");
+        return;
+    };
+    let tx = SessionOutbox::new(sync_tx, shutdown_stream);
+    thread::spawn(move || {
+        for bytes in rx {
+            if writer.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+        // 写线程退出时主动关闭连接，确保对端阻塞的写和本会话读线程都能结束。
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    });
     let (session_id, greeting) = {
         let mut guard = state.lock().unwrap();
         let id = guard.next_session_id;
@@ -245,16 +268,6 @@ fn serve_client(
     };
     let _ = tx.send(greeting);
     push_log(&logs, format!("[连接] #{session_id} {} 已接入", addr));
-
-    if let Ok(mut writer) = stream.try_clone() {
-        thread::spawn(move || {
-            for bytes in rx {
-                if writer.write_all(&bytes).is_err() {
-                    break;
-                }
-            }
-        });
-    }
 
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -328,6 +341,16 @@ fn handle(
     logs: &SharedLog,
     maps: &Arc<Vec<MapInfoEntry>>,
 ) {
+    // 分发层统一闸门：除握手、登录/选人流程和控制包外，所有游戏消息都必须已经
+    // 进入 Stage::Game，避免未登录或仍在选人的连接直接调用世界/社交 handler。
+    if requires_game_stage(&message) {
+        let in_game = state.lock()
+            .map(|guard| guard.sessions.get(&session_id).map(|s| s.stage == Stage::Game).unwrap_or(false))
+            .unwrap_or(false);
+        if !in_game {
+            return;
+        }
+    }
     match message {
         ClientMessage::ClientVersion { .. } => {
             send(state, session_id, ServerMessage::ClientVersion { result: 1 });
@@ -341,7 +364,11 @@ fn handle(
         ClientMessage::NewAccount { account, password, .. } => {
             let result = {
                 let mut guard = state.lock().unwrap();
-                if !valid_name(&account) || password.is_empty() || guard.accounts.contains_key(&account) {
+                let stage_ok = guard.sessions.get(&session_id)
+                    .map(|s| s.stage == Stage::Login).unwrap_or(false);
+                if !stage_ok || !valid_name(&account) || password.is_empty()
+                    || guard.accounts.contains_key(&account)
+                {
                     1
                 } else {
                     guard.accounts.insert(account.clone(), crate::state::Account {
@@ -357,6 +384,16 @@ fn handle(
             send(state, session_id, ServerMessage::NewAccount { result });
         }
         ClientMessage::Login { account, password, nonce: sent_nonce } => {
+            // 一个连接只能从 Login 阶段登录一次；进入选人/游戏后不得靠重发 Login
+            // 把当前角色会话悄悄切回选人阶段。
+            let stage_ok = {
+                let guard = state.lock().unwrap();
+                guard.sessions.get(&session_id).map(|s| s.stage == Stage::Login).unwrap_or(false)
+            };
+            if !stage_ok {
+                send(state, session_id, ServerMessage::Login { result: 4 });
+                return;
+            }
             let nonce_ok = {
                 let guard = state.lock().unwrap();
                 guard.sessions.get(&session_id)
@@ -369,6 +406,21 @@ fn handle(
             }
             if !valid_name(&account) || password.is_empty() {
                 send(state, session_id, ServerMessage::Login { result: 1 });
+                return;
+            }
+            // 单账号单会话：同账号已登录（选人或游戏阶段）时拒绝新登录，防止两个
+            // Session 同时驱动同一个 Character、占用两个 object_id 并互相覆盖状态。
+            let account_in_use = {
+                let guard = state.lock().unwrap();
+                guard.sessions.values().any(|s| {
+                    s.id != session_id
+                        && s.stage != Stage::Login
+                        && s.account.as_deref() == Some(account.as_str())
+                })
+            };
+            if account_in_use {
+                push_log(logs, format!("[账号] 拒绝重复登录：{account} 已在其他连接在线"));
+                send(state, session_id, ServerMessage::Login { result: 4 });
                 return;
             }
             let (characters, rejected) = {
@@ -421,11 +473,12 @@ fn handle(
             let (result, created) = {
                 let mut guard = state.lock().unwrap();
                 let account_name = guard.sessions.get(&session_id)
+                    .filter(|s| s.stage == Stage::Select)
                     .and_then(|s| s.account.clone());
                 let Some(account_name) = account_name else { return };
                 if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
                     (0, None)
-                } else if name.len() < 3 || name.len() > 20 {
+                } else if !valid_name(&name) {
                     (1, None)
                 } else if guard.accounts.get(&account_name)
                     .map(|a| a.characters.len() >= 5).unwrap_or(true) {
@@ -478,6 +531,16 @@ fn handle(
                         action_time_ms: 0,
                         spell_time_ms: 0,
                         attack_time_ms: 0,
+                        operate_time_ms: 0,
+                        enter_seq: 0,
+                        poisons: Vec::new(),
+                        hidden: false,
+                        rev_time_ms: 0,
+                        reincarnation_host: None,
+                        reincarnation_ready: false,
+                        active_reincarnation: false,
+                        reincarnation_target: None,
+                        reincarnation_expire_time_ms: 0,
                     };
                     let derived = guard.derived_stats(&character);
                     character.hp = derived.max_hp;
@@ -551,6 +614,9 @@ fn handle(
         }
         ClientMessage::Magic { object_id, spell, direction, target_id, x, y, spell_target_lock } => {
             let _ = object_id;
+            if crate::magic::player_blocked_cast(&state.lock().unwrap(), session_id) {
+                return; // C# HumanObject.CanCast：麻痹/冰冻/眩晕/昏迷不可施法
+            }
             crate::magic::cast_magic(state, logs, session_id, crate::magic::CastRequest {
                 spell, direction, target_id, x, y, spell_target_lock,
             });
@@ -591,6 +657,12 @@ fn handle(
         }
         ClientMessage::TownRevive => {
             crate::pk::town_revive(state, logs, maps.clone(), session_id);
+        }
+        ClientMessage::AcceptReincarnation => {
+            crate::pk::accept_reincarnation(state, logs, maps.clone(), session_id);
+        }
+        ClientMessage::CancelReincarnation => {
+            crate::pk::cancel_reincarnation(state, session_id);
         }
         ClientMessage::DepositTradeItem { from, to } => {
             crate::trade::deposit(state, logs, session_id, from, to);
@@ -682,6 +754,23 @@ fn handle(
 
 fn valid_name(name: &str) -> bool {
     name.len() >= 3 && name.len() <= 20 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// 该消息是否只能由已进入游戏的会话发送。握手、登录/选人和连接控制包在各自
+/// handler 内单独校验阶段；其余消息统一在分发入口要求 `Stage::Game`。
+fn requires_game_stage(message: &ClientMessage) -> bool {
+    !matches!(
+        message,
+        ClientMessage::ClientVersion { .. }
+            | ClientMessage::Disconnect
+            | ClientMessage::KeepAlive { .. }
+            | ClientMessage::NewAccount { .. }
+            | ClientMessage::Login { .. }
+            | ClientMessage::NewCharacter { .. }
+            | ClientMessage::DeleteCharacter { .. }
+            | ClientMessage::StartGame { .. }
+            | ClientMessage::Logout
+    )
 }
 
 fn enter_game(
@@ -955,12 +1044,14 @@ pub fn teleport_player(
             return false;
         };
         let (tx, ty) = grid.find_walkable(Some((x, y))).unwrap_or((x, y));
+        let enter_seq = guard.alloc_enter_seq();
         if let Some(character) = guard.accounts.get_mut(&account)
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         {
             character.map = map.file.clone();
             character.x = tx;
             character.y = ty;
+            character.enter_seq = enter_seq;
         }
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_object_id = None;
@@ -1065,7 +1156,9 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
             .and_then(|name| guard.accounts.get(name))
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index)) else { return };
         if current.dead { return; } // C# CanMove：Dead 不可移动
-        (current.x, current.y)
+        let pos = (current.x, current.y);
+        if crate::magic::player_blocked_move(&guard, session_id) { return; } // C# CanMove：麻痹/冰冻
+        pos
     };
     let mut moved = false;
     for _ in 0..if run { 2 } else { 1 } {
@@ -1393,7 +1486,10 @@ mod tests {
                 | ServerMessage::ObjectItem(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
@@ -1459,7 +1555,10 @@ mod tests {
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::MagicCast { .. }
                 | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::Chat { .. }
@@ -1500,7 +1599,10 @@ mod tests {
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::GainExperience { .. }
                 | ServerMessage::DamageIndicator { .. }
                 | ServerMessage::HealthChanged { .. }
@@ -1534,7 +1636,10 @@ mod tests {
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::DamageIndicator { .. }
                 | ServerMessage::HealthChanged { .. } => {}
                 other => panic!("期望 Chat，收到 {other:?}"),
@@ -1606,6 +1711,64 @@ mod tests {
     }
 
     #[test]
+    fn login_is_single_session_and_only_allowed_from_login_stage() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-login-guard-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut first = Peer::connect(port);
+        let nonce = match first.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        first.send(ClientMessage::Login {
+            account: "guarduser".into(), password: "123456".into(), nonce: nonce.clone(),
+        });
+        assert!(matches!(first.recv(), ServerMessage::LoginSuccess { .. }));
+
+        // 已进入选人阶段的同一连接不能再次 Login 把会话切回 Login/改绑账号。
+        first.send(ClientMessage::Login {
+            account: "guarduser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(first.recv(), ServerMessage::Login { result: 4 }));
+
+        // 注册只允许在 Login 阶段进行。
+        first.send(ClientMessage::NewAccount {
+            account: "late_register".into(), password: "123456".into(), user_name: "Late".into(),
+        });
+        assert!(matches!(first.recv(), ServerMessage::NewAccount { result: 1 }));
+
+        // 同账号的第二个连接必须被拒绝，不能产生两个 Session 驱动同一角色。
+        let mut second = Peer::connect(port);
+        let second_nonce = match second.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        second.send(ClientMessage::Login {
+            account: "guarduser".into(), password: "123456".into(), nonce: second_nonce,
+        });
+        assert!(matches!(second.recv(), ServerMessage::Login { result: 4 }));
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
     fn inventory_magic_and_pickup_flow() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
             .join("Crystal").join("Build").join("Server").join("Release");
@@ -1664,7 +1827,10 @@ mod tests {
                 ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::NewItemInfo(_) | ServerMessage::CharacterStats(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
                 ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
@@ -1704,7 +1870,10 @@ mod tests {
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::NewMagic(_)
                 | ServerMessage::ObjectTurn { .. } => {}
                 other => panic!("期望技能包，收到 {other:?}"),
@@ -1750,7 +1919,10 @@ mod tests {
                 | ServerMessage::CharacterStats(_)
                 | ServerMessage::GainGold { .. }
                 | ServerMessage::ObjectGold { .. }
-                | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::MagicCast { .. }
                 | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
                 | ServerMessage::MagicDelay { .. }
@@ -1835,7 +2007,10 @@ mod tests {
                 | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望进图包，收到 {other:?}"),
@@ -1866,7 +2041,10 @@ mod tests {
                 | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectHealth { .. }
                 | ServerMessage::Chat { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望世界包，收到 {other:?}"),
             }
@@ -1882,17 +2060,35 @@ mod tests {
             else { panic!("地图应刷出可攻击怪物"); };
             guard.world.monsters.clear();
             let mut target = monster;
-            target.x = 300;
-            target.y = 620;
+            // 目标须在 `FindObject(targetID, 10)` 范围内（C# 施毒术要求 target != null）。
+            target.x = 295;
+            target.y = 618;
             target.hp = target.max_hp;
             target.buffs.clear();
+            target.wake_at = std::time::Instant::now() + Duration::from_secs(3600);
             let tid = target.object_id;
             guard.world.monsters.insert(tid, target);
+            let amulet_idx = guard.entities.items.iter()
+                .find(|(_, i)| i.kind == 8 && i.shape == 0).map(|(k, _)| *k);
+            let poison_idx = guard.entities.items.iter()
+                .find(|(_, i)| i.kind == 8 && i.shape == 1).map(|(k, _)| *k);
             if let Some(character) = guard.accounts.get_mut("effectuser")
                 .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
             {
                 character.hp = 5;
                 character.mp = 300;
+                if let Some(item_index) = amulet_idx {
+                    character.equipment[11] = Some(crate::state::CharacterItem {
+                        unique_id: 9001, item_index, count: 10,
+                        ..Default::default()
+                    });
+                }
+                if let Some(item_index) = poison_idx {
+                    character.equipment[12] = Some(crate::state::CharacterItem {
+                        unique_id: 9002, item_index, count: 10,
+                        ..Default::default()
+                    });
+                }
                 for spell in [63u8, 65u8] {
                     if !character.magics.iter().any(|m| m.spell == spell) {
                         character.magics.push(crate::state::CharacterMagic {
@@ -1926,7 +2122,10 @@ mod tests {
                 | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
-                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::MagicDelay { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
@@ -1938,12 +2137,14 @@ mod tests {
         assert!(heal_cast, "治愈术应回 S.Magic{{Cast:true}}");
         assert!(healed, "治愈术经 HealAmount 延时结算应回复生命");
 
-        // 施毒术：减益专属效果应给怪物挂中毒状态并跳伤。
+        // 施毒术（63）：需要装备栏毒药（shape 1），`CompleteMagic` 真实扣 1 张并施加 Green 毒；
+        // 中毒状态通过 `S.ObjectMonster` 的 `poison` 位标志同步。
         peer.send(ClientMessage::Magic { object_id: 0, spell: 63, direction: 2, target_id, x: 0, y: 0, spell_target_lock: false });
         let mut poisoned = false;
         for _ in 0..120 {
             match peer.recv() {
-                ServerMessage::StatusEffect { effect: 1, .. } => poisoned = true,
+                ServerMessage::ObjectMonster(monster)
+                    if monster.object_id == target_id && monster.poison != 0 => poisoned = true,
                 ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
@@ -1955,8 +2156,11 @@ mod tests {
                 | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
                 | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
-                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
-                | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::DuraChanged { .. } | ServerMessage::DeleteItem { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望中毒包，收到 {other:?}"),
@@ -1964,18 +2168,20 @@ mod tests {
             if poisoned { break; }
         }
         assert!(poisoned, "施毒术应广播中毒状态");
-        let poison_ticks = {
+        let poison_count = {
             let guard = state.lock().unwrap();
-            guard.world.monsters.get(&target_id).map(|m| m.poison_ticks).unwrap_or(0)
+            guard.world.monsters.get(&target_id)
+                .map(|m| m.poisons.iter().filter(|p| p.ptype & rustcrystal_common::data::poison_type::GREEN != 0).count())
+                .unwrap_or(0)
         };
-        assert!(poison_ticks > 0, "怪物应处于中毒跳伤状态");
+        assert!(poison_count > 0, "怪物应处于绿毒状态");
 
         // 召唤骷髅：专属召唤效果应新增召唤兽对象。
         peer.send(ClientMessage::Magic { object_id: 0, spell: 65, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false });
         let mut summoned = false;
         for _ in 0..120 {
             match peer.recv() {
-                ServerMessage::ObjectMonster(_) => summoned = true,
+                ServerMessage::ObjectMonster(m) if m.name == "变异骷髅" => summoned = true,
                 ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
                 | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
@@ -1984,10 +2190,14 @@ mod tests {
                 | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
                 | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectNpc(_)
+                | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
-                | ServerMessage::DuraChanged { .. } | ServerMessage::MagicLeveled { .. } => {}
+                | ServerMessage::DuraChanged { .. } | ServerMessage::DeleteItem { .. } => {}
                 other => panic!("期望召唤包，收到 {other:?}"),
             }
             if summoned { break; }
@@ -2032,7 +2242,10 @@ mod tests {
                 | ServerMessage::ObjectStruck { .. } | ServerMessage::DamageIndicator { .. }
                 | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectMonster(_)
                 | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
-                | ServerMessage::ObjectGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
                 | ServerMessage::MagicLeveled { .. } | ServerMessage::DuraChanged { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. } => {}
@@ -2066,13 +2279,143 @@ mod tests {
                 | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
                 | ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望属性包，收到 {other:?}"),
             }
         }
         assert!(stats_after_unequip, "装备变化应刷新 CharacterStats");
+
+        // 阶段 35：魔法盾(43，纵切回退) 走真实 Buff 系统：本人收 S.AddBuff（带 AC 加成），
+        // 广播 S.ObjectEffect{MagicShieldUp}；到期后收 S.RemoveBuff 并广播 S.ObjectEffect{MagicShieldDown}。
+        let (player_object_id, shield_buff_type) = {
+            let mut guard = state.lock().unwrap();
+            let sid = guard.sessions.values()
+                .find(|s| s.account.as_deref() == Some("effectuser")).unwrap().id;
+            let oid = guard.sessions.get(&sid).unwrap().object_id;
+            let ch = guard.accounts.get_mut("effectuser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            ch.mp = 500;
+            ch.spell_time_ms = 0;
+            ch.action_time_ms = 0;
+            ch.attack_time_ms = 0;
+            if !ch.magics.iter().any(|m| m.spell == 43) {
+                ch.magics.push(crate::state::CharacterMagic {
+                    spell: 43, level: 1, experience: 0, key: 0, cast_time_ms: 0,
+                });
+            }
+            (oid, rustcrystal_common::data::buff_type::MAGIC_SHIELD)
+        };
+        peer.send(ClientMessage::Magic {
+            object_id: 0, spell: 43, direction: 2, target_id: 0, x: 0, y: 0,
+            spell_target_lock: false,
+        });
+        let mut shield_cast = false;
+        let mut shield_buff = false;
+        let mut shield_up = false;
+        for _ in 0..400 {
+            match peer.recv() {
+                ServerMessage::Magic { spell: 43, cast, .. } => {
+                    assert!(cast, "魔法盾应施放成功");
+                    shield_cast = true;
+                }
+                ServerMessage::AddBuff(b)
+                    if b.buff_type == shield_buff_type && b.object_id == player_object_id =>
+                {
+                    assert_eq!(b.expire_time, 30_000, "魔法盾默认持续 30 秒");
+                    assert_eq!(
+                        b.stats,
+                        vec![
+                            (rustcrystal_common::data::stat::MIN_AC, 4),
+                            (rustcrystal_common::data::stat::MAX_AC, 4),
+                        ],
+                        "魔法盾 Buff 应带 AC +4（按 Stat 升序）",
+                    );
+                    shield_buff = true;
+                }
+                ServerMessage::ObjectEffect { object_id, effect, .. }
+                    if object_id == player_object_id && effect == 6 =>
+                {
+                    shield_up = true;
+                }
+                ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::DuraChanged { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望魔法盾包，收到 {other:?}"),
+            }
+            if shield_cast && shield_buff && shield_up { break; }
+        }
+        assert!(shield_cast, "魔法盾应回 S.Magic{{Cast:true}}");
+        assert!(shield_buff, "施放魔法盾应给本人下发 S.AddBuff");
+        assert!(shield_up, "施放魔法盾应广播 S.ObjectEffect{{MagicShieldUp}}");
+
+        // 推进 31 秒模拟时间：Buff 到期后本人收 S.RemoveBuff，广播 S.ObjectEffect{MagicShieldDown}。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms += 31_000;
+        }
+        let mut shield_removed = false;
+        let mut shield_down = false;
+        for _ in 0..600 {
+            match peer.recv() {
+                ServerMessage::RemoveBuff { buff_type, object_id }
+                    if buff_type == shield_buff_type && object_id == player_object_id =>
+                {
+                    shield_removed = true;
+                }
+                ServerMessage::ObjectEffect { object_id, effect, .. }
+                    if object_id == player_object_id && effect == 7 =>
+                {
+                    shield_down = true;
+                }
+                ServerMessage::Magic { .. } | ServerMessage::UserLocation { .. }
+                | ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
+                | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
+                | ServerMessage::Chat { .. } | ServerMessage::HealthChanged { .. }
+                | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectAttack { .. } | ServerMessage::ObjectStruck { .. }
+                | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectDied { .. }
+                | ServerMessage::ObjectRemove { .. } | ServerMessage::ObjectMonster(_)
+                | ServerMessage::ObjectNpc(_) | ServerMessage::ObjectItem(_)
+                | ServerMessage::ObjectGold { .. } | ServerMessage::GainGold { .. }
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::DuraChanged { .. }
+                | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::KeepAlive { .. } => {}
+                other => panic!("期望魔法盾到期包，收到 {other:?}"),
+            }
+            if shield_removed && shield_down { break; }
+        }
+        assert!(shield_removed, "魔法盾到期应下发 S.RemoveBuff");
+        assert!(shield_down, "魔法盾到期应广播 S.ObjectEffect{{MagicShieldDown}}");
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("effectuser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert!(ch.buffs.iter().all(|b| b.buff_type != shield_buff_type),
+                "到期后角色身上不应残留魔法盾 Buff");
+        }
 
         runtime.stop();
         let _ = std::fs::remove_file(&accounts);
@@ -2262,7 +2605,10 @@ mod tests {
                 | ServerMessage::MailCost { .. } | ServerMessage::ReceiveMail { .. }
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ObjectItem(_) | ServerMessage::ObjectGold { .. }
-                | ServerMessage::GainGold { .. } | ServerMessage::StatusEffect { .. } => {}
+                | ServerMessage::GainGold { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
                 other => panic!("进图视野包异常：{other:?}"),
             }
             if got_monsters.len() >= expected_monsters.len()
@@ -3526,9 +3872,19 @@ mod tests {
                 hp: 500, max_hp: 500, spawn: Default::default(), spawn_slot: None,
                 wake_at: std::time::Instant::now() + Duration::from_secs(3600),
                 last_attack: None, attack_speed_ms: 1300, move_speed_ms: 600,
-                last_move: None, buffs: Vec::new(), poison_damage: 0, poison_ticks: 0,
-                is_pet: false, owner_session: None, route: Vec::new(), route_point: 0,
+                last_move: None, buffs: Vec::new(),  
+                is_pet: false, owner_session: None, pet_level: 0, max_pet_level: 0, pet_experience: 0, route: Vec::new(), route_point: 0,
                 route_waiting: false, roam_at: None,
+                enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
+            
+                poisons: Vec::new(),
+                shock_time_ms: 0,
+                hallucination_time_ms: 0,
+                hidden: false,
+                rev_time_ms: 0,
+                monster_buffs: Vec::new(),
+                base_move_speed_ms: 600,
+                base_attack_speed_ms: 1300,
             });
             let caster_sid = guard.sessions.values()
                 .find(|s| s.account.as_deref() == Some("magic_caster")).unwrap().id;
@@ -3561,9 +3917,15 @@ mod tests {
                 ServerMessage::HealthChanged { mp, .. } => { mp_after_cast = Some(mp); }
                 ServerMessage::MagicCast { .. } | ServerMessage::ObjectMagic { .. }
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
+                | ServerMessage::ObjectDied { .. } | ServerMessage::ObjectRemove { .. }
+                | ServerMessage::ObjectStruck { .. } | ServerMessage::ObjectHealth { .. }
+                | ServerMessage::DamageIndicator { .. }
                 | ServerMessage::KeepAlive { .. } | ServerMessage::ObjectMonster(_)
                 | ServerMessage::CharacterStats(_) | ServerMessage::Chat { .. }
-                | ServerMessage::StatusEffect { .. } => {}
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
                 other => panic!("期望施法回包，收到 {other:?}"),
             }
             if self_magic.is_some() && user_location && mp_after_cast.is_some() { break; }
@@ -3632,7 +3994,10 @@ mod tests {
                 ServerMessage::Magic { spell: 36, .. } => { saw_magic_36 = true; break; }
                 ServerMessage::KeepAlive { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectMagic { .. }
-                | ServerMessage::CharacterStats(_) | ServerMessage::StatusEffect { .. }
+                | ServerMessage::CharacterStats(_) | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ObjectHealth { .. } => {}
                 other => panic!("期望未学习技能回 S.UserLocation，收到 {other:?}"),
             }
@@ -3687,7 +4052,10 @@ mod tests {
                 | ServerMessage::ObjectHealth { .. } | ServerMessage::HealthChanged { .. }
                 | ServerMessage::UserLocation { .. } | ServerMessage::Magic { .. }
                 | ServerMessage::KeepAlive { .. } | ServerMessage::ObjectWalk { .. }
-                | ServerMessage::ObjectTurn { .. } | ServerMessage::StatusEffect { .. }
+                | ServerMessage::ObjectTurn { .. } | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::ObjectMonster(_) => {}
                 other => panic!("期望技能升级包，收到 {other:?}"),
             }
@@ -3745,7 +4113,10 @@ mod tests {
                 | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::KeepAlive { .. }
-                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_) => {}
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } | ServerMessage::CharacterStats(_) => {}
                 other => panic!("期望灵魂火符回包，收到 {other:?}"),
             }
             if soul_cast.is_some() && delete_item.is_some() { break; }
@@ -3783,7 +4154,10 @@ mod tests {
                 | ServerMessage::MagicDelay { .. } | ServerMessage::MagicLeveled { .. }
                 | ServerMessage::ObjectMagic { .. } | ServerMessage::ObjectWalk { .. }
                 | ServerMessage::ObjectTurn { .. } | ServerMessage::KeepAlive { .. }
-                | ServerMessage::StatusEffect { .. } | ServerMessage::CharacterStats(_)
+                | ServerMessage::ObjectEffect { .. } | ServerMessage::ObjectProjectile { .. }
+                | ServerMessage::AddBuff(_) | ServerMessage::RemoveBuff { .. }
+                | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
+                | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } | ServerMessage::CharacterStats(_)
                 | ServerMessage::DamageIndicator { .. } | ServerMessage::ObjectStruck { .. }
                 | ServerMessage::ObjectHealth { .. } => {}
                 other => panic!("期望灵魂火符无符回包，收到 {other:?}"),
@@ -3797,4 +4171,374 @@ mod tests {
         let _ = std::fs::remove_file(&accounts);
     }
 
+    fn aoe_spawn_monster(
+        guard: &mut RuntimeState,
+        id: u32,
+        x: i32,
+        y: i32,
+        hp: i32,
+        undead: bool,
+    ) {
+        guard.world.monsters.insert(id, crate::state::Monster {
+            object_id: id, info_id: 0, name: format!("群攻测试怪{id}"), image: 60, ai: 0,
+            effect: 0, rarity: 0, light: 0, level: 5, view: 8, exp: 10,
+            min_ac: 0, max_ac: 0, min_mac: 0, max_mac: 0, min_dc: 1, max_dc: 2,
+            undead, magic_resist: 0, x, y, direction: 0,
+            hp, max_hp: hp, spawn: Default::default(), spawn_slot: None,
+            wake_at: std::time::Instant::now() + Duration::from_secs(3600),
+            last_attack: None, attack_speed_ms: 1300, move_speed_ms: 600,
+            last_move: None, buffs: Vec::new(),  
+            is_pet: false, owner_session: None, route: Vec::new(), route_point: 0,
+            route_waiting: false, roam_at: None,
+            enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
+        
+            poisons: Vec::new(),
+            shock_time_ms: 0,
+            hallucination_time_ms: 0,
+            hidden: false,
+            rev_time_ms: 0,
+            monster_buffs: Vec::new(),
+            base_move_speed_ms: 600,
+            base_attack_speed_ms: 1300,
+            pet_level: 0,
+            max_pet_level: 0,
+            pet_experience: 0,
+        });
+    }
+
+    fn aoe_ensure_magic(character: &mut crate::state::Character, spell: u8) {
+        character.action_time_ms = 0;
+        character.spell_time_ms = 0;
+        character.attack_time_ms = 0;
+        if let Some(magic) = character.magics.iter_mut().find(|m| m.spell == spell) {
+            magic.level = 0;
+            magic.experience = 0;
+            magic.cast_time_ms = 0;
+        } else {
+            character.magics.push(crate::state::CharacterMagic {
+                spell, level: 0, experience: 0, key: 0, cast_time_ms: 0,
+            });
+        }
+    }
+
+    struct AoeHitReport {
+        damage: std::collections::HashMap<u32, i32>,
+        leveled: bool,
+        struck: std::collections::HashSet<u32>,
+        health: std::collections::HashSet<u32>,
+    }
+
+    fn collect_aoe_hits(peer: &mut Peer, ids: &[u32], spell: u8) -> AoeHitReport {
+        let mut report = AoeHitReport {
+            damage: std::collections::HashMap::new(),
+            leveled: false,
+            struck: std::collections::HashSet::new(),
+            health: std::collections::HashSet::new(),
+        };
+        for _ in 0..4000 {
+            let message = peer.recv_raw();
+            match message {
+                ServerMessage::DamageIndicator { object_id, damage, kind: 0 }
+                    if ids.contains(&object_id) => {
+                    report.damage.insert(object_id, damage);
+                }
+                ServerMessage::ObjectStruck { object_id, .. } if ids.contains(&object_id) => {
+                    report.struck.insert(object_id);
+                }
+                ServerMessage::ObjectHealth { object_id, .. } if ids.contains(&object_id) => {
+                    report.health.insert(object_id);
+                }
+                ServerMessage::MagicLeveled { spell: s, .. } if s == spell => {
+                    report.leveled = true;
+                }
+                _ => {}
+            }
+            if report.damage.len() == ids.len()
+                && report.struck.len() == ids.len()
+                && report.health.len() == ids.len()
+                && report.leveled
+            {
+                break;
+            }
+        }
+        report
+    }
+
+    /// P0-4 阶段 34 真实 TCP 端到端：双客户端（施法者 + 同图观察/队友）。
+    /// 覆盖 FireBang 3×3 双怪（飘字/受击/血条/MagicLeveled）、ThunderStorm 不死/非不死差异、
+    /// Lightning 直线命中、MassHealing 自身与旁侧队友回血 `S.HealthChanged`。
+    #[test]
+    fn aoe_magic_flow_end_to_end() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-aoe-magic-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut caster, caster_index) = login_and_enter(port, "aoe_caster", "群攻法师", 1);
+        let (mut mate, mate_index) = login_and_enter(port, "aoe_mate", "群攻队友", 1);
+        caster.discard_world_monsters();
+        mate.discard_world_monsters();
+        caster.drain_pending();
+        mate.drain_pending();
+
+        // 准备：清空刷怪/刷怪点，双角色 40 级、同格站在出生点，记录可走的邻格与直线格。
+        let (neighbors, line_dir, line_cells) = {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            guard.world.respawns.clear();
+            guard.pending_magic.clear();
+            let grid = guard.grid.clone().expect("地图网格应已加载");
+            let neighbors: Vec<(i32, i32)> = [
+                (-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1),
+            ].iter().map(|(dx, dy)| (288 + dx, 616 + dy))
+                .filter(|(x, y)| grid.is_walkable(*x, *y)).collect();
+            assert!(neighbors.len() >= 2, "出生点周围应至少有两个可走邻格：{neighbors:?}");
+            const DIRS: [(u8, i32, i32); 8] = [
+                (0, 0, -1), (1, 1, -1), (2, 1, 0), (3, 1, 1),
+                (4, 0, 1), (5, -1, 1), (6, -1, 0), (7, -1, -1),
+            ];
+            let (line_dir, line_cells) = DIRS.iter().filter_map(|(dir, dx, dy)| {
+                let cells: Vec<(i32, i32)> = (1..=6)
+                    .map(|step| (288 + dx * step, 616 + dy * step))
+                    .collect();
+                let walkable: Vec<(i32, i32)> = cells.into_iter()
+                    .filter(|(x, y)| grid.is_walkable(*x, *y)).collect();
+                if walkable.len() >= 3 { Some((*dir, walkable)) } else { None }
+            }).next().expect("出生点附近应存在可走直线方向");
+            let caster = guard.accounts.get_mut("aoe_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            caster.level = 40;
+            caster.hp = 100;
+            caster.mp = 50_000;
+            caster.x = 288;
+            caster.y = 616;
+            caster.map = "0".into();
+            caster.dead = false;
+            let mate = guard.accounts.get_mut("aoe_mate").unwrap()
+                .characters.iter_mut().find(|c| c.index == mate_index).unwrap();
+            mate.level = 40;
+            mate.hp = 100;
+            mate.mp = 50_000;
+            mate.x = 288;
+            mate.y = 616;
+            mate.map = "0".into();
+            mate.dead = false;
+            (neighbors, line_dir, line_cells)
+        };
+
+        // 1. FireBang(38)：目标点 3×3 命中相邻两怪，飘字/受击/血条与一次 MagicLeveled。
+        let (fb_m1, fb_m2) = (991_001u32, 991_002u32);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            guard.pending_magic.clear();
+            aoe_spawn_monster(&mut guard, fb_m1, neighbors[0].0, neighbors[0].1, 500, false);
+            aoe_spawn_monster(&mut guard, fb_m2, neighbors[1].0, neighbors[1].1, 500, false);
+            let caster = guard.accounts.get_mut("aoe_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            aoe_ensure_magic(caster, 38);
+            caster.mp = 50_000;
+        }
+        caster.drain_pending();
+        mate.drain_pending();
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 38, direction: 2, target_id: 0,
+            x: 288, y: 616, spell_target_lock: false,
+        });
+        let cast_msg = caster.recv_where(|m| matches!(m, ServerMessage::Magic { spell: 38, .. }));
+        assert!(matches!(cast_msg, ServerMessage::Magic { cast: true, spell: 38, .. }),
+            "爆裂火焰应 Cast=true：{cast_msg:?}");
+        let obj_msg = mate.recv_where(|m| matches!(m, ServerMessage::ObjectMagic { spell: 38, .. }));
+        assert!(matches!(obj_msg, ServerMessage::ObjectMagic { cast: true, spell: 38, .. }),
+            "同图队友应收到 S.ObjectMagic：{obj_msg:?}");
+        let report = collect_aoe_hits(&mut caster, &[fb_m1, fb_m2], 38);
+        assert_eq!(report.damage.len(), 2, "爆裂火焰应命中两怪：{:?}", report.damage);
+        let fb_damage = report.damage[&fb_m1];
+        assert!(fb_damage > 0 && report.damage[&fb_m2] == fb_damage,
+            "两怪同 MAC/无暴击应受等额伤害：{:?}", report.damage);
+        assert!(report.leveled, "命中应下发 S.MagicLeveled");
+        assert_eq!((report.struck.len(), report.health.len()), (2, 2),
+            "两怪都应广播 ObjectStruck 与 ObjectHealth");
+        {
+            let guard = state.lock().unwrap();
+            for id in [fb_m1, fb_m2] {
+                assert_eq!(guard.world.monsters.get(&id).unwrap().hp, 500 - fb_damage,
+                    "怪物 {id} 扣血应等于飘字伤害");
+            }
+        }
+
+        // 2. ThunderStorm(42)：5×5 内不死系全额、非不死系伤害 /10。
+        let (ts_undead, ts_living) = (991_011u32, 991_012u32);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            guard.pending_magic.clear();
+            aoe_spawn_monster(&mut guard, ts_undead, neighbors[0].0, neighbors[0].1, 500, true);
+            aoe_spawn_monster(&mut guard, ts_living, neighbors[1].0, neighbors[1].1, 500, false);
+            let caster = guard.accounts.get_mut("aoe_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            aoe_ensure_magic(caster, 42);
+            caster.mp = 50_000;
+        }
+        caster.drain_pending();
+        mate.drain_pending();
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 42, direction: 0, target_id: 0,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let cast_msg = caster.recv_where(|m| matches!(m, ServerMessage::Magic { spell: 42, .. }));
+        assert!(matches!(cast_msg, ServerMessage::Magic { cast: true, spell: 42, .. }));
+        let report = collect_aoe_hits(&mut caster, &[ts_undead, ts_living], 42);
+        assert_eq!(report.damage.len(), 2, "地狱雷光应命中两怪：{:?}", report.damage);
+        let undead_damage = report.damage[&ts_undead];
+        let living_damage = report.damage[&ts_living];
+        assert!(undead_damage >= 10, "测试前提：地狱雷光基础伤害应 ≥ 10：{undead_damage}");
+        assert_eq!(living_damage, undead_damage / 10,
+            "非不死系应受 value/10（整型截断）：不死={undead_damage} 非不死={living_damage}");
+        assert!(living_damage > 0, "非不死系伤害/10 应大于 0");
+        assert!(report.leveled, "地狱雷光命中应下发 S.MagicLeveled");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&ts_undead).unwrap().hp, 500 - undead_damage);
+            assert_eq!(guard.world.monsters.get(&ts_living).unwrap().hp, 500 - living_damage);
+        }
+
+        // 3. Lightning(40)：沿方向直线推进 6 格，命中直线上的两怪。
+        let (lg_m1, lg_m2) = (991_021u32, 991_022u32);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            guard.pending_magic.clear();
+            let (x1, y1) = line_cells[0];
+            let (x2, y2) = line_cells[2];
+            aoe_spawn_monster(&mut guard, lg_m1, x1, y1, 500, false);
+            aoe_spawn_monster(&mut guard, lg_m2, x2, y2, 500, false);
+            let caster = guard.accounts.get_mut("aoe_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            aoe_ensure_magic(caster, 40);
+            caster.mp = 50_000;
+        }
+        caster.drain_pending();
+        mate.drain_pending();
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 40, direction: line_dir, target_id: 0,
+            x: 0, y: 0, spell_target_lock: false,
+        });
+        let cast_msg = caster.recv_where(|m| matches!(m, ServerMessage::Magic { spell: 40, .. }));
+        assert!(matches!(cast_msg, ServerMessage::Magic { cast: true, spell: 40, .. }));
+        let report = collect_aoe_hits(&mut caster, &[lg_m1, lg_m2], 40);
+        assert_eq!(report.damage.len(), 2, "疾光电影应命中直线上的两怪：{:?}", report.damage);
+        let lg_damage = report.damage[&lg_m1];
+        assert!(lg_damage > 0 && report.damage[&lg_m2] == lg_damage,
+            "同值直线伤害应相等：{:?}", report.damage);
+        assert!(report.leveled, "疾光电影命中应下发 S.MagicLeveled");
+        {
+            let guard = state.lock().unwrap();
+            for id in [lg_m1, lg_m2] {
+                assert_eq!(guard.world.monsters.get(&id).unwrap().hp, 500 - lg_damage);
+            }
+        }
+
+        // 4. MassHealing(75)：3×3 内自身与同格队友累加 HealAmount 并收到回血 HealthChanged。
+        let (mate_hp_before, caster_hp_before) = {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.clear();
+            guard.pending_magic.clear();
+            let caster = guard.accounts.get_mut("aoe_caster").unwrap()
+                .characters.iter_mut().find(|c| c.index == caster_index).unwrap();
+            aoe_ensure_magic(caster, 75);
+            caster.hp = 50;
+            caster.heal_amount = 0;
+            caster.heal_time_ms = 0;
+            caster.mp = 50_000;
+            caster.x = 288;
+            caster.y = 616;
+            caster.dead = false;
+            let mate_hp = {
+                let mate = guard.accounts.get_mut("aoe_mate").unwrap()
+                    .characters.iter_mut().find(|c| c.index == mate_index).unwrap();
+                mate.hp = 50;
+                mate.heal_amount = 0;
+                mate.heal_time_ms = 0;
+                mate.x = 288;
+                mate.y = 616;
+                mate.map = "0".into();
+                mate.dead = false;
+                mate.hp
+            };
+            let caster_hp = {
+                let caster = guard.accounts.get("aoe_caster").unwrap()
+                    .characters.iter().find(|c| c.index == caster_index).unwrap();
+                caster.hp
+            };
+            (mate_hp, caster_hp)
+        };
+        assert_eq!((caster_hp_before, mate_hp_before), (50, 50));
+        caster.drain_pending();
+        mate.drain_pending();
+        caster.send(ClientMessage::Magic {
+            object_id: 0, spell: 75, direction: 0, target_id: 0,
+            x: 288, y: 616, spell_target_lock: false,
+        });
+        let cast_msg = caster.recv_where(|m| matches!(m, ServerMessage::Magic { spell: 75, .. }));
+        assert!(matches!(cast_msg, ServerMessage::Magic { cast: true, spell: 75, .. }));
+        let caster_heal = caster.recv_where(|m| matches!(m,
+            ServerMessage::HealthChanged { hp, .. } if *hp > 50));
+        let caster_hp_after = match caster_heal {
+            ServerMessage::HealthChanged { hp, .. } => hp,
+            other => panic!("期望施法者回血 HealthChanged，收到 {other:?}"),
+        };
+        let mate_heal = mate.recv_where(|m| matches!(m,
+            ServerMessage::HealthChanged { hp, .. } if *hp > 50));
+        let mate_hp_after = match mate_heal {
+            ServerMessage::HealthChanged { hp, .. } => hp,
+            other => panic!("期望队友回血 HealthChanged，收到 {other:?}"),
+        };
+        assert_eq!(caster_hp_after, mate_hp_after,
+            "同职业同级同血量的自身与队友应回复等量生命");
+        {
+            let guard = state.lock().unwrap();
+            let caster = guard.accounts.get("aoe_caster").unwrap()
+                .characters.iter().find(|c| c.index == caster_index).unwrap();
+            let mate = guard.accounts.get("aoe_mate").unwrap()
+                .characters.iter().find(|c| c.index == mate_index).unwrap();
+            assert_eq!((caster.hp, mate.hp), (caster_hp_after, mate_hp_after),
+                "服务端血量应与 HealthChanged 一致");
+            assert_eq!(mate.heal_amount, 0, "HealAmount 应已按 5+Level/10+HealAmount/10 结算");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+}
+
+#[cfg(test)]
+mod character_name_validation_tests {
+    use super::valid_name;
+
+    #[test]
+    fn character_names_reject_account_archive_delimiters() {
+        assert!(valid_name("正常角色"));
+        assert!(!valid_name("甲,乙丙"));
+        assert!(!valid_name("甲;乙丙"));
+        assert!(!valid_name("甲|乙丙"));
+        assert!(!valid_name("甲\t乙丙"));
+        assert!(!valid_name("甲\n乙丙"));
+        assert!(!valid_name("甲 乙丙"));
+    }
 }

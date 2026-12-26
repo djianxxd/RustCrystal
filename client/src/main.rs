@@ -423,7 +423,7 @@ struct GameState {
     ground_items: HashMap<u32, ObjectItemPacket>,
     ground_gold: HashMap<u32, (u32, i32, i32)>,
     stats: Option<CharacterStatsView>,
-    buffs: Vec<(String, Instant)>,
+    buffs: Vec<(u8, String, Instant)>,
     selected_item: Option<u64>,
     npc_dialog: Option<NpcDialog>,
     last_npc_object_id: Option<u32>,
@@ -1392,31 +1392,51 @@ impl App {
                     .max(550) as u32;
                 self.game.stats = Some(stats);
             }
-            ServerMessage::StatusEffect { target_id, effect, duration_secs, value } => {
-                let label = match effect {
-                    1 => format!("中毒 -{value}/跳"),
-                    2 => format!("迅捷 +{value}"),
-                    3 => format!("魔力 +{value}"),
-                    4 => format!("护盾 +{value}"),
-                    5 => format!("治疗 +{value}"),
-                    6 => format!("吸血 +{value}"),
-                    _ => format!("状态 {effect} +{value}"),
-                };
-                if target_id == self.game.object_id && duration_secs > 0 {
-                    self.game.buffs.push((label.clone(), Instant::now() + Duration::from_secs(duration_secs as u64)));
-                } else if let Some(monster) = self.game.monsters.get_mut(&target_id) {
-                    if !monster.buffs.contains(&effect) { monster.buffs.push(effect); }
+            ServerMessage::AddBuff(buff) => {
+                // C# `S.AddBuff`：`ClientBuff` 带 Buff 类型、剩余毫秒与属性表，只展示在本人面板。
+                if buff.object_id == self.game.object_id {
+                    let until = if buff.infinite {
+                        Instant::now() + Duration::from_secs(3600)
+                    } else {
+                        Instant::now() + Duration::from_millis(buff.expire_time.max(0) as u64)
+                    };
+                    self.game.buffs.retain(|(t, _, _)| *t != buff.buff_type);
+                    self.game.buffs.push((buff.buff_type, buff_name(buff.buff_type), until));
                 }
-                self.game.effects.push(DamageEffect {
-                    x: if target_id == self.game.object_id { self.game.x } else {
-                        self.game.monsters.get(&target_id).map(|m| m.x).unwrap_or(self.game.x)
-                    },
-                    y: if target_id == self.game.object_id { self.game.y } else {
-                        self.game.monsters.get(&target_id).map(|m| m.y).unwrap_or(self.game.y)
-                    },
-                    text: label, at: Instant::now(),
-                });
             }
+            ServerMessage::RemoveBuff { buff_type, object_id } => {
+                if object_id == self.game.object_id {
+                    self.game.buffs.retain(|(t, _, _)| *t != buff_type);
+                } else if let Some(monster) = self.game.monsters.get_mut(&object_id) {
+                    monster.buffs.retain(|b| *b != buff_type);
+                }
+            }
+            ServerMessage::PauseBuff { .. } => {}
+            ServerMessage::ObjectEffect { object_id, effect, .. } => {
+                // C# `S.ObjectEffect`：暴击/治疗/魔法盾升降等对象特效（`SpellEffect` 枚举）。
+                let text = match effect {
+                    3 => "治疗",
+                    6 => "魔法盾",
+                    7 => "魔法盾消失",
+                    11 => "暴击",
+                    13 => "元素护盾",
+                    14 => "元素护盾消失",
+                    _ => "",
+                };
+                if !text.is_empty() {
+                    let (x, y) = if object_id == self.game.object_id {
+                        (self.game.x, self.game.y)
+                    } else {
+                        self.game.monsters.get(&object_id).map(|m| (m.x, m.y))
+                            .unwrap_or((self.game.x, self.game.y))
+                    };
+                    self.game.effects.push(DamageEffect {
+                        x, y, text: text.to_string(), at: Instant::now(),
+                    });
+                }
+            }
+            ServerMessage::ObjectProjectile { .. } | ServerMessage::ObjectSpell { .. }
+            | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. } => {}
             ServerMessage::Magic { spell, cast, .. } => {
                 // C# `S.Magic`：施法者本人的施法结果（方向取本地当前朝向）。
                 if cast {
@@ -1955,7 +1975,7 @@ impl App {
         }
         self.game.effects.retain(|e| e.at.elapsed() < Duration::from_millis(900));
         self.game.spell_effects.retain(|fx| !fx.expired(now));
-        self.game.buffs.retain(|(_, until)| *until > now);
+        self.game.buffs.retain(|(_, _, until)| *until > now);
         // 尸体：Die 动画 + 停留时间结束后清理（`tick_animation_at` 的 `now` 可注入，便于测试）。
         self.game.corpses.retain(|c| {
             now.saturating_duration_since(c.died_at) < Duration::from_millis(CORPSE_EXTRA_MS + 1200)
@@ -4058,6 +4078,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         thread::sleep(Duration::from_millis(16));
     }
     Ok(())
+}
+
+/// C# `BuffType` 的显示名（Buff 面板/聊天提示用；未列出的类型显示编号）。
+fn buff_name(buff_type: u8) -> String {
+    let name = match buff_type {
+        1 => "时空领域", 2 => "隐身", 3 => "加速", 4 => "疾风步", 5 => "狂暴",
+        6 => "灵魂火符", 7 => "神圣战甲", 8 => "轻身", 9 => "终极强化", 10 => "保护领域",
+        11 => "战意", 12 => "诅咒", 13 => "月华", 14 => "暗影", 15 => "专注",
+        16 => "吸血箭", 17 => "毒箭", 18 => "反击", 19 => "精神集中", 20 => "能量护盾",
+        21 => "魔力增幅", 22 => "宠物强化", 23 => "不灭之躯", 24 => "魔法盾", 25 => "元素护盾",
+        200 => "冲击", 201 => "魔法", 202 => "道术", 203 => "风暴", 204 => "生命加成",
+        205 => "魔法加成", 206 => "防御", 207 => "魔防", 208 => "神药", 209 => "背包",
+        other => return format!("状态 {other}"),
+    };
+    name.to_string()
 }
 
 #[cfg(test)]

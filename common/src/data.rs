@@ -84,6 +84,10 @@ pub struct MapInfoEntry {
     pub no_fight: bool,
     /// C# `MapInfo.NoDropPlayer`：玩家死亡不掉落物品。
     pub no_drop_player: bool,
+    /// C# `MapInfo.NoPets`：禁止召唤宠物/宠物冻结。
+    pub no_pets: bool,
+    /// C# `MapInfo.NoReincarnation`：禁止施放复生。
+    pub no_reincarnation: bool,
     pub spawns: Vec<SpawnInfo>,
 }
 
@@ -297,6 +301,8 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 start: None,
                 safe_zones: Vec::new(),
                 no_fight: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOFIGHT")),
+                no_pets: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOPETS")),
+                no_reincarnation: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOREINCARNATION")),
                 no_drop_player: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPPLAYER")),
                 spawns: Vec::new(),
             };
@@ -1831,6 +1837,257 @@ fn read_json_hex4(chars: &[char], i: &mut usize) -> Option<u16> {
     Some(value)
 }
 
+/// C# `BuffType`（`Shared/Enums.cs:1336-1416`）。
+pub mod buff_type {
+    pub const NONE: u8 = 0;
+    // Magics
+    pub const TEMPORAL_FLUX: u8 = 1;
+    pub const HIDING: u8 = 2;
+    pub const HASTE: u8 = 3;
+    pub const SWIFT_FEET: u8 = 4;
+    pub const FURY: u8 = 5;
+    pub const SOUL_SHIELD: u8 = 6;
+    pub const BLESSED_ARMOUR: u8 = 7;
+    pub const LIGHT_BODY: u8 = 8;
+    pub const ULTIMATE_ENHANCER: u8 = 9;
+    pub const PROTECTION_FIELD: u8 = 10;
+    pub const RAGE: u8 = 11;
+    pub const CURSE: u8 = 12;
+    pub const MOON_LIGHT: u8 = 13;
+    pub const DARK_BODY: u8 = 14;
+    pub const CONCENTRATION: u8 = 15;
+    pub const VAMPIRE_SHOT: u8 = 16;
+    pub const POISON_SHOT: u8 = 17;
+    pub const COUNTER_ATTACK: u8 = 18;
+    pub const MENTAL_STATE: u8 = 19;
+    pub const ENERGY_SHIELD: u8 = 20;
+    pub const MAGIC_BOOSTER: u8 = 21;
+    pub const PET_ENHANCER: u8 = 22;
+    pub const IMMORTAL_SKIN: u8 = 23;
+    pub const MAGIC_SHIELD: u8 = 24;
+    pub const ELEMENTAL_BARRIER: u8 = 25;
+    // Monster
+    pub const HORNED_ARCHER_BUFF: u8 = 50;
+    pub const COLD_ARCHER_BUFF: u8 = 51;
+    pub const GENERAL_MEOW_MEOW_SHIELD: u8 = 52;
+    pub const RHINO_PRIEST_DEBUFF: u8 = 53;
+    pub const POWER_BEAD_BUFF: u8 = 54;
+    pub const HORNED_WARRIOR_SHIELD: u8 = 55;
+    pub const HORNED_COMMANDER_SHIELD: u8 = 56;
+    pub const BLINDNESS: u8 = 57;
+    // Special
+    pub const GAME_MASTER: u8 = 100;
+    pub const GENERAL: u8 = 101;
+    pub const EXP: u8 = 102;
+    pub const DROP: u8 = 103;
+    pub const GOLD: u8 = 104;
+    pub const BAG_WEIGHT: u8 = 105;
+    pub const TRANSFORM: u8 = 106;
+    pub const LOVER: u8 = 107;
+    pub const MENTEE: u8 = 108;
+    pub const MENTOR: u8 = 109;
+    pub const GUILD: u8 = 110;
+    pub const PRISON: u8 = 111;
+    pub const RESTED: u8 = 112;
+    pub const SKILL: u8 = 113;
+    pub const CLEAR_RING: u8 = 114;
+    pub const NEWBIE: u8 = 115;
+    // Stats
+    pub const IMPACT: u8 = 200;
+    pub const MAGIC: u8 = 201;
+    pub const TAOIST: u8 = 202;
+    pub const STORM: u8 = 203;
+    pub const HEALTH_AID: u8 = 204;
+    pub const MANA_AID: u8 = 205;
+    pub const DEFENCE: u8 = 206;
+    pub const MAGIC_DEFENCE: u8 = 207;
+    pub const WONDER_DRUG: u8 = 208;
+    pub const KNAPSACK: u8 = 209;
+}
+
+/// C# `PoisonType`（`Shared/Enums.cs:1012-1026`，位标志）。
+pub mod poison_type {
+    pub const NONE: u16 = 0;
+    pub const GREEN: u16 = 1;
+    pub const RED: u16 = 2;
+    pub const SLOW: u16 = 4;
+    pub const FROZEN: u16 = 8;
+    pub const STUN: u16 = 16;
+    pub const PARALYSIS: u16 = 32;
+    pub const DELAYED_EXPLOSION: u16 = 64;
+    pub const BLEEDING: u16 = 128;
+    pub const LR_PARALYSIS: u16 = 256;
+    pub const BLINDNESS: u16 = 512;
+    pub const DAZED: u16 = 1024;
+}
+
+/// C# `BuffStackType`（`Shared/Enums.cs:1418-1428`）。
+pub mod buff_stack {
+    pub const NONE: u8 = 0;
+    pub const RESET_DURATION: u8 = 1;
+    pub const STACK_DURATION: u8 = 2;
+    pub const STACK_STAT: u8 = 3;
+    pub const STACK_STAT_AND_DURATION: u8 = 4;
+    pub const INFINITE: u8 = 5;
+    pub const RESET_STAT: u8 = 6;
+    pub const RESET_STAT_AND_DURATION: u8 = 7;
+}
+
+/// C# `BuffProperty`（`Shared/Enums.cs:1396-1406`）。
+pub mod buff_property {
+    pub const NONE: u8 = 0;
+    pub const REMOVE_ON_DEATH: u8 = 1;
+    pub const REMOVE_ON_EXIT: u8 = 2;
+    pub const DEBUFF: u8 = 4;
+    pub const PAUSE_IN_SAFE_ZONE: u8 = 8;
+}
+
+/// C# `BuffInfo`（`Server/MirDatabase/BuffInfo.cs:6-16`）：由 `BuffInfo.Load()` 硬编码的表。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuffInfo {
+    pub buff_type: u8,
+    pub stack_type: u8,
+    pub properties: u8,
+    pub icon: i32,
+    pub visible: bool,
+}
+
+impl BuffInfo {
+    pub fn has_property(&self, flag: u8) -> bool {
+        self.properties & flag != 0
+    }
+}
+
+const fn bi(buff_type: u8, stack_type: u8, properties: u8, visible: bool) -> BuffInfo {
+    BuffInfo { buff_type, stack_type, properties, icon: 0, visible }
+}
+
+/// 对应 C# `BuffInfo.Load()`（`BuffInfo.cs:19-84`）的完整硬编码表，顺序与 C# 一致。
+/// 注：`GameMaster` 的 `Visible` 取 `Settings.GameMasterEffect` 默认值 `false`（`Settings.cs:303`）。
+pub const BUFF_INFOS: &[BuffInfo] = &[
+    // Magics
+    bi(buff_type::TEMPORAL_FLUX, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::HIDING, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::HASTE, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::SWIFT_FEET, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::FURY, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::SOUL_SHIELD, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::BLESSED_ARMOUR, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::LIGHT_BODY, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::ULTIMATE_ENHANCER, buff_stack::RESET_STAT_AND_DURATION, 0, false),
+    bi(buff_type::PROTECTION_FIELD, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::RAGE, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::CURSE, buff_stack::RESET_DURATION,
+        buff_property::REMOVE_ON_DEATH | buff_property::DEBUFF, false),
+    bi(buff_type::MOON_LIGHT, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::DARK_BODY, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::CONCENTRATION, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::VAMPIRE_SHOT, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::POISON_SHOT, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::COUNTER_ATTACK, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::MENTAL_STATE, buff_stack::INFINITE, 0, false),
+    bi(buff_type::ENERGY_SHIELD, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::MAGIC_BOOSTER, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::PET_ENHANCER, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::IMMORTAL_SKIN, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::MAGIC_SHIELD, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::ELEMENTAL_BARRIER, buff_stack::RESET_DURATION, 0, false),
+    // Monsters
+    bi(buff_type::HORNED_ARCHER_BUFF, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::COLD_ARCHER_BUFF, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::GENERAL_MEOW_MEOW_SHIELD, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::RHINO_PRIEST_DEBUFF, buff_stack::RESET_DURATION, buff_property::DEBUFF, false),
+    bi(buff_type::POWER_BEAD_BUFF, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::HORNED_WARRIOR_SHIELD, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::HORNED_COMMANDER_SHIELD, buff_stack::RESET_DURATION, 0, true),
+    bi(buff_type::BLINDNESS, buff_stack::RESET_DURATION,
+        buff_property::REMOVE_ON_DEATH | buff_property::DEBUFF, false),
+    // Special
+    bi(buff_type::GAME_MASTER, buff_stack::INFINITE, 0, false),
+    bi(buff_type::MENTEE, buff_stack::INFINITE, 0, false),
+    bi(buff_type::MENTOR, buff_stack::INFINITE, 0, false),
+    bi(buff_type::GUILD, buff_stack::INFINITE, 0, false),
+    bi(buff_type::SKILL, buff_stack::INFINITE, 0, false),
+    bi(buff_type::CLEAR_RING, buff_stack::INFINITE, 0, false),
+    bi(buff_type::TRANSFORM, buff_stack::NONE, 0, false),
+    bi(buff_type::LOVER, buff_stack::INFINITE, buff_property::REMOVE_ON_EXIT, false),
+    bi(buff_type::RESTED, buff_stack::RESET_DURATION, 0, false),
+    bi(buff_type::PRISON, buff_stack::NONE, 0, false),
+    bi(buff_type::GENERAL, buff_stack::NONE, 0, false),
+    bi(buff_type::NEWBIE, buff_stack::INFINITE, buff_property::REMOVE_ON_EXIT, false),
+    // Stats
+    bi(buff_type::EXP, buff_stack::STACK_DURATION, buff_property::PAUSE_IN_SAFE_ZONE, false),
+    bi(buff_type::DROP, buff_stack::STACK_DURATION, buff_property::PAUSE_IN_SAFE_ZONE, false),
+    bi(buff_type::GOLD, buff_stack::STACK_DURATION, buff_property::PAUSE_IN_SAFE_ZONE, false),
+    bi(buff_type::BAG_WEIGHT, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::IMPACT, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::MAGIC, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::TAOIST, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::STORM, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::HEALTH_AID, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::MANA_AID, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::DEFENCE, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::MAGIC_DEFENCE, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::WONDER_DRUG, buff_stack::STACK_DURATION, 0, false),
+    bi(buff_type::KNAPSACK, buff_stack::STACK_DURATION, 0, false),
+];
+
+/// 查 Buff 静态信息（C# `Envir.GetBuffInfo`）。未知类型返回 `None`。
+pub fn buff_info(buff_type: u8) -> Option<&'static BuffInfo> {
+    BUFF_INFOS.iter().find(|b| b.buff_type == buff_type)
+}
+
+/// `Stats`（C# `Shared/Data/Stat.cs:96-167`）里与 Rust `CharacterDerived` 对应的键。
+pub mod stat {
+    pub const MIN_AC: u8 = 0;
+    pub const MAX_AC: u8 = 1;
+    pub const MIN_MAC: u8 = 2;
+    pub const MAX_MAC: u8 = 3;
+    pub const MIN_DC: u8 = 4;
+    pub const MAX_DC: u8 = 5;
+    pub const MIN_MC: u8 = 6;
+    pub const MAX_MC: u8 = 7;
+    pub const MIN_SC: u8 = 8;
+    pub const MAX_SC: u8 = 9;
+    pub const ACCURACY: u8 = 10;
+    pub const AGILITY: u8 = 11;
+    pub const HP: u8 = 12;
+    pub const MP: u8 = 13;
+    pub const ATTACK_SPEED: u8 = 14;
+    pub const LUCK: u8 = 15;
+    pub const BAG_WEIGHT: u8 = 16;
+    pub const HAND_WEIGHT: u8 = 17;
+    pub const WEAR_WEIGHT: u8 = 18;
+    pub const REFLECT: u8 = 19;
+    pub const STRONG: u8 = 20;
+    pub const HOLY: u8 = 21;
+    pub const FREEZING: u8 = 22;
+    pub const POISON_ATTACK: u8 = 23;
+    pub const MAGIC_RESIST: u8 = 30;
+    pub const POISON_RESIST: u8 = 31;
+    pub const HEALTH_RECOVERY: u8 = 32;
+    pub const SPELL_RECOVERY: u8 = 33;
+    pub const POISON_RECOVERY: u8 = 34;
+    pub const CRITICAL_RATE: u8 = 35;
+    pub const CRITICAL_DAMAGE: u8 = 36;
+    pub const MAX_AC_RATE_PERCENT: u8 = 40;
+    pub const MAX_MAC_RATE_PERCENT: u8 = 41;
+    pub const MAX_DC_RATE_PERCENT: u8 = 42;
+    pub const MAX_MC_RATE_PERCENT: u8 = 43;
+    pub const MAX_SC_RATE_PERCENT: u8 = 44;
+    pub const ATTACK_SPEED_RATE_PERCENT: u8 = 45;
+    pub const HP_RATE_PERCENT: u8 = 46;
+    pub const MP_RATE_PERCENT: u8 = 47;
+    pub const HP_DRAIN_RATE_PERCENT: u8 = 48;
+    pub const EXP_RATE_PERCENT: u8 = 100;
+    pub const ITEM_DROP_RATE_PERCENT: u8 = 101;
+    pub const GOLD_DROP_RATE_PERCENT: u8 = 102;
+    pub const SKILL_GAIN_MULTIPLIER: u8 = 107;
+    pub const DAMAGE_REDUCTION_PERCENT: u8 = 124;
+    pub const ENERGY_SHIELD_PERCENT: u8 = 125;
+    pub const ENERGY_SHIELD_HP_GAIN: u8 = 126;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2162,5 +2419,36 @@ mod tests {
         assert_eq!(parsed.get("C").map(String::as_str), Some("😀"));
         // 缺失目录时返回空表，不 panic。
         assert!(load_localization(Path::new("Z:/definitely-not-exists")).is_empty());
+    }
+
+    #[test]
+    fn buff_info_table_matches_csharp_buff_load() {
+        // 对照 `Server/MirDatabase/BuffInfo.cs:19-84` 的硬编码表。
+        assert_eq!(BUFF_INFOS.len(), 59);
+        let magic_shield = buff_info(buff_type::MAGIC_SHIELD).expect("魔法盾 BuffInfo");
+        assert_eq!((magic_shield.stack_type, magic_shield.visible), (buff_stack::RESET_DURATION, false));
+        assert_eq!(magic_shield.properties, buff_property::NONE);
+        let energy_shield = buff_info(buff_type::ENERGY_SHIELD).unwrap();
+        assert!(energy_shield.visible, "EnergyShield 在 C# 表中 Visible=true");
+        let ultimate = buff_info(buff_type::ULTIMATE_ENHANCER).unwrap();
+        assert_eq!(ultimate.stack_type, buff_stack::RESET_STAT_AND_DURATION);
+        assert_eq!(buff_info(buff_type::MENTAL_STATE).unwrap().stack_type, buff_stack::INFINITE);
+        let curse = buff_info(buff_type::CURSE).unwrap();
+        assert!(curse.has_property(buff_property::REMOVE_ON_DEATH));
+        assert!(curse.has_property(buff_property::DEBUFF));
+        let exp = buff_info(buff_type::EXP).unwrap();
+        assert_eq!(exp.stack_type, buff_stack::STACK_DURATION);
+        assert!(exp.has_property(buff_property::PAUSE_IN_SAFE_ZONE));
+        assert!(!buff_info(buff_type::GOLD).unwrap().has_property(buff_property::DEBUFF));
+        assert_eq!(buff_info(buff_type::LOVER).unwrap().properties, buff_property::REMOVE_ON_EXIT);
+        assert_eq!(buff_info(buff_type::TRANSFORM).unwrap().stack_type, buff_stack::NONE);
+        assert_eq!(buff_type::IMPACT, 200);
+        assert_eq!(buff_type::KNAPSACK, 209);
+        assert_eq!(buff_type::BLINDNESS, 57);
+        assert!(buff_info(99).is_none(), "未知 Buff 类型返回 None");
+        // BuffType 枚举值与 `Stat` 键不能串。
+        assert_eq!(stat::CRITICAL_DAMAGE, 36);
+        assert_eq!(stat::HP_RATE_PERCENT, 46);
+        assert_eq!(stat::ENERGY_SHIELD_HP_GAIN, 126);
     }
 }

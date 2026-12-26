@@ -2,7 +2,7 @@
 
 对照对象：`F:/code/Mir2/Crystal`（`Server/MirObjects/PlayerObject.cs`、`HumanObject.cs`、`NPC/*.cs`、`Shared/Enums.cs`、`Shared/*Packets.cs`、`Client/MirScenes/GameScene.cs`、`Client/MirScenes/Dialogs/*.cs`、`Client/MirControls/*.cs`）。
 
-状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 32）。
+状态列：`[x]` 已完成；`[ ]` 未完成；`[~]` 已有纵切/可运行但有缺口（最新服务端推进至阶段 35）。
 
 ## P0 本轮优先（人物装备 / 打怪 / 学习技能 / 释放技能 / NPC 对话 / 商品买卖）
 
@@ -38,11 +38,11 @@
 - [x] 施法基本校验：已按 C# `MirConnection.Magic`/`HumanObject.Magic`/`CanCast`/`MagicCost` 对齐——死亡丢弃、`ActionTime`/`SpellTime` 锁定进入重试队列（世界 tick 解锁后重放）、未学会/技能数据缺失回 `S.UserLocation`、射程校验（`X/Y!=0 && Range!=0 && !InRange` 静默返回）、`AttackTime/SpellTime/ActionTime` 写入、冷却 `CastTime + (DelayBase - Level*DelayReduction)`、MP 消耗 `BaseCost + LevelCost*Level` 叠加 `TeleportManaPenaltyPercent`/`ManaPenaltyPercent` 及 `Plague=MaxSC+MinSC`；回包 `S.Magic` + 同图 DataRange 他人 `S.ObjectMagic` + `S.UserLocation` + `S.HealthChanged`。
 - [x] 技能熟练度：命中/治疗成功后按 `LevelMagic`（`HumanObject.cs:7035`）掷 `Random.Next(3)+1`，`Level < Level1/2/3` 直接返回不发包，达到 `Need1/Need2/Need3` 升级（最高 3 级），升级时先发 `S.MagicDelay` 再发 `S.MagicLeveled`，3 级不再涨经验。
 - [x] 战士剑术通过 `Attack.spell` 在普攻中释放（见「打怪」）。
-- [~] 治疗/群疗/增益/减益/传送/召唤/单体与范围伤害：FireBall(31)/GreatFireBall(34)/ThunderBolt(36)/FlameDisruptor(47)/Healing(61)/SoulFireBall(64) 已逐条对齐（真实 `MagicInfo` 威力/倍率/银行家舍入、`CanFly`、`Undead` ±1.5、`GetAmulet` 读装备栏 14 槽并扣符 `S.DeleteItem`、`Healing` 延时累加 `HealAmount` 后按 `5+Level/10+HealAmount/10` 回血、延时单体 `MAC` 魔法躲避/防御/暴击与死亡掉落）；群疗(75/86)/增益/减益/其他单体与范围伤害仍走 `legacy_effect` 纵切近似，待逐技能替换。
-- [~] 施法表现与音效：客户端按 `S.Magic{Cast:true}`/`S.ObjectMagic` 播放原版施法动作/特效/音效；服务端已广播 `S.ObjectMagic`（含 `Cast`/`Level`/`TargetID`/`SecondaryTargetIDs`），但 `S.ObjectEffect{Critical}` 未广播、治疗飘字未广播（避免与客户端 `DamageIndicator` 扣血逻辑冲突）。
-- [ ] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物（按 C# 真实包定义补回，已删除与 `GainGold(125)` 冲突的误加 `ObjectProjectile(125)`）、地面持续法术 `ObjectSpell`（火墙/毒云/火雨等）。
-- [ ] 完整 Buff 类型（C# `BuffType`：中毒/麻痹/冰冻/中毒恢复、攻击/魔法/道术/防御/魔防加成、攻速/移速、经验/掉落加成等）与图标/持续时间同步；`Teleport/Blink/StormEscape` 仅有蓝耗惩罚，传送落点未对齐。
-- [~] 目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI：`MagicKey` 快捷键绑定已对齐并落盘；麻痹/冰冻/眩晕无法施法状态未建模，`SkillGainMultiplier`（师徒/组队技能经验加成）恒 1，`spell_target_lock` 仅透传未参与判定，英雄技能键（`Key>16`/`OldKey>16`）仅忽略。
+- [~] 治疗/群疗/增益/减益/传送/召唤/单体与范围伤害：FireBall(31)/GreatFireBall(34)/ThunderBolt(36)/FlameDisruptor(47)/Healing(61)/SoulFireBall(64) 已逐条对齐（真实 `MagicInfo` 威力/倍率/银行家舍入、`CanFly`、`Undead` ±1.5、`GetAmulet` 读装备栏 14 槽并扣符 `S.DeleteItem`、`Healing` 延时累加 `HealAmount` 后按 `5+Level/10+HealAmount/10` 回血、延时单体 `MAC` 魔法躲避/防御/暴击与死亡掉落）；阶段 34 续作补齐 HellFire(35)/FireBang(38)/Lightning(40)/ThunderStorm(42)/IceStorm(46)/FlameField(49)/MassHealing(75)（`Map.CompleteMagic` 延时 500ms：HellFire 4 步 +100ms/3 级三线/`ValidPoint` 停；FireBang/IceStorm 3×3 可走格；Lightning 6 格每格首个可攻击目标；ThunderStorm 5×5 非不死 `/10`、FlameField 全额；MassHealing 3×3 友方未满血累加 `HealAmount`；`spellTargetLock` 取目标当前位置）；阶段 35 补齐 Buff 基础设施（完整 `BuffType`/`BuffInfo`/叠层/每 1000ms 计时/安全区暂停/`S.AddBuff`/`S.RemoveBuff`/`S.PauseBuff`/`S.ObjectEffect`）与 `SpellObject` 框架、群攻群疗宠物目标；`legacy_effect` 中魔法盾(43)等 Buff 类技能已改走真实 `S.AddBuff`，并广播 `MagicShieldUp/Down`；火墙(39)/圣言术(44)/其它增益减益/传送/召唤/`HealingCircle(86)` 等仍走 `legacy_effect` 纵切近似，地面法术尚未在施法分支调用 `spawn_spell_object`，待逐技能替换。
+- [~] 施法表现与音效：客户端按 `S.Magic{Cast:true}`/`S.ObjectMagic` 播放原版施法动作/特效/音效；服务端已广播 `S.ObjectMagic`（含 `Cast`/`Level`/`TargetID`/`SecondaryTargetIDs`），阶段 35 已补 `S.ObjectEffect{Critical}`（暴击）与 `S.ObjectEffect{Healing}`（群疗/吸血治疗飘字）；其余特效编号与音效表仍待逐技能接入。
+- [~] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物、地面持续法术（火墙/毒云/火雨等）：阶段 35 已补齐 C# 原版 `S.ObjectEffect(124)`/`S.ObjectProjectile(125)`/`S.ObjectSpell(149)` 协议与 `SpellObject` 框架（生成广播、逐跳结算、到期/施法者离线移除、火墙 tick 伤害），Rust 扩展金币/属性包已迁移到 287–291 释放 124–127；但技能施放尚未调用 `spawn_spell_object`、`ObjectProjectile` 尚未发射、`ProcessSpell` 仅火墙分支，待阶段 36–38 接入。
+- [~] 完整 Buff 类型：阶段 35 已实现 C# 完整 `BuffType` 枚举、59 项 `BuffInfo` 静态表、`CharacterBuff` 完整字段、`BuffStackType` 叠层、`ProcessBuffs` 1000ms 计时与到期广播、`PauseInSafeZone` 安全区暂停（`S.PauseBuff`）、`RefreshBuffs` 属性叠加（`derived_stats` 遍历未暂停 Buff）；剩余是各技能逐条接入真实 BuffType（当前仅 `legacy_effect` 的 Buff 类技能映射到 `MagicShield`/`MagicBooster`/`SwiftFeet`/`Fury`）、麻痹/冰冻等状态接入施法校验与客户端图标/持续时间完整同步；`Teleport/Blink/StormEscape` 仅有蓝耗惩罚，传送落点未对齐。
+- [~] 目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI：`MagicKey` 快捷键绑定与 `FireBang/IceStorm/MassHealing` 的 `spell_target_lock` 取目标当前位置/空目标回退请求坐标已对齐；阶段 35 已给角色/怪物加 `OperateTime` 字段与 `reset_operate_time`（`target.OperateTime = 0`）辅助，但世界 tick 仍逐对象处理、尚未按时间片跳过；麻痹/冰冻/眩晕无法施法状态未建模，`SkillGainMultiplier`（师徒/组队技能经验加成）恒 1，英雄技能键（`Key>16`/`OldKey>16`）仅忽略。
 - [ ] 逐技能对齐 C# `PlayerObject.CheckMagic`/`BeginMagic`/`SpellObject` 剩余技能：具体伤害公式、范围形状、效果帧与音效表。
 
 ### 5. NPC 对话框
@@ -97,5 +97,5 @@
 
 ## 说明
 
-- 本轮已推进至阶段 32：服务端依次完成 P0 第 1 项（背包/交易栏格子操作、穿戴/卸下与绑定保护）、第 2 项（攻击模式/PK/死亡复活）与第 3 项（学习技能：技能书/物品使用前置校验、`GIVESKILL`/`REMOVESKILL`/`CHANGECLASS`、`S.RemoveMagic`、职业与技能书规则），其余条目留待后续按上述顺序补齐。
-- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29–32 与 `DOC/PROTOCOL.md`。
+- 本轮已推进至阶段 35：服务端依次完成 P0 第 1 项（背包/交易栏格子操作、穿戴/卸下与绑定保护）、第 2 项（攻击模式/PK/死亡复活）、第 3 项（学习技能：技能书/物品使用前置校验、`GIVESKILL`/`REMOVESKILL`/`CHANGECLASS`、`S.RemoveMagic`、职业与技能书规则）与第 4 项（释放技能：施法校验/延时结算/升级，FireBall/GreatFireBall/ThunderBolt/FlameDisruptor/Healing/SoulFireBall 与 HellFire/FireBang/Lightning/ThunderStorm/IceStorm/FlameField/MassHealing 共 13 个技能逐条对齐；阶段 35 补齐 Buff 系统、`SpellObject` 框架、`ObjectEffect`/`ObjectProjectile`/`ObjectSpell` 等原版包、群攻群疗宠物目标、`OperateTime` 字段与 AoE 进入序），其余条目留待后续按上述顺序补齐。
+- 详细实现与测试说明见 `DOC/DEVELOPMENT.md` 阶段 29–35 与 `DOC/PROTOCOL.md`。

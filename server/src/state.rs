@@ -1,17 +1,20 @@
 //! 服务端内存状态与演示账号库。
 
 use rustcrystal_common::data::{
-    load_game_entities, load_map_grid, GameEntities, MapGrid, MapInfoEntry, RoutePoint, SpawnInfo,
+    load_game_entities, load_map_grid, stat, GameEntities, MapGrid, MapInfoEntry, RoutePoint, SpawnInfo,
 };
 use crate::pk::PkConfig;
+use crate::persistence::{write_atomic, PersistSnapshot, PersistWorker, RespawnSnapshot};
 use crate::rarity::MonsterRarity;
 use rustcrystal_common::protocol::SelectInfo;
 use std::time::{Duration, Instant};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 
 const PASSWORD_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -62,12 +65,124 @@ pub struct CharacterMagic {
     pub cast_time_ms: i64,
 }
 
-/// 角色身上临时增益：1 护盾、2 攻击、3 魔法、4 迅捷。
+/// 角色身上的一个 Buff（对应 C# `Buff`：`Server/MirDatabase/BuffInfo.cs:90-290`）。
+/// 时间字段使用服务端逻辑时钟 `RuntimeState.time_ms`（毫秒），与 C# `Envir.Time` 对应。
 #[derive(Clone, Debug)]
 pub struct CharacterBuff {
-    pub kind: u8,
-    pub until: Instant,
+    /// Buff 类型（`rustcrystal_common::data::buff_type`）。
+    pub buff_type: u8,
+    /// C# `Buff.ObjectID`：持有者对象 ID（`ClientBuff.ObjectID`）。
+    pub object_id: u32,
+    /// 剩余时长（毫秒；C# `Buff.ExpireTime` 每 1000ms 扣减经过时间）。
+    pub expire_time_ms: i64,
+    /// 无限时长（C# `StackType == BuffStackType.Infinite`）。
+    pub infinite: bool,
+    pub paused: bool,
+    /// 施加者名字与对象 ID（C# `Buff.Caster`）。
+    pub caster_name: String,
+    pub caster_object_id: u32,
+    /// C# `Buff.Stats`（`Stat` 数值表，按 key 升序）。
+    pub stats: Vec<(u8, i32)>,
+    /// C# `Buff.Values`（如 Transform 的外观编号）。
+    pub values: Vec<i32>,
+    pub flag_for_removal: bool,
+    /// C# `Buff.Caster.Attacked` 等状态：最近一次结算与下次结算时刻（毫秒）。
+    pub last_time_ms: i64,
+    pub next_time_ms: i64,
+}
+
+impl CharacterBuff {
+    /// C# `Buff.ToClientBuff()`（`BuffInfo.cs:256-273`）。
+    pub fn client_view(&self, visible: bool) -> rustcrystal_common::protocol::ClientBuffView {
+        rustcrystal_common::protocol::ClientBuffView {
+            buff_type: self.buff_type,
+            visible,
+            object_id: self.object_id,
+            expire_time: self.expire_time_ms,
+            infinite: self.infinite,
+            paused: self.paused,
+            stats: self.stats.clone(),
+            values: self.values.clone(),
+        }
+    }
+}
+
+/// C# `Poison`（`Server/MirObjects/MapObject.cs:1020-1050`）：中毒/减速/冰冻等状态条目。
+#[derive(Clone, Debug, Default)]
+pub struct Poison {
+    /// 施加者会话（玩家施法时）；怪物/场景施加为 `None`。
+    pub owner_session: Option<u64>,
+    /// 施加者对象 ID（`C# Poison.Owner.ObjectID`）。
+    pub owner_object_id: u32,
+    /// `PoisonType` 位标志（`rustcrystal_common::data::poison_type`）。
+    pub ptype: u16,
+    /// 绿色中毒每跳伤害 / 红毒等强度值（`C# Poison.Value`）。
     pub value: i32,
+    /// 持续跳数（`C# Poison.Duration`）；`time >= duration` 到期。
+    pub duration: i64,
+    /// 已跳次数（`C# Poison.Time`）。
+    pub time: i64,
+    /// 下次结算时刻（毫秒，`C# Poison.TickTime`）。
+    pub tick_time: i64,
+    /// 每跳间隔（毫秒，`C# Poison.TickSpeed`）。
+    pub tick_speed: i64,
+}
+
+/// 怪物身上的 Buff（C# `MonsterObject.Buffs`，字段与 `CharacterBuff` 对应的子集）。
+#[derive(Clone, Debug)]
+pub struct MonsterBuff {
+    pub buff_type: u8,
+    pub object_id: u32,
+    pub expire_time_ms: i64,
+    pub infinite: bool,
+    pub paused: bool,
+    #[allow(dead_code)]
+    pub caster_name: String,
+    #[allow(dead_code)]
+    pub caster_object_id: u32,
+    pub stats: Vec<(u8, i32)>,
+    pub values: Vec<i32>,
+    pub flag_for_removal: bool,
+    pub last_time_ms: i64,
+    pub next_time_ms: i64,
+}
+
+/// C# `SpellObject`（`Server/MirObjects/SpellObject.cs:9-560`）：地面持续法术对象。
+/// 目前承载火墙/毒云的 `ObjectSpell` 广播与逐跳结算；其余技能在阶段 37/38 接入。
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct SpellObject {
+    pub object_id: u32,
+    pub map: String,
+    pub x: i32,
+    pub y: i32,
+    /// C# `SpellObject.CastLocation`：`GetInfo` 对 PoisonCloud/HealingCircle 下发的坐标。
+    pub cast_x: i32,
+    pub cast_y: i32,
+    pub spell: u8,
+    pub direction: u8,
+    /// C# `ObjectSpell.Param`（`SpellObject.Show` / `SpellObject.Decoration` 等布尔位）。
+    pub param: bool,
+    /// C# `SpellObject.Target`（TrapHexagon 的中心怪物 object_id；0 表示无）。
+    pub target_object_id: u32,
+    pub caster_session: u64,
+    pub caster_account: String,
+    pub caster_index: i32,
+    pub caster_object_id: u32,
+    /// 伤害/治疗量（C# `SpellObject.Value`）。
+    pub value: i32,
+    /// 每跳间隔毫秒（C# `SpellObject.TickSpeed`）。
+    pub tick_speed_ms: u64,
+    /// 额外伤害（C# `SpellObject.BonusDmg`）。
+    pub bonus_dmg: i32,
+    /// 下次结算时刻（C# `SpellObject.TickTime`）。
+    pub tick_time_ms: u64,
+    /// 生效起始时刻（C# `SpellObject.StartTime`）。
+    pub start_time_ms: u64,
+    /// 消失时刻（C# `MapObject.ExpireTime`）。
+    pub expire_time_ms: u64,
+    pub show: bool,
+    pub decoration: bool,
 }
 
 /// 延时动作 `DelayedAction(DelayedType.Magic)` 的目标引用（C# 按对象引用，这里按对象 ID/会话）。
@@ -85,12 +200,61 @@ pub enum PendingMagicKind {
     SingleDamage { target: MagicTargetRef, target_x: i32, target_y: i32, damage: i32 },
     /// Healing：目标为友方，未满血时累加 `HealAmount`。
     Heal { target: MagicTargetRef, amount: i32 },
+    /// HellFire：沿 `dir` 每次前进一格造成 `damage`，首步在施法 +500ms，之后每步重排 +100ms。
+    /// `location_x/location_y` 为 C# `DelayedAction` 携带的起点（当前格），`remaining` 为参数 `count`：
+    /// 每次结算先 `PointMove(1)` 并 `remaining -= 1`；落点 `!ValidPoint` 直接终止（C# `return`）。
+    HellFireStep { location_x: i32, location_y: i32, dir: u8, remaining: u8, damage: i32 },
+    /// FireBang/IceStorm（radius=1）与 ThunderStorm/FlameField（radius=2）：
+    /// 以 `(x, y)` 为中心的 `(2*radius+1)` 方形范围，跳过 `!cell.Valid` 格。
+    /// `thunder_storm=true` 时非不死系目标伤害 `/10` 且命中任意攻击目标即训练成功；
+    /// 否则全额伤害，仅 `Attacked > 0` 才训练成功（C# `Map.cs:1013-1058,1365-1407`）。
+    AreaDamage { x: i32, y: i32, radius: i32, damage: i32, thunder_storm: bool },
+    /// Lightning：从 `(x, y)` 沿 `dir` 前进 `steps` 格（不检查可走性，越界/非可走格跳过），
+    /// 每格只对第一个可攻击目标结算 `Attacked`（C# `Map.cs:1251-1282`）。
+    LineDamage { x: i32, y: i32, dir: u8, steps: u8, damage: i32 },
+    /// MassHealing：以 `(x, y)` 为中心 3×3，对可走格内友方未满血目标累加 `HealAmount`
+    ///（上限 `ushort.MaxValue`），命中至少一个目标即训练成功（C# `Map.cs:1317-1363`）。
+    AreaHeal { x: i32, y: i32, amount: i32 },
+    /// Poisoning：延时 500ms 给目标施毒（`shape` 1=绿毒 / 2=红毒，`value=GetDamage(SC)`）。
+    Poisoning { target: MagicTargetRef, value: i32, shape: u8 },
+    /// SummonSkeleton/Shinsu/HolyDeva：延时后在 `front` 生成宠物（`Map.cs:980-999`）。
+    SummonPet { pet: Box<Monster>, front_x: i32, front_y: i32 },
+    /// 同名召唤兽在场时的 `Recall` 延时动作（`MonsterObject.PetRecall`）。
+    RecallPet { pet_id: u32 },
+    /// Hiding：延时 500ms 给自己加隐身 Buff。
+    Hiding { value: i32 },
+    /// MassHiding：3×3 友方获取隐身 Buff。
+    MassHiding { x: i32, y: i32, value: i32 },
+    /// SoulShield(69) / BlessedArmour(71)：7×7 友方获取魔防/防御 Buff。
+    ShieldBuff { spell: u8, x: i32, y: i32, value: i32 },
+    /// Purification：清除目标 Debuff Buff 与 PoisonList。
+    Purification { target: MagicTargetRef },
+    /// Revelation：显形/反隐（`RevTime = now + value * 1000`）。
+    Revelation { target: MagicTargetRef, value: i32 },
+    /// PoisonCloud：3×3 逐格生成毒云地面法术。
+    PoisonCloud { x: i32, y: i32, damage: i32, bonus: u8 },
+    /// TrapHexagon：中心怪物 `ShockTime` 与 8 个可见法术对象。
+    TrapHexagon { x: i32, y: i32, value: i32 },
+    /// Reincarnation：到点给目标发 `S.RequestReincarnation`（若 `ReincarnationReady`）。
+    ReincarnationComplete { target: u64 },
+    /// Hallucination：几率重置怪物 `HallucinationTime`。
+    Hallucination { target: MagicTargetRef },
+    /// Curse：7×7 减速毒与负属性 Buff。
+    Curse { x: i32, y: i32, value: i32, value2: i32 },
+    /// PetEnhancer：给友方怪物加攻防 Buff。
+    PetEnhancer { target: MagicTargetRef, duration: i32 },
+    /// Plague：3×3 随机中毒并攻击。
+    Plague { x: i32, y: i32, damage: i32, ptype: u16 },
+    /// HealingCircle：3×3 逐格生成治愈圈地面法术。
+    HealingCircle { x: i32, y: i32, damage: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
 #[derive(Clone, Debug)]
 pub struct PendingMagic {
     pub due_ms: u64,
+    /// 施法时所在地图（对应 C# `CurrentMap.ActionList`，延时动作留在施法地图结算）。
+    pub map: String,
     pub caster_session: u64,
     pub caster_account: String,
     pub caster_index: i32,
@@ -173,6 +337,24 @@ pub struct Character {
     pub spell_time_ms: u64,
     /// C# `HumanObject.AttackTime`：普攻锁定截止时刻（毫秒）。
     pub attack_time_ms: u64,
+    /// C# `MapObject.OperateTime`（`HumanObject.SetOperateTime`）：最近一次被唤醒时刻；
+    /// `0` 表示「立刻可行动」（`OperateTime = 0` 打断当前动作，见 `magic.rs::reset_operate_time`）。
+    pub operate_time_ms: u64,
+    /// 进入当前地图的顺序号（C# `Cell.Objects` 追加序）：AoE/群疗按此顺序结算。
+    pub enter_seq: u64,
+    /// C# `MapObject.PoisonList`：中毒/减速/冰冻状态（运行时字段，不写存档）。
+    pub poisons: Vec<Poison>,
+    /// C# `MapObject.Hidden`：隐身状态（Hiding 等 Buff）。
+    pub hidden: bool,
+    /// C# `MapObject.RevTime`：显形截止时刻（`Revelation`）。
+    pub rev_time_ms: u64,
+    /// C# `HumanObject.ReincarnationHost`：等待自己复生的施法者会话。
+    pub reincarnation_host: Option<u64>,
+    /// C# `HumanObject.ReincarnationReady / ActiveReincarnation / ReincarnationTarget / ReincarnationExpireTime`。
+    pub reincarnation_ready: bool,
+    pub active_reincarnation: bool,
+    pub reincarnation_target: Option<u64>,
+    pub reincarnation_expire_time_ms: u64,
 }
 
 /// 一次经验结算的结果（对应 C# `PlayerObject.GainExperience` 的升级循环）。
@@ -300,6 +482,62 @@ impl Stage {
     }
 }
 
+/// 每个会话最多排队的出站消息数。世界 tick 一次可能竞争产生大量广播，
+/// 慢客户端必须先被断开而不是让无界 channel 无限吃内存。
+pub const SESSION_OUTBOX_CAPACITY: usize = 1024;
+
+/// 有界会话发送端：正常消息走 `try_send`，队列满时关闭该连接的读写两端，
+/// 让读线程尽快退出并由正常断线清理流程移除会话。
+#[derive(Clone)]
+pub struct SessionOutbox {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    shutdown_stream: Option<Arc<TcpStream>>,
+    overflowed: Arc<AtomicBool>,
+}
+
+impl SessionOutbox {
+    pub fn new(tx: mpsc::SyncSender<Vec<u8>>, shutdown_stream: TcpStream) -> Self {
+        Self {
+            tx,
+            shutdown_stream: Some(Arc::new(shutdown_stream)),
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(tx: mpsc::SyncSender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            shutdown_stream: None,
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 非阻塞入队。队列满或写线程已退出时返回 Err，调用方无需等待网络写入。
+    pub fn send(&self, data: Vec<u8>) -> Result<(), ()> {
+        if self.overflowed.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match self.tx.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                if !self.overflowed.swap(true, Ordering::Relaxed) {
+                    if let Some(stream) = &self.shutdown_stream {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+                Err(())
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Relaxed)
+    }
+}
+
 pub struct Session {
     pub id: u64,
     pub ip: String,
@@ -347,7 +585,7 @@ pub struct Session {
     pub next_trade_at: Option<Instant>,
     /// 玩家已使用神秘水，允许卸下/替换诅咒装备一次（C# `PlayerObject.UnlockCurse`）。
     pub unlock_curse: bool,
-    pub tx: Sender<Vec<u8>>,
+    pub tx: SessionOutbox,
 }
 
 #[derive(Clone, Debug)]
@@ -399,13 +637,30 @@ pub struct Monster {
     pub move_speed_ms: u32,
     /// 上次移动时间，用于按数据库移动速度节流（原版每 1800ms 一步）。
     pub last_move: Option<Instant>,
-    /// 1 中毒、2 麻痹、3 冰冻；客户端按字节显示图标。
+    /// 可见 Buff 类型列表（C# `ObjectMonster.Buffs`，只含 `Info.Visible` 的项）。
     pub buffs: Vec<u8>,
-    pub poison_damage: i32,
-    pub poison_ticks: u32,
+    /// C# `MapObject.PoisonList`：中毒/减速/冰冻等状态。
+    pub poisons: Vec<Poison>,
+    /// C# `MonsterObject.ShockTime`（TrapHexagon 麻痹截止时刻）。
+    pub shock_time_ms: u64,
+    /// C# `MonsterObject.HallucinationTime`（诱惑/幻觉截止时刻）。
+    pub hallucination_time_ms: u64,
+    /// C# `MapObject.Hidden`（群体隐身等）。
+    pub hidden: bool,
+    /// C# `MapObject.RevTime`：显形截止时刻（`Revelation`）。
+    pub rev_time_ms: u64,
+    /// C# `MonsterObject.Buffs`（PetEnhancer/Curse/SoulShield 等怪物 Buff）。
+    pub monster_buffs: Vec<MonsterBuff>,
+    /// 数据库原始移动/攻击速度（Slow 毒到期时恢复，C# `Info.MoveSpeed / Info.AttackSpeed`）。
+    pub base_move_speed_ms: u32,
+    pub base_attack_speed_ms: u32,
     /// 召唤兽：跟随主人攻击，不攻击玩家，主人下线后移除。
     pub is_pet: bool,
     pub owner_session: Option<u64>,
+    /// C# `MonsterObject.PetLevel / MaxPetLevel / PetExperience`（召唤兽等级与成长）。
+    pub pet_level: u8,
+    pub max_pet_level: u8,
+    pub pet_experience: u32,
     /// 巡逻路线（C# `MonsterObject.Route`）：生成时从刷怪点的路线复制，空表示无路线。
     pub route: Vec<RoutePoint>,
     /// 当前要前往的路线点下标（C# `RoutePoint`）。
@@ -414,6 +669,13 @@ pub struct Monster {
     pub route_waiting: bool,
     /// 下次可执行巡逻寻路的时刻（C# `RoamTime`：普通寻路 +500ms，停留点 +1000ms+Delay）。
     pub roam_at: Option<Instant>,
+    /// 进入当前地图的顺序号（C# `Cell.Objects` 追加序）：AoE 按此顺序结算。
+    pub enter_seq: u64,
+    /// C# `MapObject.HealAmount` / `HealTime`：宠物被群疗时的延时治疗累计量与下次结算时刻。
+    pub heal_amount: u16,
+    pub heal_time_ms: u64,
+    /// C# `MapObject.OperateTime`（`= 0` 表示立刻可行动）。
+    pub operate_time_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -864,7 +1126,6 @@ pub struct RuntimeState {
     pub maps_dir: PathBuf,
     /// 巡逻路线目录（`<root>/Envir/Routes`）。
     pub routes_dir: PathBuf,
-    pub accounts_path: PathBuf,
     pub current_map: String,
     pub grid: Option<Arc<MapGrid>>,
     /// 每张地图的持久世界。`world` 是当前活动地图的镜像，其余地图保存在这里。
@@ -903,11 +1164,19 @@ pub struct RuntimeState {
     pub pending_magic: Vec<PendingMagic>,
     /// 行动/施法锁定期间排队的施法请求（C# `MirConnection._retryList`）。
     pub retry_casts: Vec<RetryCast>,
+    /// 地面持续法术对象（C# `Map.Spells` / `SpellObject`），按施法地图结算。
+    pub spell_objects: Vec<SpellObject>,
+    /// 地面法术对象 ID 计数器（C# `MapObject.ObjectID` 分配中的法术段）。
+    pub next_spell_object_id: u32,
+    /// 进入地图的对象顺序号计数器（C# `Cell.Objects` 追加序）。
+    pub next_enter_seq: u64,
     /// `Setup.ini [Items]` 的判定权重（C# `Settings.*`）。
     pub magic_resist_weight: i32,
     pub critical_rate_weight: i32,
     pub critical_damage_weight: i32,
     pub max_luck: i32,
+    /// 账号/刷怪进度的后台顺序写入器；`save()` 只投递快照，不阻塞游戏线程。
+    persistence: PersistWorker,
 }
 
 impl RuntimeState {
@@ -928,6 +1197,7 @@ impl RuntimeState {
         let item_settings = rustcrystal_common::data::IniConfig::load(
             &root.join("Configs").join("Setup.ini"),
         ).unwrap_or_default();
+        let persistence = PersistWorker::spawn(accounts_path.clone(), respawn_saves_path.clone());
         Self {
             accounts,
             sessions: HashMap::new(),
@@ -939,7 +1209,6 @@ impl RuntimeState {
             start_pos: (288, 616),
             maps_dir: root.join("Maps"),
             routes_dir: root.join("Envir").join("Routes"),
-            accounts_path,
             current_map: "0".to_string(),
             grid: None,
             worlds: HashMap::new(),
@@ -963,10 +1232,14 @@ impl RuntimeState {
             localization: rustcrystal_common::data::load_localization(root),
             pending_magic: Vec::new(),
             retry_casts: Vec::new(),
+            spell_objects: Vec::new(),
+            next_spell_object_id: 0x4000_0000,
+            next_enter_seq: 1,
             magic_resist_weight: item_settings.i32("Items", "MagicResistWeight", 10).max(1),
             critical_rate_weight: item_settings.i32("Items", "CriticalRateWeight", 5).max(0),
             critical_damage_weight: item_settings.i32("Items", "CriticalDamageWeight", 50).max(1),
             max_luck: item_settings.i32("Items", "MaxLuck", 10).max(1),
+            persistence,
         }
     }
 
@@ -998,6 +1271,13 @@ impl RuntimeState {
         let id = self.next_item_unique_id;
         self.next_item_unique_id = self.next_item_unique_id.saturating_add(1);
         id
+    }
+
+    /// 分配进入地图的顺序号（C# `Cell.Objects` 追加序）。
+    pub fn alloc_enter_seq(&mut self) -> u64 {
+        let seq = self.next_enter_seq;
+        self.next_enter_seq = self.next_enter_seq.saturating_add(1);
+        seq
     }
 
     /// 角色所在地图（会话与角色数据都在锁内时调用）。
@@ -1220,15 +1500,55 @@ impl RuntimeState {
             as_pct += info.attack_speed_rate_percent;
         }
 
-        // 临时 Buff：1 护盾、2 攻击、3 魔法、4 迅捷。
-        let now = Instant::now();
-        for buff in character.buffs.iter().filter(|b| b.until > now) {
-            match buff.kind {
-                1 => { d.min_ac += buff.value; d.max_ac += buff.value; }
-                2 => { d.min_dc += buff.value; d.max_dc += buff.value; }
-                3 => { d.min_mc += buff.value; d.max_mc += buff.value; }
-                4 => { let v = buff.value / 2; d.min_dc += v; d.max_dc += v; }
-                _ => {}
+        // 临时 Buff 属性（C# `HumanObject.RefreshBuffs:2366-2395`）：`Stats.Add(buff.Stats)`，
+        // `Paused` 的 Buff 不参与；百分比键累加到下面统一结算。
+        for buff in character.buffs.iter().filter(|b| !b.paused) {
+            for (key, value) in &buff.stats {
+                let value = *value;
+                if value == 0 {
+                    continue;
+                }
+                match *key {
+                    stat::MIN_AC => d.min_ac += value,
+                    stat::MAX_AC => d.max_ac += value,
+                    stat::MIN_MAC => d.min_mac += value,
+                    stat::MAX_MAC => d.max_mac += value,
+                    stat::MIN_DC => d.min_dc += value,
+                    stat::MAX_DC => d.max_dc += value,
+                    stat::MIN_MC => d.min_mc += value,
+                    stat::MAX_MC => d.max_mc += value,
+                    stat::MIN_SC => d.min_sc += value,
+                    stat::MAX_SC => d.max_sc += value,
+                    stat::ACCURACY => d.accuracy += value,
+                    stat::AGILITY => d.agility += value,
+                    stat::HP => d.max_hp += value,
+                    stat::MP => d.max_mp += value,
+                    stat::ATTACK_SPEED => d.attack_speed += value,
+                    stat::LUCK => d.luck += value,
+                    stat::BAG_WEIGHT => d.bag_weight += value,
+                    stat::HAND_WEIGHT => d.hand_weight += value,
+                    stat::WEAR_WEIGHT => d.wear_weight += value,
+                    stat::HOLY => d.holy += value,
+                    stat::FREEZING => d.freezing += value,
+                    stat::POISON_ATTACK => d.poison_attack += value,
+                    stat::MAGIC_RESIST => d.magic_resist += value,
+                    stat::POISON_RESIST => d.poison_resist += value,
+                    stat::HEALTH_RECOVERY => d.health_recovery += value,
+                    stat::SPELL_RECOVERY => d.spell_recovery += value,
+                    stat::POISON_RECOVERY => d.poison_recovery += value,
+                    stat::CRITICAL_RATE => d.crit += value,
+                    stat::CRITICAL_DAMAGE => d.crit_damage += value,
+                    stat::MAX_AC_RATE_PERCENT => ac_pct += value,
+                    stat::MAX_MAC_RATE_PERCENT => mac_pct += value,
+                    stat::MAX_DC_RATE_PERCENT => dc_pct += value,
+                    stat::MAX_MC_RATE_PERCENT => mc_pct += value,
+                    stat::MAX_SC_RATE_PERCENT => sc_pct += value,
+                    stat::ATTACK_SPEED_RATE_PERCENT => as_pct += value,
+                    stat::HP_RATE_PERCENT => hp_pct += value,
+                    stat::MP_RATE_PERCENT => mp_pct += value,
+                    // 其余键（掉落/经验/伤害减免/能量盾等）由调用方按状态读取，暂未接入。
+                    _ => {}
+                }
             }
         }
 
@@ -1382,17 +1702,22 @@ impl RuntimeState {
     }
 
     pub fn save(&self) {
-        if let Err(e) = save_accounts(&self.accounts_path, &self.accounts) {
-            eprintln!("保存账号库失败：{e}");
-        }
-        self.save_respawn_saves();
+        // 锁内只做内存快照；序列化与磁盘 I/O 交给后台单写线程，避免每次交易/拾取都
+        // 让所有连接和 AI tick 等待全量文本重写与 fsync。
+        self.persistence.enqueue(PersistSnapshot {
+            accounts: self.accounts.clone(),
+            respawns: self.respawn_snapshot(),
+        });
     }
 
-    /// 收集已构建地图里 `SAVETIME + TICKS` 刷怪点的当前进度，合并旧存档后写回
-    /// `Configs/RespawnSaves.txt`（对应 C# `Envir` 保存 `SavedSpawns`）。
-    pub fn save_respawn_saves(&self) {
-        let old = load_respawn_saves(&self.respawn_saves_path);
-        let mut merged = old.clone();
+    /// 等待后台保存线程写完此前投递的全部快照（停服与测试使用）。
+    pub fn flush_persistence(&self) {
+        self.persistence.flush();
+    }
+
+    /// 从当前内存世界收集已构建地图里 `SAVETIME + TICKS` 刷怪点的进度快照。
+    fn respawn_snapshot(&self) -> RespawnSnapshot {
+        let mut snapshot = HashMap::new();
         for world in self.worlds.values().chain(std::iter::once(&self.world)) {
             if !world.built || world.map_file.is_empty() {
                 continue;
@@ -1402,7 +1727,7 @@ impl RuntimeState {
                     continue;
                 }
                 let target = (point.spawn.count * self.spawn_multiplier).max(0);
-                merged.insert(
+                snapshot.insert(
                     (world.map_file.clone(), point.spawn.index),
                     RespawnSaveEntry {
                         next_tick: point.next_tick,
@@ -1411,21 +1736,13 @@ impl RuntimeState {
                 );
             }
         }
-        if merged == old {
-            return;
-        }
-        if merged.is_empty() {
-            let _ = fs::remove_file(&self.respawn_saves_path);
-            return;
-        }
-        let mut lines: Vec<String> = merged.iter().map(|((map, index), entry)| {
-            format!("{map}\t{index}\t{}\t{}", entry.next_tick, if entry.spawned { 1 } else { 0 })
-        }).collect();
-        lines.sort();
-        if let Some(parent) = self.respawn_saves_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(e) = fs::write(&self.respawn_saves_path, lines.join("\n") + "\n") {
+        snapshot
+    }
+
+    /// 同步保存刷怪进度（测试/停服显式调用）。普通游戏操作应使用 `save()` 异步保存，
+    /// 不在全局状态锁内做磁盘 I/O。
+    pub fn save_respawn_saves(&self) {
+        if let Err(e) = write_respawn_saves(&self.respawn_saves_path, &self.respawn_snapshot()) {
             eprintln!("保存刷怪进度失败：{e}");
         }
     }
@@ -1598,6 +1915,16 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     action_time_ms: 0,
                     spell_time_ms: 0,
                     attack_time_ms: 0,
+                    operate_time_ms: 0,
+                    enter_seq: 0,
+                    poisons: Vec::new(),
+                    hidden: false,
+                    rev_time_ms: 0,
+                    reincarnation_host: None,
+                    reincarnation_ready: false,
+                    active_reincarnation: false,
+                    reincarnation_target: None,
+                    reincarnation_expire_time_ms: 0,
                 });
             }
         }
@@ -1607,13 +1934,24 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
 }
 
 fn load_max_item_id(accounts: &HashMap<String, Account>) -> u64 {
-    accounts.values()
-        .flat_map(|a| a.characters.iter())
-        .flat_map(|c| bag_items(&c.inventory)
-            .chain(c.equipment.iter().filter_map(|v| v.as_ref())))
-        .map(|item| item.unique_id)
-        .max()
-        .unwrap_or(1000)
+    // 邮件附件里的物品同样是已分配过 unique_id 的实体；只扫背包/装备会在重启后
+    // 复用附件 ID，附件领取后可能与新生成的物品撞号。
+    let mut max_id = 1000u64;
+    for account in accounts.values() {
+        for character in &account.characters {
+            for item in bag_items(&character.inventory)
+                .chain(character.equipment.iter().filter_map(|slot| slot.as_ref()))
+            {
+                max_id = max_id.max(item.unique_id);
+            }
+        }
+        for mail in &account.mails {
+            for item in &mail.items {
+                max_id = max_id.max(item.unique_id);
+            }
+        }
+    }
+    max_id
 }
 
 /// 好友备注可能包含分隔符，写入 accounts.txt 前按百分号转义。
@@ -1671,10 +2009,27 @@ fn decode_mail(raw: &str) -> Option<MailRecord> {
     })
 }
 
-fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+pub(crate) fn write_respawn_saves(path: &Path, current: &RespawnSnapshot) -> Result<(), String> {
+    let old = load_respawn_saves(path);
+    let mut merged = old.clone();
+    for (key, entry) in current {
+        merged.insert(key.clone(), *entry);
     }
+    if merged == old {
+        return Ok(());
+    }
+    if merged.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    let mut lines: Vec<String> = merged.iter().map(|((map, index), entry)| {
+        format!("{map}\t{index}\t{}\t{}", entry.next_tick, if entry.spawned { 1 } else { 0 })
+    }).collect();
+    lines.sort();
+    write_atomic(path, (lines.join("\n") + "\n").as_bytes())
+}
+
+fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
     let mut lines = Vec::new();
     let mut names: Vec<&String> = accounts.keys().collect();
     names.sort();
@@ -1706,7 +2061,12 @@ fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(),
         lines.push(format!("{}\t{:016x}\t{}\t{}\t{}",
             name, account.password_hash, chars, friends, mails));
     }
-    fs::write(path, lines.join("\n")).map_err(|e| e.to_string())
+    lines.join("\n")
+}
+
+pub(crate) fn save_accounts(path: &Path, accounts: &HashMap<String, Account>) -> Result<(), String> {
+    let text = serialize_accounts(accounts);
+    write_atomic(path, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -1757,5 +2117,99 @@ mod tests {
         assert_eq!(legacy_bag[0].as_ref().unwrap().unique_id, 9);
         assert_eq!(legacy_bag[1].as_ref().unwrap().unique_id, 123);
         assert!(legacy_bag[2].is_none());
+    }
+
+    #[test]
+    fn async_save_flushes_atomically_without_leaving_temp_files() {
+        let name = format!("rustcrystal-async-save-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        let mut state = RuntimeState::new(Path::new("target"), path.clone(), false);
+        state.accounts.insert("async_user".into(), Account {
+            password_hash: 0x1234_5678,
+            characters: Vec::new(),
+            friends: Vec::new(),
+            mails: Vec::new(),
+        });
+        state.save();
+        state.flush_persistence();
+
+        let loaded = load_accounts(&path);
+        assert_eq!(loaded.get("async_user").map(|a| a.password_hash), Some(0x1234_5678));
+        let tmp_prefix = format!(".{name}.");
+        let leftovers: Vec<String> = fs::read_dir("target").unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|file| file.starts_with(&tmp_prefix) && file.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "原子保存后不应残留临时文件：{leftovers:?}");
+        drop(state);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unique_item_id_generation_scans_mail_attachments() {
+        let name = format!("rustcrystal-mail-id-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        let mut account = Account::default();
+        let mut character = Character::default();
+        character.inventory = empty_bag();
+        character.equipment = vec![None; 14];
+        character.inventory[6] = Some(CharacterItem {
+            unique_id: 1_200, item_index: 4, ..Default::default()
+        });
+        account.characters.push(character);
+        account.mails.push(MailRecord {
+            mail_id: 1,
+            items: vec![CharacterItem { unique_id: 9_000, item_index: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        let mut accounts = HashMap::new();
+        accounts.insert("mail_holder".into(), account);
+        assert_eq!(load_max_item_id(&accounts), 9_000);
+        save_accounts(&path, &accounts).unwrap();
+
+        let state = RuntimeState::new(Path::new("target"), path.clone(), false);
+        assert_eq!(state.next_item_unique_id, 9_001,
+            "重启后的新物品 ID 必须排在邮件附件已占用 ID 之后");
+        drop(state);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_outbox_is_bounded_and_marks_overflow() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let outbox = SessionOutbox::for_test(tx);
+        assert!(outbox.send(vec![1]).is_ok(), "队列未满时应正常入队");
+        assert!(outbox.send(vec![2]).is_err(), "队列满时必须立即拒绝而不是阻塞");
+        assert!(outbox.is_overflowed(), "溢出标记应置位，生产连接据此关闭慢客户端");
+        assert!(outbox.send(vec![3]).is_err(), "溢出后继续发送仍应立即失败");
+    }
+
+    #[test]
+    fn session_outbox_shuts_down_the_connection_when_full() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let outbox = SessionOutbox::new(tx, server.try_clone().unwrap());
+        assert!(outbox.send(vec![1]).is_ok());
+        assert!(outbox.send(vec![2]).is_err(), "第二条消息应触发队列溢出");
+
+        let mut byte = [0u8; 1];
+        match client.read(&mut byte) {
+            Ok(0) => {}
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+            other => panic!("队列溢出后服务端应关闭套接字，客户端读取结果：{other:?}"),
+        }
     }
 }

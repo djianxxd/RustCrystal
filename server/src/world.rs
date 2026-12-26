@@ -9,7 +9,7 @@ use rustcrystal_common::data::{
     MonsterInfo, RoutePoint, SpawnInfo,
 };
 use rustcrystal_common::protocol::{ObjectMonsterPacket, ObjectNpcPacket, ServerMessage};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,7 +175,7 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
         };
         let spawned = if fill > 0 {
             spawn_at_slot(&entities, &mut guard.rng, &guard.monster_rarity, &mut world,
-                grid, slot, fill, &mut occupied, now, &mut packets)
+                grid, slot, fill, &mut occupied, now, &mut packets, &mut guard.next_enter_seq)
         } else {
             0
         };
@@ -238,6 +238,14 @@ fn build_monster(
     let (max_hp, min_ac, max_ac, min_dc, max_dc, exp) =
         rarity_cfg.scaled_monster(info, rarity);
     let has_route = !route.is_empty();
+    let attack_speed_ms = speed_or(info.attack_speed, 2500);
+    // C# Guard/TownArcher 的 CanMove 为 `Route.Count > 0 && ...`：没有路线的守卫固定
+    // 站在 RESPAWN 点，带 ROUTE 的守卫/弓箭护卫按数据库速度沿路线巡逻。
+    let move_speed_ms = if is_guard_ai(info.ai) && !has_route {
+        0
+    } else {
+        speed_or(info.move_speed, 1800)
+    };
     Monster {
         object_id,
         info_id: info.id,
@@ -271,20 +279,27 @@ fn build_monster(
         roam_at: None,
         wake_at: now + SPAWN_ACTION_DELAY,
         last_attack: None,
-        attack_speed_ms: speed_or(info.attack_speed, 2500),
-        // C# Guard/TownArcher 的 CanMove 为 `Route.Count > 0 && ...`：没有路线的守卫固定
-        // 站在 RESPAWN 点，带 ROUTE 的守卫/弓箭护卫按数据库速度沿路线巡逻。
-        move_speed_ms: if is_guard_ai(info.ai) && !has_route {
-            0
-        } else {
-            speed_or(info.move_speed, 1800)
-        },
+        attack_speed_ms,
+        move_speed_ms,
         last_move: None,
         buffs: Vec::new(),
-        poison_damage: 0,
-        poison_ticks: 0,
+        poisons: Vec::new(),
+        shock_time_ms: 0,
+        hallucination_time_ms: 0,
+        hidden: false,
+        rev_time_ms: 0,
+        monster_buffs: Vec::new(),
+        base_move_speed_ms: move_speed_ms,
+        base_attack_speed_ms: attack_speed_ms,
         is_pet: false,
         owner_session: None,
+        pet_level: 0,
+        max_pet_level: 0,
+        pet_experience: 0,
+        enter_seq: 0,
+        heal_amount: 0,
+        heal_time_ms: 0,
+        operate_time_ms: 0,
     }
 }
 
@@ -303,6 +318,7 @@ fn spawn_at_slot(
     occupied: &mut HashSet<(i32, i32)>,
     now: Instant,
     broadcast: &mut Vec<ServerMessage>,
+    next_enter_seq: &mut u64,
 ) -> usize {
     let Some(spawn) = world.respawns.get(slot).map(|p| p.spawn.clone()) else { return 0 };
     let Some(info) = entities.monsters.get(&spawn.monster_id).cloned() else { return 0 };
@@ -318,8 +334,10 @@ fn spawn_at_slot(
         // C# `MonsterObject` 构造时朝向随机 0..7；`MapRespawn.Spawn` 逐只掷稀有度。
         let direction = (next_rand(rng) % 8) as u8;
         let rarity = rarity_cfg.roll_with(next_rand(rng) % 10_000);
-        let monster = build_monster(&info, &spawn, slot, object_id, x, y, direction,
+        let mut monster = build_monster(&info, &spawn, slot, object_id, x, y, direction,
             route.clone(), rarity, rarity_cfg, now);
+        monster.enter_seq = *next_enter_seq;
+        *next_enter_seq = next_enter_seq.saturating_add(1);
         broadcast.push(monster_packet(&monster));
         world.monsters.insert(object_id, monster);
         if let Some(point) = world.respawns.get_mut(slot) {
@@ -390,7 +408,7 @@ fn process_respawns(
         let missing = (target - alive).max(0);
         let spawned = if missing > 0 {
             spawn_at_slot(&entities, &mut guard.rng, &guard.monster_rarity, &mut guard.world,
-                grid, slot, missing, &mut occupied, now, broadcast)
+                grid, slot, missing, &mut occupied, now, broadcast, &mut guard.next_enter_seq)
         } else {
             0
         };
@@ -448,6 +466,10 @@ pub fn monster_packet(monster: &Monster) -> ServerMessage {
         // 死亡怪物立即从地图移除（尸体动画由客户端按 ObjectDied 播放），
         // 补刷出来的是新 object_id 的满血怪，因此这里恒为存活。
         dead: false,
+        // C# `ObjectMonster.Poison`（PoisonType 位掩码）与 `Buffs`（可见 BuffType 列表）。
+        poison: crate::magic::poison_mask(&monster.poisons),
+        hidden: monster.hidden,
+        shock_time: monster.shock_time_ms as i64,
         buffs: monster.buffs.clone(),
         hp: monster.hp,
         max_hp: monster.max_hp,
@@ -540,11 +562,123 @@ fn entity_add_target(message: &ServerMessage) -> Option<(u32, i32, i32)> {
     }
 }
 
+/// 视野内事件涉及的少量主体对象 ID（最多 4 个，避免每条广播分配 Vec）。
+#[derive(Clone, Copy)]
+struct EventSubjects {
+    ids: [u32; 4],
+    len: usize,
+}
+
+impl EventSubjects {
+    fn new() -> Self {
+        Self { ids: [0; 4], len: 0 }
+    }
+
+    fn push(&mut self, id: u32) {
+        if id == 0 || self.len >= self.ids.len() || self.contains(id) {
+            return;
+        }
+        self.ids[self.len] = id;
+        self.len += 1;
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ids[..self.len].iter().copied()
+    }
+}
+
+/// 提取移动/战斗/状态事件的主体：这类事件不应发给整张地图，而应只发给
+/// “看得见主体”或“主体自身”的会话。
+fn event_subjects(message: &ServerMessage) -> Option<EventSubjects> {
+    let mut subjects = EventSubjects::new();
+    match message {
+        ServerMessage::ObjectTurn { object_id, .. }
+        | ServerMessage::ObjectWalk { object_id, .. }
+        | ServerMessage::ObjectRun { object_id, .. }
+        | ServerMessage::ObjectAttack { object_id, .. }
+        | ServerMessage::DamageIndicator { object_id, .. }
+        | ServerMessage::ObjectHealth { object_id, .. }
+        | ServerMessage::ObjectDied { object_id, .. }
+        | ServerMessage::PlayerUpdate { object_id, .. }
+        | ServerMessage::MagicDelay { object_id, .. }
+        | ServerMessage::MagicLeveled { object_id, .. }
+        | ServerMessage::ObjectLeveled { object_id, .. }
+        | ServerMessage::ObjectEffect { object_id, .. }
+        | ServerMessage::RemoveBuff { object_id, .. }
+        | ServerMessage::PauseBuff { object_id, .. }
+        | ServerMessage::ObjectColourChanged { object_id, .. }
+        | ServerMessage::ObjectRevived { object_id, .. }
+        | ServerMessage::ObjectHidden { object_id, .. }
+        | ServerMessage::SetConcentration { object_id, .. }
+        | ServerMessage::SetElemental { object_id, .. } => subjects.push(*object_id),
+        ServerMessage::Struck { attacker_id } => subjects.push(*attacker_id),
+        ServerMessage::ObjectStruck { object_id, attacker_id, .. } => {
+            subjects.push(*object_id);
+            subjects.push(*attacker_id);
+        }
+        ServerMessage::ObjectRangeAttack { object_id, target_id, .. } => {
+            subjects.push(*object_id);
+            subjects.push(*target_id);
+        }
+        ServerMessage::ObjectMagic { object_id, target_id, .. } => {
+            subjects.push(*object_id);
+            subjects.push(*target_id);
+        }
+        ServerMessage::ObjectProjectile { source, destination, .. } => {
+            subjects.push(*source);
+            subjects.push(*destination);
+        }
+        ServerMessage::AddBuff(buff) => subjects.push(buff.object_id),
+        _ => return None,
+    }
+    (subjects.len > 0).then_some(subjects)
+}
+
+/// 有坐标的场景法术包（如 ObjectSpell）按坐标做视野裁剪，而不是按对象可见集：
+/// 法术对象 ID 不属于实体可见集合，也不对应玩家/怪物对象表。
+fn event_area(message: &ServerMessage) -> Option<(i32, i32)> {
+    match message {
+        ServerMessage::ObjectSpell { x, y, .. } => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// 解析事件主体当前所在地图与坐标，作为可见集合之外的兜底范围判断。
+/// 怪物被移除后 `ObjectDied` 等包不再能查到坐标，此时仍由 `Session.visible` 命中。
+fn subject_locations(guard: &RuntimeState, subjects: &EventSubjects) -> Vec<(String, i32, i32)> {
+    let mut out = Vec::new();
+    for id in subjects.iter() {
+        if let Some(monster) = guard.world.monsters.get(&id) {
+            out.push((guard.current_map.clone(), monster.x, monster.y));
+            continue;
+        }
+        if let Some(npc) = guard.world.npcs.get(&id) {
+            out.push((guard.current_map.clone(), npc.x, npc.y));
+            continue;
+        }
+        for session in guard.sessions.values() {
+            if session.object_id == id && session.stage == Stage::Game {
+                if let Some(pos) = session_player_pos(guard, session.id) {
+                    out.push(pos);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// 已持有 state 锁时的视野感知广播（供世界 AI / 玩家行为 / 物品 / 技能共用）：
 /// - 实体进入包（怪物/NPC/掉落/其他玩家）：只发给 `±DATA_RANGE` 内的同图玩家，
 ///   并记入该玩家可见集合（对应 C# `MapObject.Add(observer)`）；
 /// - `ObjectRemove`：发给可见集合里包含该 id 的玩家（以及同图玩家）并从集合移除；
-/// - 其它事件包：发给当前地图（`guard.current_map`）的全部在线玩家，客户端忽略未知 id。
+/// - 移动/战斗/状态事件：只发给主体自身、可见集合包含主体、或主体当前坐标
+///   `±DATA_RANGE` 内的同图玩家；
+/// - 场景法术按包内坐标裁剪；聊天/全局提示等没有主体的包才回退为同图广播。
 pub fn broadcast_events(
     guard: &mut RuntimeState,
     messages: Vec<ServerMessage>,
@@ -593,6 +727,48 @@ pub fn broadcast_events(
             }
             continue;
         }
+        if let Some((area_x, area_y)) = event_area(&message) {
+            let payload = message.encode();
+            let targets: Vec<u64> = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
+                .filter_map(|s| {
+                    let (c_map, x, y) = session_player_pos(guard, s.id)?;
+                    (c_map == map && within_data_range(x, y, area_x, area_y)).then_some(s.id)
+                })
+                .collect();
+            for id in targets {
+                if let Some(session) = guard.sessions.get(&id) {
+                    let _ = session.tx.send(payload.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(subjects) = event_subjects(&message) {
+            let locations = subject_locations(guard, &subjects);
+            let payload = message.encode();
+            let targets: Vec<u64> = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
+                .filter_map(|s| {
+                    if subjects.contains(s.object_id) {
+                        return Some(s.id);
+                    }
+                    if subjects.iter().any(|id| s.visible.contains(&id)) {
+                        return Some(s.id);
+                    }
+                    let (c_map, x, y) = session_player_pos(guard, s.id)?;
+                    locations.iter().any(|(s_map, sx, sy)| {
+                        *s_map == c_map && within_data_range(x, y, *sx, *sy)
+                    }).then_some(s.id)
+                })
+                .collect();
+            for id in targets {
+                if let Some(session) = guard.sessions.get(&id) {
+                    let _ = session.tx.send(payload.clone());
+                }
+            }
+            continue;
+        }
+        // 聊天、声音、无主体的全局提示等保留同图广播。
         let payload = message.encode();
         let ids: Vec<u64> = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
@@ -700,6 +876,121 @@ pub fn sync_player_visibility(guard: &mut RuntimeState, session_id: u64) {
         let _ = session.tx.send(ServerMessage::ObjectRemove { object_id }.encode());
     }
     session.visible = desired;
+}
+
+fn visibility_bucket(x: i32, y: i32) -> (i32, i32) {
+    (x.div_euclid(DATA_RANGE), y.div_euclid(DATA_RANGE))
+}
+
+/// 一次 tick 内为同图多个玩家同步可见性：先把实体按 `DATA_RANGE` 大小的空间桶
+/// 建索引，每个玩家只查自己 ±DATA_RANGE 覆盖的最多 3×3 个桶，避免每个玩家都
+/// 遍历全图 1900+ 怪物。同步结果与逐个调用 `sync_player_visibility` 等价。
+pub fn sync_map_player_visibility(guard: &mut RuntimeState, session_ids: &[u64]) {
+    if session_ids.is_empty() || !guard.world.built {
+        return;
+    }
+    let map = guard.current_map.clone();
+    let mut monster_buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for (&id, monster) in &guard.world.monsters {
+        monster_buckets.entry(visibility_bucket(monster.x, monster.y)).or_default().push(id);
+    }
+    let mut npc_buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for (&id, npc) in &guard.world.npcs {
+        npc_buckets.entry(visibility_bucket(npc.x, npc.y)).or_default().push(id);
+    }
+    let mut ground_buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for (&id, item) in &guard.world.ground_items {
+        ground_buckets.entry(visibility_bucket(item.x, item.y)).or_default().push(id);
+    }
+    let other_ids: Vec<u64> = guard.sessions.values()
+        .filter(|s| s.stage == Stage::Game && s.world_ready)
+        .map(|s| s.id)
+        .collect();
+
+    for &session_id in session_ids {
+        let Some((s_map, px, py)) = session_player_pos(guard, session_id) else { continue };
+        if s_map != map {
+            continue;
+        }
+        let Some(own_id) = guard.sessions.get(&session_id).map(|s| s.object_id) else { continue };
+        let already: HashSet<u32> = guard.sessions.get(&session_id)
+            .map(|s| s.visible.clone()).unwrap_or_default();
+        let mut desired: HashSet<u32> = HashSet::new();
+        let mut adds: Vec<ServerMessage> = Vec::new();
+        let (bx0, by0) = visibility_bucket(px - DATA_RANGE, py - DATA_RANGE);
+        let (bx1, by1) = visibility_bucket(px + DATA_RANGE, py + DATA_RANGE);
+
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                if let Some(ids) = monster_buckets.get(&(bx, by)) {
+                    for id in ids {
+                        let Some(m) = guard.world.monsters.get(id) else { continue };
+                        if !within_data_range(m.x, m.y, px, py) {
+                            continue;
+                        }
+                        desired.insert(m.object_id);
+                        if !already.contains(&m.object_id) {
+                            adds.push(monster_packet(m));
+                        }
+                    }
+                }
+                if let Some(ids) = npc_buckets.get(&(bx, by)) {
+                    for id in ids {
+                        let Some(n) = guard.world.npcs.get(id) else { continue };
+                        if !within_data_range(n.x, n.y, px, py) {
+                            continue;
+                        }
+                        desired.insert(n.object_id);
+                        if !already.contains(&n.object_id) {
+                            adds.push(npc_packet(n));
+                        }
+                    }
+                }
+                if let Some(ids) = ground_buckets.get(&(bx, by)) {
+                    for id in ids {
+                        let Some(item) = guard.world.ground_items.get(id) else { continue };
+                        if !within_data_range(item.x, item.y, px, py) {
+                            continue;
+                        }
+                        desired.insert(item.object_id);
+                        if !already.contains(&item.object_id) {
+                            adds.push(ground_item_packet(item));
+                        }
+                    }
+                }
+            }
+        }
+        for &sid in &other_ids {
+            if sid == session_id {
+                continue;
+            }
+            let Some(oid) = guard.sessions.get(&sid).map(|s| s.object_id) else { continue };
+            let Some((omap, ox, oy)) = session_player_pos(guard, sid) else { continue };
+            if omap != map || !within_data_range(ox, oy, px, py) {
+                continue;
+            }
+            desired.insert(oid);
+            if !already.contains(&oid) {
+                if let Some(packet) = crate::net::session_player_packet(guard, sid) {
+                    adds.push(ServerMessage::ObjectPlayer(packet));
+                }
+            }
+        }
+
+        let removes: Vec<u32> = already.iter()
+            .filter(|id| **id != own_id && !desired.contains(id))
+            .copied()
+            .collect();
+        desired.remove(&own_id);
+        let Some(session) = guard.sessions.get_mut(&session_id) else { continue };
+        for message in adds {
+            let _ = session.tx.send(message.encode());
+        }
+        for object_id in removes {
+            let _ = session.tx.send(ServerMessage::ObjectRemove { object_id }.encode());
+        }
+        session.visible = desired;
+    }
 }
 
 /// 玩家移动/进图/传送后，增量刷新同图其他玩家对他的可见性：
@@ -940,9 +1231,11 @@ pub fn player_attack(
         if let Some(target_id) = target {
             let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
                  monster_y, monster_level, monster_rarity, dead) = {
-                let (monster_level, defence) = {
+                let (monster_level, defence, armour_rate, damage_rate) = {
                     let monster = guard.world.monsters.get(&target_id).unwrap();
-                    (monster.level, monster.min_ac.max(0).min(30))
+                    (monster.level, monster.min_ac.max(0).min(30),
+                     crate::magic::monster_armour_rate(&monster.poisons),
+                     crate::magic::monster_damage_rate(&monster.poisons))
                 };
                 let (min_dc, max_dc) = attack_range;
                 let hit = if max_dc > min_dc && max_dc < 500 {
@@ -950,8 +1243,10 @@ pub fn player_attack(
                 } else {
                     min_dc.max(1)
                 };
+                let defence = (defence as f32 * armour_rate) as i32;
                 let mut damage = (hit + 2 + level as i32 * 2
                     + guard.rand_between(0, 3) - defence).max(1);
+                damage = (damage as f32 * damage_rate) as i32;
                 if effects.crit > 0 && guard.rand() as i32 % 100 < effects.crit {
                     damage *= 2;
                 }
@@ -1158,11 +1453,13 @@ pub fn player_range_attack(
              d.luck, d.crit, d.attack_speed_ms)
         };
 
-        let (mx, my, monster_dir, defence, monster_level, monster_rarity) = {
+        let (mx, my, monster_dir, defence, monster_level, monster_rarity, armour_rate, damage_rate) = {
             let Some(monster) = guard.world.monsters.get(&target_id) else { return };
             if is_invulnerable_guard_ai(monster.ai) { return; }
             (monster.x, monster.y, monster.direction,
-             monster.min_ac.max(0).min(30), monster.level, monster.rarity)
+             monster.min_ac.max(0).min(30), monster.level, monster.rarity,
+             crate::magic::monster_armour_rate(&monster.poisons),
+             crate::magic::monster_damage_rate(&monster.poisons))
         };
         let distance = (mx - px).abs().max((my - py).abs());
         if distance > MAX_ATTACK_RANGE { return; }
@@ -1182,7 +1479,9 @@ pub fn player_range_attack(
         let hit = if max_dc > min_dc && max_dc < 500 {
             guard.rand_between(min_dc, max_dc)
         } else { min_dc.max(1) };
+        let defence = (defence as f32 * armour_rate) as i32;
         let mut damage = (hit + 2 + level as i32 * 2 + guard.rand_between(0, 3) - defence).max(1);
+        damage = (damage as f32 * damage_rate) as i32;
         if crit > 0 && guard.rand() as i32 % 100 < crit { damage *= 2; }
         let _ = luck;
         let (monster_hp, dead, monster_name, exp_gain) = {
@@ -1278,11 +1577,8 @@ pub fn tick(state: &SharedState) -> Vec<String> {
             .filter(|s| s.stage == Stage::Game)
             .count() as i32;
         guard.respawn_tick.process(now, player_count);
-        for account in guard.accounts.values_mut() {
-            for character in &mut account.characters {
-                character.buffs.retain(|buff| buff.until > now);
-            }
-        }
+        // 临时 Buff 的计时/到期由 `magic::process_buffs`（C# `HumanObject.ProcessBuffs`）在
+        // 各活动地图 tick 中处理，这里不再按 `Instant` 截断。
     }
     let maps = {
         let guard = state.lock().unwrap();
@@ -1325,39 +1621,24 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             })
             .collect();
 
+        // 隐身玩家不进入怪物索敌目标（C# `HideFromTargets`）。
+        let hidden_players: HashSet<u64> = guard.sessions.values()
+            .filter(|s| s.stage == Stage::Game && s.world_ready)
+            .filter(|s| guard.character_map(s.id).as_deref() == Some(current_map.as_str()))
+            .filter(|s| {
+                s.account.as_ref()
+                    .and_then(|a| guard.accounts.get(a))
+                    .and_then(|a| a.characters.iter().find(|c| Some(c.index) == s.char_index))
+                    .map(|c| c.hidden).unwrap_or(false)
+            })
+            .map(|s| s.id)
+            .collect();
+
         // 刷怪点到点补刷（先于怪物 AI；新刷出的怪带 2 秒出生保护）。
         process_respawns(&mut guard, &grid, now, &players, &mut broadcast, &mut logs);
 
-        // 中毒跳伤：每 tick 结算一次，层数耗尽后移除 Buff。
-        let poisoned: Vec<u32> = guard.world.monsters.iter()
-            .filter(|(_, m)| m.poison_ticks > 0 && !is_invulnerable_guard_ai(m.ai))
-            .map(|(id, _)| *id).collect();
-        for id in poisoned {
-            let (damage, name, level, x, y, direction, rarity, dead) = {
-                let Some(monster) = guard.world.monsters.get_mut(&id) else { continue };
-                monster.poison_ticks -= 1;
-                if monster.poison_ticks == 0 {
-                    monster.buffs.retain(|b| *b != 1);
-                }
-                if monster.hp <= 0 { continue; }
-                monster.hp -= monster.poison_damage;
-                let dead = monster.hp <= 0;
-                (monster.poison_damage.max(1), monster.name.clone(), monster.level,
-                 monster.x, monster.y, monster.direction, monster.rarity, dead)
-            };
-            broadcast.push(ServerMessage::DamageIndicator {
-                damage, kind: 2, object_id: id,
-            });
-            if dead {
-                remove_monster(&mut guard, id);
-                broadcast.push(ServerMessage::ObjectDied {
-                    object_id: id, x, y, direction, kind: 2,
-                });
-                broadcast.push(ServerMessage::ObjectRemove { object_id: id });
-                crate::items::roll_drops(&mut guard, &name, x, y, 0, level, rarity, &mut broadcast);
-                logs.push(format!("[战斗] {name} 中毒身亡"));
-            }
-        }
+        // 中毒/减速/冰冻等状态由 `magic::process_world_tick` 的 `process_poisons` 按
+        // `PoisonList` 逐跳结算（C# `HumanObject.ProcessPoison` / `MonsterObject.ProcessPoison`）。
 
         // 召唤兽 AI：优先攻击身边怪物，没有目标时跟随主人。
         let pet_ids: Vec<u32> = guard.world.monsters.iter()
@@ -1366,6 +1647,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
         for id in pet_ids {
             let snapshot = {
                 let Some(pet) = guard.world.monsters.get(&id) else { continue };
+                if crate::magic::monster_incapacitated(pet, guard.time_ms) { continue; }
                 (pet.x, pet.y, pet.direction, pet.owner_session,
                  pet.min_dc, pet.max_dc, pet.last_attack)
             };
@@ -1463,6 +1745,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             let snapshot = {
                 let Some(m) = guard.world.monsters.get(&id) else { continue };
                 if m.is_pet || now < m.wake_at { continue; }
+                if crate::magic::monster_incapacitated(m, guard.time_ms) { continue; }
                 (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
                  m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
                  m.last_move, m.attack_speed_ms, m.move_speed_ms,
@@ -1473,7 +1756,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                  has_route, roam_at) = snapshot;
 
             let target = players.iter()
-                .filter(|(_, _, px, py, pk)| (mx - *px).abs().max((my - *py).abs()) <= view
+                .filter(|(sid, _, px, py, pk)| !hidden_players.contains(sid)
+                    && (mx - *px).abs().max((my - *py).abs()) <= view
                     && monster_can_target_player(
                         ai, *pk, crate::pk::in_safe_zone(&guard, &current_map, *px, *py)))
                 .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
@@ -1542,7 +1826,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 if let Some(monster) = guard.world.monsters.get_mut(&id) {
                     monster.last_attack = Some(now);
                 }
-                let damage = monster_attack_damage(min_dc, max_dc, monster_level, ai, roll);
+                let damage = ((monster_attack_damage(min_dc, max_dc, monster_level, ai, roll) as f32)
+                    * crate::magic::session_damage_rate(&guard, session_id)) as i32;
                 if matches!(ai, 57 | 113) {
                     // C# TownArcher/ArcherGuard 用远程动画，不播放近战挥刀。
                     broadcast.push(ServerMessage::ObjectRangeAttack {
@@ -1565,6 +1850,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                     let Some(session) = guard.sessions.get(&session_id) else { continue };
                     (session.account.clone(), session.char_index)
                 };
+                // C# `HumanObject.Attacked`：EnergyShield 概率回血（在扣血前结算）。
+                crate::magic::apply_energy_shield_heal(&mut guard, session_id);
                 let mut died = false;
                 if let Some(character) = account.as_ref()
                     .and_then(|name| guard.accounts.get_mut(name))
@@ -1614,9 +1901,9 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
             .map(|s| s.id)
             .collect();
-        for sid in map_sessions {
-            sync_player_visibility(&mut guard, sid);
-        }
+        // 一次 tick 只建一份空间桶索引，供同图全部玩家查询邻近实体：
+        // 把原来的 O(玩家数 × 全图怪物数) 降为 O(怪物数 + 玩家数 × 附近实体数)。
+        sync_map_player_visibility(&mut guard, &map_sessions);
     }
 
     for (id, message) in direct {
@@ -2239,5 +2526,148 @@ mod tests {
         assert!(guard.active_maps().is_empty());
         assert_eq!(guard.respawn_tick.current_tick_counter, before + 1,
             "超过基准间隔后应推进一次波次");
+    }
+
+    #[test]
+    fn broadcast_scopes_entity_events_to_visible_or_nearby_and_keeps_chat_global() {
+        use crate::state::{Account, Character, Session, SessionOutbox};
+        use std::sync::mpsc;
+
+        let accounts = PathBuf::from(format!(
+            "target/rustcrystal-broadcast-scope-{}.txt", std::process::id()
+        ));
+        let _ = std::fs::remove_file(&accounts);
+        let mut guard = RuntimeState::new(Path::new("target"), accounts, false);
+        guard.current_map = "0".into();
+        let mut receivers = Vec::new();
+        for (sid, name, x, y, object_id) in [
+            (1u64, "near", 100, 100, 1001u32),
+            (2, "subject", 110, 100, 1002),
+            (3, "far", 300, 300, 1003),
+        ] {
+            let character = Character {
+                index: sid as i32,
+                name: name.into(),
+                map: "0".into(),
+                x, y,
+                ..Default::default()
+            };
+            guard.accounts.insert(name.into(), Account {
+                password_hash: 0,
+                characters: vec![character],
+                friends: Vec::new(),
+                mails: Vec::new(),
+            });
+            let (tx, rx) = mpsc::sync_channel(64);
+            guard.sessions.insert(sid, Session {
+                id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+                account: Some(name.into()), char_index: Some(sid as i32), object_id,
+                npc_object_id: None, npc_page: String::new(), allow_group: true,
+                group_invite: None, marriage_invite: None, divorce_invite: None,
+                mentor_invite: None, world_map_setup_sent: false, next_teleport_at: None,
+                next_attack_at: None, visible: HashSet::new(), world_ready: true,
+                allow_trade: true, trade_invite: None, trade_partner: None,
+                trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
+                next_trade_at: None, unlock_curse: false, tx: SessionOutbox::for_test(tx),
+            });
+            receivers.push(rx);
+        }
+
+        // 主体是 110,100 的玩家(对象 1002)：附近玩家与主体自己收到；300,300 的远处玩家收不到。
+        broadcast_events(&mut guard, vec![ServerMessage::ObjectWalk {
+            object_id: 1002, x: 111, y: 100, direction: 2,
+        }], None);
+        let near_count = receivers[0].try_iter().count();
+        let subject_count = receivers[1].try_iter().count();
+        let far_count = receivers[2].try_iter().count();
+        assert!(near_count > 0, "主体视野内的附近玩家应收到移动事件");
+        assert!(subject_count > 0, "主体自己应收到自己的移动事件");
+        assert_eq!(far_count, 0, "远处玩家不应收到同图无关主体的移动事件");
+
+        // 已移除、查不到坐标的主体仍按可见集合路由。
+        guard.sessions.get_mut(&1).unwrap().visible.insert(999);
+        broadcast_events(&mut guard, vec![ServerMessage::ObjectDied {
+            object_id: 999, x: 105, y: 100, direction: 0, kind: 0,
+        }], None);
+        assert!(receivers[0].try_iter().count() > 0, "可见集合命中的主体移除事件应送达");
+        assert_eq!(receivers[1].try_iter().count(), 0, "未见过主体 999 的会话不应收到其死亡事件");
+        assert_eq!(receivers[2].try_iter().count(), 0, "远处玩家不应收到主体 999 的事件");
+
+        // 没有主体的聊天仍按同图广播给包括远处玩家在内的所有会话。
+        broadcast_events(&mut guard, vec![ServerMessage::Chat {
+            message: "同图消息".into(), chat_type: 0,
+        }], None);
+        for (index, rx) in receivers.iter().enumerate() {
+            assert!(rx.try_iter().count() > 0, "同图 Chat 应送达会话 {index}");
+        }
+    }
+
+    #[test]
+    fn spatial_visibility_sync_matches_full_scan_for_all_players() {
+        use crate::state::{Account, Character, Session, SessionOutbox};
+        use std::sync::mpsc;
+
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        guard.current_map = "0".into();
+        let start = map.start.unwrap();
+        let sids = [101u64, 102, 103];
+        let mut receivers = Vec::new();
+        for (slot, &sid) in sids.iter().enumerate() {
+            let name = format!("spatial_{slot}");
+            let offset = [(0, 0), (10, 0), (300, 300)][slot];
+            let character = Character {
+                index: slot as i32 + 1,
+                name: name.clone(),
+                map: "0".into(),
+                x: start.0 + offset.0,
+                y: start.1 + offset.1,
+                ..Default::default()
+            };
+            guard.accounts.insert(name.clone(), Account {
+                password_hash: 0,
+                characters: vec![character],
+                friends: Vec::new(),
+                mails: Vec::new(),
+            });
+            let (tx, rx) = mpsc::sync_channel(8192);
+            guard.sessions.insert(sid, Session {
+                id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+                account: Some(name), char_index: Some(slot as i32 + 1),
+                object_id: 2000 + slot as u32, npc_object_id: None, npc_page: String::new(),
+                allow_group: true, group_invite: None, marriage_invite: None,
+                divorce_invite: None, mentor_invite: None, world_map_setup_sent: false,
+                next_teleport_at: None, next_attack_at: None, visible: HashSet::new(),
+                world_ready: true, allow_trade: true, trade_invite: None, trade_partner: None,
+                trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
+                next_trade_at: None, unlock_curse: false, tx: SessionOutbox::for_test(tx),
+            });
+            receivers.push(rx);
+        }
+
+        // 基准：逐个玩家全图扫描。
+        for &sid in &sids {
+            sync_player_visibility(&mut guard, sid);
+        }
+        let expected: Vec<HashSet<u32>> = sids.iter()
+            .map(|sid| guard.sessions.get(sid).unwrap().visible.clone())
+            .collect();
+        // 清空可见集合与待读包，改用一次建桶的空间索引同步。
+        for &sid in &sids {
+            guard.sessions.get_mut(&sid).unwrap().visible.clear();
+        }
+        for rx in &receivers {
+            let _ = rx.try_iter().count();
+        }
+        sync_map_player_visibility(&mut guard, &sids);
+
+        for (slot, &sid) in sids.iter().enumerate() {
+            assert_eq!(
+                guard.sessions.get(&sid).unwrap().visible, expected[slot],
+                "玩家 {slot} 的空间桶视野结果应与全量扫描完全一致"
+            );
+        }
     }
 }

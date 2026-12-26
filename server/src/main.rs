@@ -5,6 +5,7 @@ mod magic;
 mod mapinfo;
 mod net;
 mod npc;
+mod persistence;
 mod pk;
 mod rarity;
 mod social;

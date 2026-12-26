@@ -1,0 +1,42 @@
+[package]
+name = "rustcrystal-tools"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tools-hub"
+path = "src/bin/tools_hub.rs"
+
+[[bin]]
+name = "library-editor"
+path = "src/bin/library_editor.rs"
+
+[[bin]]
+name = "library-viewer"
+path = "src/bin/library_viewer.rs"
+
+[[bin]]
+name = "patcher-admin"
+path = "src/bin/patcher_admin.rs"
+
+[dependencies]
+rustcrystal-common = { path = "../common" }
+eframe = "=0.31.1"
+egui = "=0.31.1"
+egui_extras = "=0.31.1"
+flate2 = "=1.1.11"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "=0.10.9"
+ed25519-dalek = "=2.2.0"
+url = "2"
+ureq = "2.12"
+russh = { version = "0.54", default-features = false, features = ["ring"] }
+russh-sftp = "2"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }

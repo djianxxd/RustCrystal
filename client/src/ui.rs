@@ -1297,7 +1297,7 @@ impl App {
         let (bx, by) = (W - 170, 0); // 854, 0
         self.draw_image(canvas, "Prguse2", 20, bx, by, false);
         self.draw_ui_button(canvas, "Prguse2", 7, 8, 9, bx, by, 16, 15);
-        let buffs: Vec<String> = self.game.buffs.iter().map(|(label, _)| label.clone()).collect();
+        let buffs: Vec<String> = self.game.buffs.iter().map(|(_, label, _)| label.clone()).collect();
         if !buffs.is_empty() {
             let count = buffs.len().to_string();
             self.draw_centered(canvas, &count, bx + 12, by + 8, 32, 18, 12, Color::RGB(255, 255, 0));

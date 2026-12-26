@@ -614,11 +614,84 @@ pub fn town_revive(state: &SharedState, logs: &SharedLog, maps: std::sync::Arc<V
     push_log(logs, format!("[复活] 玩家在 {target_map}({tx},{ty}) 复活"));
 }
 
+/// `C.AcceptReincarnation`（`MirConnection.cs:2519-2533`）：等待复生的玩家若其
+/// `ReincarnationHost` 的 `ReincarnationReady` 为真，则以 `Stats[HP] / 2` 原地复活
+/// 并清空 `ReincarnationHost`；否则提示复活失败。
+pub fn accept_reincarnation(
+    state: &SharedState,
+    logs: &SharedLog,
+    maps: std::sync::Arc<Vec<MapInfoEntry>>,
+    session_id: u64,
+) {
+    let (map, x, y) = {
+        let mut guard = state.lock().unwrap();
+        if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Game) {
+            return;
+        }
+        let host_ready = character_of(&guard, session_id)
+            .and_then(|c| c.reincarnation_host)
+            .and_then(|host_sid| character_of(&guard, host_sid))
+            .map(|host| host.reincarnation_ready)
+            .unwrap_or(false);
+        if !host_ready {
+            send_now(&mut guard, session_id, ServerMessage::Chat {
+                message: "复活失败".to_string(),
+                chat_type: 1,
+            });
+            return;
+        }
+        let max_hp = character_of(&guard, session_id)
+            .map(|c| guard.derived_stats(c).max_hp)
+            .unwrap_or(1);
+        let Some(character) = character_of_mut(&mut guard, session_id) else { return };
+        if !character.dead {
+            // C# `HumanObject.Revive`：`if (!Dead) return;`（仍清空 Host）。
+            character.reincarnation_host = None;
+            return;
+        }
+        character.dead = false;
+        character.hp = (max_hp / 2).max(1);
+        character.last_hitter = 0;
+        character.reincarnation_host = None;
+        (character.map.clone(), character.x, character.y)
+    };
+    // C# `Revive` 会移除并重新加入对象并下发 `MapChanged`，这里复用传送流程原地刷新。
+    if !crate::net::teleport_player(state, logs, maps, session_id, &map, x, y) {
+        return;
+    }
+    let mut guard = state.lock().unwrap();
+    let (hp, mp) = character_of(&guard, session_id).map(|c| (c.hp, c.mp)).unwrap_or((0, 0));
+    let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+    send_now(&mut guard, session_id, ServerMessage::Revived);
+    crate::world::broadcast_locked(&mut guard, vec![ServerMessage::ObjectRevived {
+        object_id, effect: true,
+    }], Some(session_id));
+    send_now(&mut guard, session_id, ServerMessage::HealthChanged { hp, mp });
+    push_log(logs, format!("[复活] 玩家 #{session_id} 被复生（HP {hp}）"));
+}
+
+/// `C.CancelReincarnation`（`MirConnection.cs:2533-2539`）：把 `ReincarnationExpireTime`
+/// 置为当前时间，下一帧 `Process` 清理复生状态并提示失败。
+pub fn cancel_reincarnation(state: &SharedState, session_id: u64) {
+    let mut guard = state.lock().unwrap();
+    if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Game) {
+        return;
+    }
+    let now = guard.time_ms;
+    if let Some(character) = character_of_mut(&mut guard, session_id) {
+        character.reincarnation_expire_time_ms = now;
+    }
+}
+
 /// 供 `world.rs` 玩家攻击玩家时复用：C# `GetAttackPower` + `GetArmour(ACAgility)` 命中判定。
 /// 返回 `Some(伤害)` 或 `None`（未命中）。
 pub fn player_melee_damage(guard: &mut RuntimeState, attacker_sid: u64, victim_sid: u64) -> Option<i32> {
     let a_stats = character_of(guard, attacker_sid).map(|c| guard.derived_stats(c))?;
     let v_stats = character_of(guard, victim_sid).map(|c| guard.derived_stats(c))?;
+    let (v_armour_rate, v_damage_rate) = character_of(guard, victim_sid)
+        .map(|c| (crate::magic::player_armour_rate(&c.poisons),
+                  crate::magic::player_damage_rate(&c.poisons)))
+        .unwrap_or((1.0, 1.0));
     // C# MapObject.GetArmour(DefenceType.ACAgility)：Random.Next(Agility + 1) > Accuracy → Miss
     let dodge = (guard.rand() as i32 % (v_stats.agility.max(0) + 1)) > a_stats.accuracy;
     if dodge {
@@ -636,6 +709,9 @@ pub fn player_melee_damage(guard: &mut RuntimeState, attacker_sid: u64, victim_s
     } else {
         guard.rand_between(v_stats.min_ac, v_stats.max_ac)
     };
+    // 红毒降低受害者护甲、麻痹提高受害者受到的伤害（C# `Attacked` 的 ArmourRate/DamageRate）。
+    let armour = (armour as f32 * v_armour_rate) as i32;
+    let damage_base = (damage_base as f32 * v_damage_rate) as i32;
     // C# HumanObject.Attacked：先算暴击加成（基于传入伤害），再与护甲比较，
     // armour >= damage 时广播 Miss 且 return 0（不扣血）。
     let mut damage = damage_base;
@@ -693,6 +769,17 @@ mod tests {
             mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
             heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
             attack_time_ms: 0,
+            operate_time_ms: 0,
+            enter_seq: 0,
+        
+            poisons: Vec::new(),
+            hidden: false,
+            rev_time_ms: 0,
+            reincarnation_host: None,
+            reincarnation_ready: false,
+            active_reincarnation: false,
+            reincarnation_target: None,
+            reincarnation_expire_time_ms: 0,
         };
         assert_eq!(name_colour(&state, &c), name_colour::WHITE);
         c.pk_points = 100;
@@ -742,6 +829,17 @@ mod tests {
                 mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
                 heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
                 attack_time_ms: 0,
+                operate_time_ms: 0,
+                enter_seq: 0,
+            
+                poisons: Vec::new(),
+                hidden: false,
+                rev_time_ms: 0,
+                reincarnation_host: None,
+                reincarnation_ready: false,
+                active_reincarnation: false,
+                reincarnation_target: None,
+                reincarnation_expire_time_ms: 0,
             }],
             friends: vec![], mails: vec![],
         });
@@ -754,7 +852,7 @@ mod tests {
             visible: std::collections::HashSet::new(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
-            tx: std::sync::mpsc::channel().0,
+            tx: crate::state::SessionOutbox::for_test(std::sync::mpsc::sync_channel(256).0),
         });
         let mut direct = Vec::new();
         let mut broadcast = Vec::new();
@@ -789,6 +887,17 @@ mod tests {
             mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
             heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
             attack_time_ms: 0,
+            operate_time_ms: 0,
+            enter_seq: 0,
+        
+            poisons: Vec::new(),
+            hidden: false,
+            rev_time_ms: 0,
+            reincarnation_host: None,
+            reincarnation_ready: false,
+            active_reincarnation: false,
+            reincarnation_target: None,
+            reincarnation_expire_time_ms: 0,
         };
         state.accounts.insert("a".into(), crate::state::Account {
             password_hash: 0, characters: vec![mk(1, "甲", attack_mode::ALL, false)],
@@ -798,8 +907,8 @@ mod tests {
             password_hash: 0, characters: vec![mk(1, "乙", attack_mode::PEACE, false)],
             friends: vec![], mails: vec![],
         });
-        let (tx1, _) = std::sync::mpsc::channel();
-        let (tx2, _) = std::sync::mpsc::channel();
+        let (tx1, _) = std::sync::mpsc::sync_channel(256);
+        let (tx2, _) = std::sync::mpsc::sync_channel(256);
         state.sessions.insert(10, crate::state::Session {
             id: 10, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
             account: Some("a".into()), char_index: Some(1), object_id: 100,
@@ -809,7 +918,7 @@ mod tests {
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
-            tx: tx1,
+            tx: crate::state::SessionOutbox::for_test(tx1),
         });
         state.sessions.insert(20, crate::state::Session {
             id: 20, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
@@ -820,7 +929,7 @@ mod tests {
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
-            tx: tx2,
+            tx: crate::state::SessionOutbox::for_test(tx2),
         });
         assert!(is_attack_target(&state, 10, 20), "All 模式可攻击野外玩家");
         assert!(!is_attack_target(&state, 20, 10), "Peace 模式不可攻击玩家");

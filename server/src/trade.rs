@@ -10,7 +10,7 @@ use crate::items::{item_view, stats_message};
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
     bag_add_item, bag_first_free, bag_free_slots, bag_take, Character, CharacterItem, MailRecord,
-    RuntimeState, Stage, BELT_SIZE, TRADE_SLOTS,
+    Bag, RuntimeState, Stage, BELT_SIZE, TRADE_SLOTS,
 };
 use rustcrystal_common::data::bind_mode;
 use rustcrystal_common::protocol::{ServerMessage, UserItemView};
@@ -166,6 +166,36 @@ pub(crate) fn notify_partner_items(guard: &RuntimeState, session_id: u64) {
     if let Some((partner, message)) = partner_items_message(guard, session_id) {
         send(guard, partner, message);
     }
+}
+
+/// 读取某一方交易栏的当前报价，不修改交易状态。确认交易前先据此在背包副本上试放，
+/// 只有双方都能完整接收时才清空交易栏并提交，避免物品被取出后放不进去而丢失。
+fn offer_snapshot(guard: &RuntimeState, session_id: u64) -> (Vec<Option<CharacterItem>>, u32) {
+    let Some(session) = guard.sessions.get(&session_id) else {
+        return (vec![None; TRADE_SLOTS], 0);
+    };
+    let mut items = session.trade_items.clone();
+    items.resize(TRADE_SLOTS, None);
+    (items, session.trade_gold)
+}
+
+/// 在背包副本上完整模拟接收一批物品；任何一种物品放不下都返回 None。
+/// 使用真实模板的 kind/effect/stack_size，快捷栏限制与堆叠合并都由 `bag_add_item` 决定。
+fn receive_offer(
+    guard: &RuntimeState,
+    inventory: &Bag,
+    offered: &[Option<CharacterItem>],
+) -> Option<Bag> {
+    let mut result = inventory.clone();
+    for item in offered.iter().flatten() {
+        let (kind, effect, stack_size) = guard.entities.items.get(&item.item_index)
+            .map(|info| (info.kind, info.effect, info.stack_size.max(1)))
+            .unwrap_or((0, 0, 1));
+        if !bag_add_item(&mut result, item.clone(), kind, effect, stack_size) {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 /// 构造同步给交易伙伴的 `S.TradeItem`（可在持锁状态下调用，不含二次加锁）。
@@ -549,46 +579,8 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
         return;
     }
 
-    // 双方都锁定：检查对方能否收下自己的物品与金币（同 C# CanGainItems / CanGainGold）。
-    let count_items = |guard: &RuntimeState, sid: u64| -> usize {
-        guard.sessions.get(&sid)
-            .map(|s| s.trade_items.iter().filter(|slot| slot.is_some()).count())
-            .unwrap_or(0)
-    };
-    let my_items_count = count_items(&guard, session_id);
-    let other_items_count = count_items(&guard, partner);
-    let my_offer_gold = guard.sessions.get(&session_id).map(|s| s.trade_gold).unwrap_or(0);
-    let other_offer_gold = guard.sessions.get(&partner).map(|s| s.trade_gold).unwrap_or(0);
-    let my_free = character(&guard, session_id).map(|c| bag_free_slots(&c.inventory)).unwrap_or(0);
-    let other_free = character(&guard, partner).map(|c| bag_free_slots(&c.inventory)).unwrap_or(0);
-    let my_gold = character(&guard, session_id).map(|c| c.gold).unwrap_or(u32::MAX);
-    let other_gold = character(&guard, partner).map(|c| c.gold).unwrap_or(u32::MAX);
-    if other_items_count > my_free {
-        chat(&guard, session_id, "对方的物品过多，你的背包无法全部接受");
-        chat(&guard, partner, "你的背包无法接受对方的全部物品");
-        unlock_trade_cancel(&mut guard, session_id, partner);
-        return;
-    }
-    if my_items_count > other_free {
-        chat(&guard, partner, "对方的物品过多，你的背包无法全部接受");
-        chat(&guard, session_id, "你的背包无法接受对方的全部物品");
-        unlock_trade_cancel(&mut guard, session_id, partner);
-        return;
-    }
-    if my_offer_gold > 0 && other_gold.checked_add(my_offer_gold).is_none() {
-        chat(&guard, partner, "对方无法接受更多金币");
-        chat(&guard, session_id, "对方无法接受你的金币");
-        unlock_trade_cancel(&mut guard, session_id, partner);
-        return;
-    }
-    if other_offer_gold > 0 && my_gold.checked_add(other_offer_gold).is_none() {
-        chat(&guard, session_id, "对方无法接受更多金币");
-        chat(&guard, partner, "对方无法接受你的金币");
-        unlock_trade_cancel(&mut guard, session_id, partner);
-        return;
-    }
-
-    // 交换物品与金币。
+    // 双方都锁定：先在背包副本上真实模拟接收，全部成功才提交；不再用“空格数”估算
+    // （快捷栏并非所有物品都能用，且可堆叠物品可能直接并入已有堆叠）。
     let Some((me_account, me_index)) = character_key(&guard, session_id) else {
         cancel_pair(&mut guard, session_id);
         return;
@@ -597,42 +589,78 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
         cancel_pair(&mut guard, session_id);
         return;
     };
-    let (my_items, my_gold_offer) = take_offer(&mut guard, session_id);
-    let (other_items, other_gold_offer) = take_offer(&mut guard, partner);
+    if (me_account.as_str(), me_index) == (other_account.as_str(), other_index) {
+        // 重复登录的同一角色不能与自己交易，否则两个快照会互相覆盖背包。
+        chat(&guard, session_id, "不能与自己交易");
+        cancel_pair(&mut guard, session_id);
+        return;
+    }
+    let (my_items, my_gold_offer) = offer_snapshot(&guard, session_id);
+    let (other_items, other_gold_offer) = offer_snapshot(&guard, partner);
+    let Some(my_character) = character(&guard, session_id) else {
+        cancel_pair(&mut guard, session_id);
+        return;
+    };
+    let Some(other_character) = character(&guard, partner) else {
+        cancel_pair(&mut guard, session_id);
+        return;
+    };
+    let Some(my_new_bag) = receive_offer(&guard, &my_character.inventory, &other_items) else {
+        chat(&guard, session_id, "你的背包无法接受对方的全部物品");
+        chat(&guard, partner, "对方的背包无法接受你的全部物品");
+        unlock_trade_cancel(&mut guard, session_id, partner);
+        return;
+    };
+    let Some(other_new_bag) = receive_offer(&guard, &other_character.inventory, &my_items) else {
+        chat(&guard, partner, "你的背包无法接受对方的全部物品");
+        chat(&guard, session_id, "对方的背包无法接受你的全部物品");
+        unlock_trade_cancel(&mut guard, session_id, partner);
+        return;
+    };
+    let Some(my_gold_after) = my_character.gold.checked_add(other_gold_offer) else {
+        chat(&guard, session_id, "你无法接受更多金币");
+        chat(&guard, partner, "对方无法接受你的金币");
+        unlock_trade_cancel(&mut guard, session_id, partner);
+        return;
+    };
+    let Some(other_gold_after) = other_character.gold.checked_add(my_gold_offer) else {
+        chat(&guard, partner, "你无法接受更多金币");
+        chat(&guard, session_id, "对方无法接受你的金币");
+        unlock_trade_cancel(&mut guard, session_id, partner);
+        return;
+    };
+
+    // 交换物品与金币。以上校验全部通过后此刻只做不会失败的内存写回。
     let views_for_me: Vec<UserItemView> = other_items.iter().flatten()
         .map(|item| item_view(&guard, item)).collect();
     let views_for_other: Vec<UserItemView> = my_items.iter().flatten()
         .map(|item| item_view(&guard, item)).collect();
-    let my_gold_after = {
-        let Some(c) = guard.accounts.get_mut(&me_account)
-            .and_then(|a| a.characters.iter_mut().find(|c| c.index == me_index))
-        else { return };
-        for item in other_items.iter().flatten() {
-            bag_add_item(&mut c.inventory, item.clone(), 0, 0, 1);
-        }
-        c.gold = c.gold.saturating_add(other_gold_offer);
-        c.gold
-    };
-    let other_gold_after = {
-        let Some(c) = guard.accounts.get_mut(&other_account)
-            .and_then(|a| a.characters.iter_mut().find(|c| c.index == other_index))
-        else { return };
-        for item in my_items.iter().flatten() {
-            bag_add_item(&mut c.inventory, item.clone(), 0, 0, 1);
-        }
-        c.gold = c.gold.saturating_add(my_gold_offer);
-        c.gold
-    };
+    if let Some(c) = guard.accounts.get_mut(&me_account)
+        .and_then(|a| a.characters.iter_mut().find(|c| c.index == me_index))
+    {
+        c.inventory = my_new_bag;
+        c.gold = my_gold_after;
+    }
+    if let Some(c) = guard.accounts.get_mut(&other_account)
+        .and_then(|a| a.characters.iter_mut().find(|c| c.index == other_index))
+    {
+        c.inventory = other_new_bag;
+        c.gold = other_gold_after;
+    }
     {
         let me = guard.sessions.get_mut(&session_id);
         if let Some(s) = me {
             s.trade_partner = None;
             s.trade_locked = false;
+            s.trade_items = vec![None; TRADE_SLOTS];
+            s.trade_gold = 0;
         }
         let other = guard.sessions.get_mut(&partner);
         if let Some(s) = other {
             s.trade_partner = None;
             s.trade_locked = false;
+            s.trade_items = vec![None; TRADE_SLOTS];
+            s.trade_gold = 0;
         }
     }
     let mut to_me: Vec<ServerMessage> = Vec::new();
@@ -694,5 +722,68 @@ pub fn on_disconnect(guard: &mut RuntimeState, session_id: u64) {
         session.trade_locked = false;
         session.trade_items = vec![None; TRADE_SLOTS];
         session.trade_gold = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::empty_bag;
+    use rustcrystal_common::data::ItemInfo;
+    use std::path::{Path, PathBuf};
+
+    fn test_state() -> RuntimeState {
+        let mut guard = RuntimeState::new(Path::new("target"), PathBuf::from("target/rustcrystal-trade-unit-accounts.txt"), false);
+        let entities = std::sync::Arc::make_mut(&mut guard.entities);
+        entities.items.insert(100, ItemInfo {
+            id: 100, kind: 1, name: "木剑".into(), stack_size: 1, ..Default::default()
+        });
+        entities.items.insert(101, ItemInfo {
+            id: 101, kind: 13, name: "金创药".into(), stack_size: 5, ..Default::default()
+        });
+        guard
+    }
+
+    fn sword(uid: u64) -> CharacterItem {
+        CharacterItem { unique_id: uid, item_index: 100, count: 1, ..Default::default() }
+    }
+
+    fn potion(uid: u64, count: u16) -> CharacterItem {
+        CharacterItem { unique_id: uid, item_index: 101, count, ..Default::default() }
+    }
+
+    #[test]
+    fn offer_is_rejected_when_only_quick_belt_slots_are_free() {
+        let guard = test_state();
+        let mut bag = empty_bag();
+        for (offset, slot) in bag.iter_mut().enumerate().skip(BELT_SIZE) {
+            *slot = Some(sword(10_000 + offset as u64));
+        }
+        let offered = vec![Some(sword(9_999))];
+        assert!(receive_offer(&guard, &bag, &offered).is_none(),
+            "普通物品不能放进只剩快捷栏空格的背包，必须整笔拒绝");
+        assert!(bag.iter().skip(BELT_SIZE).all(Option::is_some));
+    }
+
+    #[test]
+    fn potion_offer_uses_quick_belt_and_stackable_offer_merges_without_new_slot() {
+        let guard = test_state();
+        let mut belt_only = empty_bag();
+        for (offset, slot) in belt_only.iter_mut().enumerate().skip(BELT_SIZE) {
+            *slot = Some(sword(20_000 + offset as u64));
+        }
+        let mut offered = vec![Some(potion(8_001, 2))];
+        let accepted = receive_offer(&guard, &belt_only, &offered).expect("药品应能放进快捷栏");
+        assert_eq!(accepted[0].as_ref().map(|it| (it.unique_id, it.count)), Some((8_001, 2)));
+
+        let mut full_but_stackable = empty_bag();
+        for slot in full_but_stackable.iter_mut() {
+            *slot = Some(sword(30_000));
+        }
+        full_but_stackable[0] = Some(potion(8_002, 3));
+        offered[0] = Some(potion(8_003, 2));
+        let accepted = receive_offer(&guard, &full_but_stackable, &offered)
+            .expect("可堆叠物品应直接并入已有堆叠，不要求空格");
+        assert_eq!(accepted[0].as_ref().map(|it| (it.unique_id, it.count)), Some((8_002, 5)));
     }
 }

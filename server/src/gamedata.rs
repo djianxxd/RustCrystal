@@ -132,11 +132,11 @@ fn send_spawn_batches(data: Vec<SpawnPointView>, session_id: u64, state: &Shared
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{RuntimeState, Session, Stage};
+    use crate::state::{RuntimeState, Session, SessionOutbox, Stage};
     use rustcrystal_common::data::load_all;
     use rustcrystal_common::protocol::decode_server;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::sync_channel;
     use std::sync::Mutex;
 
     fn setup() -> (Arc<Mutex<RuntimeState>>, Arc<Mutex<Vec<String>>>, Arc<Vec<MapInfoEntry>>, std::sync::mpsc::Receiver<Vec<u8>>, u64) {
@@ -147,7 +147,7 @@ mod tests {
             &root, PathBuf::from("gamedata_test_accounts.txt"), true,
         )));
         let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = channel::<Vec<u8>>();
+        let (tx, rx) = sync_channel::<Vec<u8>>(256);
         let session_id = {
             let mut guard = state.lock().unwrap();
             let id = guard.next_session_id;
@@ -163,7 +163,7 @@ mod tests {
                 allow_trade: true, trade_invite: None, trade_partner: None,
                 trade_items: vec![None; crate::state::TRADE_SLOTS], trade_gold: 0,
                 trade_locked: false, next_trade_at: None, unlock_curse: false,
-                tx,
+                tx: SessionOutbox::for_test(tx),
             });
             id
         };

@@ -99,6 +99,9 @@ pub mod ids {
         pub const CHANGE_A_MODE: i16 = 44;
         pub const CHANGE_P_MODE: i16 = 45;
         pub const TOWN_REVIVE: i16 = 68;
+        /// C# `ClientPacketIds.AcceptReincarnation / CancelReincarnation`（108 / 109，空负载）。
+        pub const ACCEPT_REINCARNATION: i16 = 108;
+        pub const CANCEL_REINCARNATION: i16 = 109;
     }
 
     /// C# `MirGridType`（`Shared/Enums.cs:925`）。
@@ -191,10 +194,31 @@ pub mod ids {
         pub const MAGIC: i16 = 120;
         pub const MAGIC_CAST: i16 = 122;
         pub const OBJECT_MAGIC: i16 = 123;
-        pub const CHARACTER_STATS: i16 = 124;
-        pub const GAIN_GOLD: i16 = 125;
-        pub const OBJECT_GOLD: i16 = 126;
-        pub const STATUS_EFFECT: i16 = 127;
+        /// C# `S.ObjectEffect`（124）。
+        pub const OBJECT_EFFECT: i16 = 124;
+        /// C# `S.ObjectProjectile`（125）。
+        pub const OBJECT_PROJECTILE: i16 = 125;
+        /// [Rust 扩展] 角色全量属性同步（C# 无此包）。原占位 124 与 C# `ObjectEffect` 冲突，
+        /// 与 `GAIN_GOLD`/`OBJECT_GOLD`/`EQUIPPED_ITEM`/`GAME_DATA` 一并迁至 C# 最大值 286 之后。
+        pub const CHARACTER_STATS: i16 = 287;
+        /// [Rust 扩展] 拾取金币结果（带当前总额）。
+        pub const GAIN_GOLD: i16 = 288;
+        /// [Rust 扩展] 地面金币堆（原占位 126 与 C# `RangeAttack` 冲突）。
+        pub const OBJECT_GOLD: i16 = 289;
+        /// C# `S.AddBuff`/`S.RemoveBuff`/`S.PauseBuff`（144..146）。
+        pub const ADD_BUFF: i16 = 144;
+        pub const REMOVE_BUFF: i16 = 145;
+        pub const PAUSE_BUFF: i16 = 146;
+        /// C# `S.ObjectSpell`（149）：地面持续法术对象（火墙/毒云等）。
+        pub const OBJECT_SPELL: i16 = 149;
+        /// C# `S.SetConcentration`（216）与 `S.SetElemental`（217）。
+        pub const SET_CONCENTRATION: i16 = 216;
+        pub const SET_ELEMENTAL: i16 = 217;
+        /// C# `S.ObjectHidden`（147）：ObjectID(u32) + Hidden(bool)。
+        pub const OBJECT_HIDDEN: i16 = 147;
+        /// C# `S.CancelReincarnation`（207）与 `S.RequestReincarnation`（208），均空负载。
+        pub const CANCEL_REINCARNATION: i16 = 207;
+        pub const REQUEST_REINCARNATION: i16 = 208;
         pub const MAP_CHANGED: i16 = 98;
         pub const EQUIP_ITEM: i16 = 38;
         /// 物品格操作（C# `ServerPacketIds` 37 / 39 / 40 / 44 / 45 / 148 / 282）。
@@ -214,8 +238,8 @@ pub mod ids {
         pub const OBJECT_REVIVED: i16 = 137;
         /// S.PlayerUpdate（C# 包号 56）：其他玩家外观（衣服/武器/特效）变化。
         pub const PLAYER_UPDATE: i16 = 56;
-        /// 进图同步装备槽物品（C# 包号 199）：直接带完整 `UserItemView`。
-        pub const EQUIPPED_ITEM: i16 = 199;
+        /// [Rust 扩展] 进图同步装备槽物品（C# 199 是语义不同的 `EquipSlotItem`，此处迁至 290）。
+        pub const EQUIPPED_ITEM: i16 = 290;
         /// 组队（C# 包号 131..135）。
         pub const SWITCH_GROUP: i16 = 131;
         pub const DELETE_GROUP: i16 = 132;
@@ -246,7 +270,8 @@ pub mod ids {
         pub const PARCEL_COLLECTED: i16 = 235;
         pub const MAIL_COST: i16 = 236;
         /// 纵切扩展：服务端批量下发它从 GameData.db 读取的数据（原版逐条 NewMonsterInfo/NewItemInfo）。
-        pub const GAME_DATA: i16 = 269;
+        /// C# 269 是 `SetTimer`，扩展包迁至 291。
+        pub const GAME_DATA: i16 = 291;
         /// 玩家交易（C# 包号 50 / 51 / 68 / 192..197）。
         pub const DEPOSIT_TRADE_ITEM: i16 = 50;
         pub const RETRIEVE_TRADE_ITEM: i16 = 51;
@@ -1506,6 +1531,76 @@ pub enum ClientMessage {
     ChangeAMode { mode: u8 },
     ChangePMode { mode: u8 },
     TownRevive,
+    /// C# `C.AcceptReincarnation`（108，空负载）：接受复活。
+    AcceptReincarnation,
+    /// C# `C.CancelReincarnation`（109，空负载）：取消复生。
+    CancelReincarnation,
+}
+
+/// C# `ClientBuff`（`Shared/Data/ClientData.cs:575-633`）：`S.AddBuff` 的负载。
+/// `stats` 对应 `Stats`（`Shared/Data/Stat.cs:1-70`）：序列化为 `count(i32)` + `(Stat:u8, value:i32)`*
+/// （C# `SortedDictionary` 按 `Stat` 升序，`Value == 0` 的条目不落盘）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientBuffView {
+    pub buff_type: u8,
+    pub visible: bool,
+    pub object_id: u32,
+    pub expire_time: i64,
+    pub infinite: bool,
+    pub paused: bool,
+    pub stats: Vec<(u8, i32)>,
+    pub values: Vec<i32>,
+}
+
+impl ClientBuffView {
+    /// 追加 `ClientBuff.Save` 的字节（不含包号/长度）。
+    pub fn encode_body(&self, w: &mut PacketWriter) {
+        w.u8(self.buff_type);
+        w.bool(self.visible);
+        w.u32(self.object_id);
+        w.i64(self.expire_time);
+        w.bool(self.infinite);
+        w.bool(self.paused);
+        // C# `Stats.Values` 为 `SortedDictionary<Stat,int>`：按 key 升序且不重复。
+        let mut stats: Vec<(u8, i32)> = self.stats.iter().copied().filter(|(_, v)| *v != 0).collect();
+        stats.sort_by_key(|(k, _)| *k);
+        stats.dedup_by_key(|(k, _)| *k);
+        w.i32(stats.len() as i32);
+        for (k, v) in stats {
+            w.u8(k);
+            w.i32(v);
+        }
+        w.i32(self.values.len() as i32);
+        for v in &self.values {
+            w.i32(*v);
+        }
+    }
+
+    pub fn decode_body(r: &mut PacketReader) -> Result<Self, String> {
+        let buff_type = r.u8()?;
+        let visible = r.bool()?;
+        let object_id = r.u32()?;
+        let expire_time = r.i64()?;
+        let infinite = r.bool()?;
+        let paused = r.bool()?;
+        let count = r.i32()?;
+        if !(0..=256).contains(&count) {
+            return Err("Buff 属性数量非法".into());
+        }
+        let mut stats = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            stats.push((r.u8()?, r.i32()?));
+        }
+        let value_count = r.i32()?;
+        if !(0..=64).contains(&value_count) {
+            return Err("Buff 数值数量非法".into());
+        }
+        let mut values = Vec::with_capacity(value_count as usize);
+        for _ in 0..value_count {
+            values.push(r.i32()?);
+        }
+        Ok(Self { buff_type, visible, object_id, expire_time, infinite, paused, stats, values })
+    }
 }
 
 /// 服务端 -> 客户端。
@@ -1640,7 +1735,26 @@ pub enum ServerMessage {
     /// C# `S.LoseGold`（包号 68）：交易放入金币时从玩家身上扣除。
     LoseGold { gold: u32 },
     ObjectGold { object_id: u32, amount: u32, x: i32, y: i32 },
-    StatusEffect { target_id: u32, effect: u8, duration_secs: u16, value: i32 },
+    /// C# `S.ObjectEffect`（包号 124）：ObjectID + Effect + EffectType + DelayTime + Time。
+    /// `Effect` 取 `SpellEffect`（服务端 `magic.rs::spell_effect`）；暴击、魔法盾升降、治疗等。
+    ObjectEffect { object_id: u32, effect: u8, effect_type: u32, delay_time: u32, time: u32 },
+    /// C# `S.ObjectProjectile`（包号 125）：Spell + Source + Destination。
+    ObjectProjectile { spell: u8, source: u32, destination: u32 },
+    /// C# `S.AddBuff`（包号 144）：内嵌 `ClientBuff`。
+    AddBuff(ClientBuffView),
+    /// C# `S.RemoveBuff`（包号 145）：Type + ObjectID。
+    RemoveBuff { buff_type: u8, object_id: u32 },
+    /// C# `S.PauseBuff`（包号 146）：Type + ObjectID + Paused。
+    PauseBuff { buff_type: u8, object_id: u32, paused: bool },
+    /// C# `S.ObjectSpell`（包号 149）：ObjectID + Location + Spell + Direction + Param。
+    ObjectSpell { object_id: u32, x: i32, y: i32, spell: u8, direction: u8, param: bool },
+    /// C# `S.SetConcentration`（包号 216）：ObjectID + Enabled + Interrupted。
+    SetConcentration { object_id: u32, enabled: bool, interrupted: bool },
+    /// C# `S.SetElemental`（包号 217）：ObjectID + Enabled + Casted + Value + ElementType + ExpLast。
+    SetElemental {
+        object_id: u32, enabled: bool, casted: bool,
+        value: u32, element_type: u32, exp_last: u32,
+    },
     // ---- 社交状态推送 ----
     SwitchGroup { allow: bool },
     DeleteGroup,
@@ -1704,6 +1818,12 @@ pub enum ServerMessage {
     ObjectColourChanged { object_id: u32, name_colour: u32 },
     Revived,
     ObjectRevived { object_id: u32, effect: bool },
+    /// C# `S.ObjectHidden`（147）：ObjectID + Hidden。
+    ObjectHidden { object_id: u32, hidden: bool },
+    /// C# `S.CancelReincarnation`（207，空负载）。
+    CancelReincarnation,
+    /// C# `S.RequestReincarnation`（208，空负载）。
+    RequestReincarnation,
 }
 
 pub struct PacketWriter {
@@ -1943,6 +2063,8 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
             let _count = r.i32()?;
             ClientMessage::Chat { message }
         }
+        ids::c::ACCEPT_REINCARNATION => ClientMessage::AcceptReincarnation,
+        ids::c::CANCEL_REINCARNATION => ClientMessage::CancelReincarnation,
         ids::c::ATTACK => ClientMessage::Attack {
             direction: r.u8()?,
             spell: r.u8()?,
@@ -2520,9 +2642,55 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::OBJECT_GOLD => ServerMessage::ObjectGold {
             object_id: r.u32()?, amount: r.u32()?, x: r.i32()?, y: r.i32()?,
         },
-        ids::s::STATUS_EFFECT => ServerMessage::StatusEffect {
-            target_id: r.u32()?, effect: r.u8()?, duration_secs: r.u16()?, value: r.i32()?,
+        ids::s::OBJECT_EFFECT => ServerMessage::ObjectEffect {
+            object_id: r.u32()?,
+            effect: r.u8()?,
+            effect_type: r.u32()?,
+            delay_time: r.u32()?,
+            time: r.u32()?,
         },
+        ids::s::OBJECT_PROJECTILE => ServerMessage::ObjectProjectile {
+            spell: r.u8()?,
+            source: r.u32()?,
+            destination: r.u32()?,
+        },
+        ids::s::ADD_BUFF => ServerMessage::AddBuff(ClientBuffView::decode_body(&mut r)?),
+        ids::s::REMOVE_BUFF => ServerMessage::RemoveBuff {
+            buff_type: r.u8()?,
+            object_id: r.u32()?,
+        },
+        ids::s::PAUSE_BUFF => ServerMessage::PauseBuff {
+            buff_type: r.u8()?,
+            object_id: r.u32()?,
+            paused: r.bool()?,
+        },
+        ids::s::OBJECT_SPELL => ServerMessage::ObjectSpell {
+            object_id: r.u32()?,
+            x: r.i32()?,
+            y: r.i32()?,
+            spell: r.u8()?,
+            direction: r.u8()?,
+            param: r.bool()?,
+        },
+        ids::s::SET_CONCENTRATION => ServerMessage::SetConcentration {
+            object_id: r.u32()?,
+            enabled: r.bool()?,
+            interrupted: r.bool()?,
+        },
+        ids::s::SET_ELEMENTAL => ServerMessage::SetElemental {
+            object_id: r.u32()?,
+            enabled: r.bool()?,
+            casted: r.bool()?,
+            value: r.u32()?,
+            element_type: r.u32()?,
+            exp_last: r.u32()?,
+        },
+        ids::s::OBJECT_HIDDEN => ServerMessage::ObjectHidden {
+            object_id: r.u32()?,
+            hidden: r.bool()?,
+        },
+        ids::s::CANCEL_REINCARNATION => ServerMessage::CancelReincarnation,
+        ids::s::REQUEST_REINCARNATION => ServerMessage::RequestReincarnation,
         ids::s::SWITCH_GROUP => ServerMessage::SwitchGroup { allow: r.bool()? },
         ids::s::DELETE_GROUP => ServerMessage::DeleteGroup,
         ids::s::DELETE_MEMBER => ServerMessage::DeleteMember { name: r.string()? },
@@ -3232,10 +3400,58 @@ impl ServerMessage {
                 w.u32(*object_id); w.u32(*amount); w.i32(*x); w.i32(*y);
                 framed(ids::s::OBJECT_GOLD, w.into_inner())
             }
-            ServerMessage::StatusEffect { target_id, effect, duration_secs, value } => {
+            ServerMessage::ObjectEffect { object_id, effect, effect_type, delay_time, time } => {
                 let mut w = PacketWriter::new();
-                w.u32(*target_id); w.u8(*effect); w.u16(*duration_secs); w.i32(*value);
-                framed(ids::s::STATUS_EFFECT, w.into_inner())
+                w.u32(*object_id); w.u8(*effect); w.u32(*effect_type); w.u32(*delay_time); w.u32(*time);
+                framed(ids::s::OBJECT_EFFECT, w.into_inner())
+            }
+            ServerMessage::ObjectProjectile { spell, source, destination } => {
+                let mut w = PacketWriter::new();
+                w.u8(*spell); w.u32(*source); w.u32(*destination);
+                framed(ids::s::OBJECT_PROJECTILE, w.into_inner())
+            }
+            ServerMessage::AddBuff(buff) => {
+                let mut w = PacketWriter::new();
+                buff.encode_body(&mut w);
+                framed(ids::s::ADD_BUFF, w.into_inner())
+            }
+            ServerMessage::RemoveBuff { buff_type, object_id } => {
+                let mut w = PacketWriter::new();
+                w.u8(*buff_type); w.u32(*object_id);
+                framed(ids::s::REMOVE_BUFF, w.into_inner())
+            }
+            ServerMessage::PauseBuff { buff_type, object_id, paused } => {
+                let mut w = PacketWriter::new();
+                w.u8(*buff_type); w.u32(*object_id); w.bool(*paused);
+                framed(ids::s::PAUSE_BUFF, w.into_inner())
+            }
+            ServerMessage::ObjectSpell { object_id, x, y, spell, direction, param } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*spell); w.u8(*direction); w.bool(*param);
+                framed(ids::s::OBJECT_SPELL, w.into_inner())
+            }
+            ServerMessage::SetConcentration { object_id, enabled, interrupted } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.bool(*enabled); w.bool(*interrupted);
+                framed(ids::s::SET_CONCENTRATION, w.into_inner())
+            }
+            ServerMessage::SetElemental { object_id, enabled, casted, value, element_type, exp_last } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.bool(*enabled); w.bool(*casted);
+                w.u32(*value); w.u32(*element_type); w.u32(*exp_last);
+                framed(ids::s::SET_ELEMENTAL, w.into_inner())
+            }
+            ServerMessage::ObjectHidden { object_id, hidden } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                w.bool(*hidden);
+                framed(ids::s::OBJECT_HIDDEN, w.into_inner())
+            }
+            ServerMessage::CancelReincarnation => {
+                framed(ids::s::CANCEL_REINCARNATION, Vec::new())
+            }
+            ServerMessage::RequestReincarnation => {
+                framed(ids::s::REQUEST_REINCARNATION, Vec::new())
             }
             ServerMessage::SwitchGroup { allow } => {
                 let mut w = PacketWriter::new();
@@ -3616,6 +3832,12 @@ impl ClientMessage {
                     _ => ids::c::RUN,
                 };
                 framed(id, w.into_inner())
+            }
+            ClientMessage::AcceptReincarnation => {
+                framed(ids::c::ACCEPT_REINCARNATION, Vec::new())
+            }
+            ClientMessage::CancelReincarnation => {
+                framed(ids::c::CANCEL_REINCARNATION, Vec::new())
             }
             ClientMessage::Chat { message } => {
                 let mut w = PacketWriter::new();
@@ -4389,8 +4611,8 @@ mod tests {
         buffer.extend(ServerMessage::ObjectGold {
             object_id: 88, amount: 120, x: 300, y: 620,
         }.encode());
-        buffer.extend(ServerMessage::StatusEffect {
-            target_id: 77, effect: 1, duration_secs: 10, value: 4,
+        buffer.extend(ServerMessage::ObjectEffect {
+            object_id: 77, effect: 11, effect_type: 0, delay_time: 0, time: 0,
         }.encode());
 
         let frames = take_frames(&mut buffer).unwrap();
@@ -4421,7 +4643,7 @@ mod tests {
         }
         assert!(matches!(
             decode_server(frames[3].0, &frames[3].1).unwrap().unwrap(),
-            ServerMessage::StatusEffect { target_id: 77, effect: 1, duration_secs: 10, value: 4 }
+            ServerMessage::ObjectEffect { object_id: 77, effect: 11, effect_type: 0, delay_time: 0, time: 0 }
         ));
     }
 
@@ -4995,5 +5217,149 @@ mod tests {
             decode_server(118, &frames[2].1).unwrap(),
             Some(ServerMessage::RemoveMagic { place_id: 3 })
         ));
+    }
+
+    #[test]
+    fn buff_and_effect_packets_match_csharp_byte_layout() {
+        // 逐字节对齐 C# `Shared/ServerPackets.cs:3583-3626,4113-4180,5660-5710`
+        // 与 `Shared/Data/ClientData.cs:616-632`（ClientBuff.Save）+ `Shared/Data/Stat.cs:42-50`（Stats.Save）。
+        let mut buf = Vec::new();
+        // AddBuff：Stats 按 Stat 升序（输入乱序也要归一），Value==0 的条目不落盘。
+        buf.extend(ServerMessage::AddBuff(ClientBuffView {
+            buff_type: 21,
+            visible: true,
+            object_id: 1001,
+            expire_time: 60_000,
+            infinite: false,
+            paused: false,
+            stats: vec![(7, 15), (0, 4), (1, 9), (6, 0)],
+            values: vec![3, -2],
+        }).encode());
+        buf.extend(ServerMessage::RemoveBuff { buff_type: 21, object_id: 1001 }.encode());
+        buf.extend(ServerMessage::PauseBuff { buff_type: 22, object_id: 1001, paused: true }.encode());
+        buf.extend(ServerMessage::ObjectProjectile { spell: 28, source: 10, destination: 11 }.encode());
+        buf.extend(ServerMessage::ObjectSpell {
+            object_id: 5, x: 289, y: 617, spell: 39, direction: 4, param: true,
+        }.encode());
+        buf.extend(ServerMessage::SetConcentration { object_id: 7, enabled: true, interrupted: false }.encode());
+        buf.extend(ServerMessage::SetElemental {
+            object_id: 7, enabled: true, casted: false, value: 9, element_type: 2, exp_last: 100,
+        }.encode());
+
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(
+            frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![144, 145, 146, 125, 149, 216, 217]
+        );
+
+        // AddBuff body：Type(u8) Visible(bool) ObjectID(u32) ExpireTime(i64) Infinite(bool) Paused(bool)
+        // Stats(count i32 + (u8,i32)*) Values(count i32 + i32*)
+        let mut expected = vec![21u8, 1];
+        expected.extend_from_slice(&1001u32.to_le_bytes());
+        expected.extend_from_slice(&60_000i64.to_le_bytes());
+        expected.push(0);
+        expected.push(0);
+        expected.extend_from_slice(&3i32.to_le_bytes());
+        for (k, v) in [(0u8, 4i32), (1, 9), (7, 15)] {
+            expected.push(k);
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        expected.extend_from_slice(&2i32.to_le_bytes());
+        expected.extend_from_slice(&3i32.to_le_bytes());
+        expected.extend_from_slice(&(-2i32).to_le_bytes());
+        assert_eq!(frames[0].1, expected, "AddBuff 字节布局应与 C# ClientBuff.Save 一致");
+        assert_eq!(frames[1].1, vec![21u8, 0xE9, 0x03, 0, 0]);
+        assert_eq!(frames[2].1, vec![22u8, 0xE9, 0x03, 0, 0, 1]);
+
+        match decode_server(frames[0].0, &frames[0].1).unwrap().unwrap() {
+            ServerMessage::AddBuff(b) => {
+                assert_eq!((b.buff_type, b.visible, b.object_id, b.expire_time), (21, true, 1001, 60_000));
+                assert_eq!((b.infinite, b.paused), (false, false));
+                assert_eq!(b.stats, vec![(0, 4), (1, 9), (7, 15)]);
+                assert_eq!(b.values, vec![3, -2]);
+            }
+            other => panic!("AddBuff 解析错误：{other:?}"),
+        }
+        assert!(matches!(
+            decode_server(frames[3].0, &frames[3].1).unwrap(),
+            Some(ServerMessage::ObjectProjectile { spell: 28, source: 10, destination: 11 })
+        ));
+        assert!(matches!(
+            decode_server(frames[4].0, &frames[4].1).unwrap(),
+            Some(ServerMessage::ObjectSpell { object_id: 5, x: 289, y: 617, spell: 39, direction: 4, param: true })
+        ));
+        assert!(matches!(
+            decode_server(frames[5].0, &frames[5].1).unwrap(),
+            Some(ServerMessage::SetConcentration { object_id: 7, enabled: true, interrupted: false })
+        ));
+        assert!(matches!(
+            decode_server(frames[6].0, &frames[6].1).unwrap(),
+            Some(ServerMessage::SetElemental {
+                object_id: 7, enabled: true, casted: false, value: 9, element_type: 2, exp_last: 100,
+            })
+        ));
+
+        // 包号不再与 C# 冲突：124=ObjectEffect、125=ObjectProjectile、127 不属服务端使用、
+        // Rust 扩展包全部在 C# 最大值 286 之后。
+        assert_eq!(ids::s::OBJECT_EFFECT, 124);
+        assert_eq!(ids::s::OBJECT_PROJECTILE, 125);
+        assert_eq!(ids::s::ADD_BUFF, 144);
+        assert_eq!(ids::s::REMOVE_BUFF, 145);
+        assert_eq!(ids::s::PAUSE_BUFF, 146);
+        assert_eq!(ids::s::OBJECT_SPELL, 149);
+        assert_eq!(ids::s::SET_CONCENTRATION, 216);
+        assert_eq!(ids::s::SET_ELEMENTAL, 217);
+        for id in [ids::s::CHARACTER_STATS, ids::s::GAIN_GOLD, ids::s::OBJECT_GOLD,
+                   ids::s::EQUIPPED_ITEM, ids::s::GAME_DATA] {
+            assert!(id >= 287, "Rust 扩展包 {id} 应在 C# 最大值 286 之后");
+        }
+    }
+
+    #[test]
+    fn reincarnation_and_hidden_packets_match_csharp_layout() {
+        // 包号：108/109 客户端，147/207/208 服务端。
+        assert_eq!(ids::c::ACCEPT_REINCARNATION, 108);
+        assert_eq!(ids::c::CANCEL_REINCARNATION, 109);
+        assert_eq!(ids::s::OBJECT_HIDDEN, 147);
+        assert_eq!(ids::s::CANCEL_REINCARNATION, 207);
+        assert_eq!(ids::s::REQUEST_REINCARNATION, 208);
+
+        // S.ObjectHidden body：ObjectID(u32) + Hidden(bool=1 字节)。
+        let hidden = ServerMessage::ObjectHidden { object_id: 0x0102_0304, hidden: true };
+        let mut buf = hidden.encode();
+        let frames = take_frames(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, ids::s::OBJECT_HIDDEN);
+        assert_eq!(frames[0].1, vec![0x04, 0x03, 0x02, 0x01, 0x01]);
+        assert!(matches!(
+            decode_server(frames[0].0, &frames[0].1).unwrap(),
+            Some(ServerMessage::ObjectHidden { object_id: 0x0102_0304, hidden: true })
+        ));
+
+        // 空负载包 encode/decode 回环。
+        for (msg, id) in [
+            (ServerMessage::CancelReincarnation, ids::s::CANCEL_REINCARNATION),
+            (ServerMessage::RequestReincarnation, ids::s::REQUEST_REINCARNATION),
+        ] {
+            let mut buf = msg.encode();
+            let frames = take_frames(&mut buf).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, id);
+            assert!(frames[0].1.is_empty());
+            let decoded = decode_server(id, &frames[0].1).unwrap().unwrap();
+            assert_eq!(std::mem::discriminant(&decoded), std::mem::discriminant(&msg));
+        }
+        for (msg, id) in [
+            (ClientMessage::AcceptReincarnation, ids::c::ACCEPT_REINCARNATION),
+            (ClientMessage::CancelReincarnation, ids::c::CANCEL_REINCARNATION),
+        ] {
+            let mut buf = msg.encode();
+            let frames = take_frames(&mut buf).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, id);
+            assert!(frames[0].1.is_empty());
+            let decoded = decode_client(id, &frames[0].1).unwrap().unwrap();
+            assert_eq!(std::mem::discriminant(&decoded), std::mem::discriminant(&msg));
+        }
     }
 }

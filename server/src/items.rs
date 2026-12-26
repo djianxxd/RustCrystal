@@ -940,6 +940,17 @@ mod tests {
             allow_marriage: true, allow_mentor: true,
             heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
             attack_time_ms: 0,
+            operate_time_ms: 0,
+            enter_seq: 0,
+        
+            poisons: Vec::new(),
+            hidden: false,
+            rev_time_ms: 0,
+            reincarnation_host: None,
+            reincarnation_ready: false,
+            active_reincarnation: false,
+            reincarnation_target: None,
+            reincarnation_expire_time_ms: 0,
         }
     }
 
