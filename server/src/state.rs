@@ -5,6 +5,11 @@ use rustcrystal_common::data::{
 };
 use crate::pk::PkConfig;
 use crate::persistence::{write_atomic, PersistSnapshot, PersistWorker, RespawnSnapshot};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use rand_core::OsRng;
 use crate::rarity::MonsterRarity;
 use rustcrystal_common::protocol::SelectInfo;
 use std::time::{Duration, Instant};
@@ -17,6 +22,12 @@ use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 
 const PASSWORD_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+/// 登录 / GM 认证限流：60 秒窗口内连续失败 5 次，锁定 30 秒。
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_LOCKOUT: Duration = Duration::from_secs(30);
+/// 限流表的键数量上限（防止攻击者用随机账号名无限占内存）；超过后清理过期项，仍满则不再记录新键。
+const AUTH_FAILURE_KEYS_LIMIT: usize = 4096;
 
 /// 角色背包/装备里的一个物品实例（名字与图标由 item_index 查 GameEntities）。
 #[derive(Clone, Debug)]
@@ -581,7 +592,11 @@ pub fn is_valid_storage_index(index: usize, has_expanded_storage: bool) -> bool 
 
 #[derive(Clone, Debug)]
 pub struct Account {
+    /// 旧版固定盐 FNV 散列：只为兼容历史存档保留；新密码一律写入 `password_hash_v2` 并把此字段清零。
     pub password_hash: u64,
+    /// Argon2id PHC 字符串（`$argon2id$v=19$m=19456,t=2,p=1$<随机盐>$<摘要>`）；
+    /// `Some` 时登录验证只使用它，不再使用旧版 `password_hash`。
+    pub password_hash_v2: Option<String>,
     pub characters: Vec<Character>,
     pub friends: Vec<FriendRecord>,
     /// 账号级收件箱（纵切简化：邮件按账号而非角色存放）。
@@ -598,6 +613,7 @@ impl Default for Account {
     fn default() -> Self {
         Self {
             password_hash: 0,
+            password_hash_v2: None,
             characters: Vec::new(),
             friends: Vec::new(),
             mails: Vec::new(),
@@ -1438,6 +1454,8 @@ pub struct RuntimeState {
     dirty_accounts: HashSet<String>,
     /// 刷怪进度是否有未写入的修改。
     dirty_respawns: bool,
+    /// 登录 / GM 认证失败限流：key（如 `login:<账号小写>`、`gm:<session_id>`）→ (连续失败次数, 最近失败时间)。
+    auth_failures: HashMap<String, (u32, Instant)>,
 }
 
 impl RuntimeState {
@@ -1530,7 +1548,44 @@ impl RuntimeState {
             persistence,
             dirty_accounts: HashSet::new(),
             dirty_respawns: false,
+            auth_failures: HashMap::new(),
         }
+    }
+
+    /// 对应认证 key 是否处于失败锁定窗口内。
+    pub fn auth_throttled(&self, key: &str) -> bool {
+        self.auth_failures
+            .get(key)
+            .map(|(failures, last)| *failures >= AUTH_MAX_FAILURES && last.elapsed() < AUTH_LOCKOUT)
+            .unwrap_or(false)
+    }
+
+    /// 记录一次认证失败；超过时间窗口会重新计数，表大小有上限避免内存被随机账号名放大。
+    pub fn record_auth_failure(&mut self, key: &str) {
+        let now = Instant::now();
+        if !self.auth_failures.contains_key(key)
+            && self.auth_failures.len() >= AUTH_FAILURE_KEYS_LIMIT
+        {
+            self.auth_failures
+                .retain(|_, (_, last)| last.elapsed() <= AUTH_FAILURE_WINDOW);
+            if self.auth_failures.len() >= AUTH_FAILURE_KEYS_LIMIT {
+                return;
+            }
+        }
+        let entry = self
+            .auth_failures
+            .entry(key.to_string())
+            .or_insert((0, now));
+        if now.duration_since(entry.1) > AUTH_FAILURE_WINDOW {
+            *entry = (0, now);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+
+    /// 认证成功后清除该 key 的失败记录。
+    pub fn clear_auth_failure(&mut self, key: &str) {
+        self.auth_failures.remove(key);
     }
 
     /// 取服务端提示文案（C# `GameLanguage.ServerTextMap.GetLocalization`）：优先用
@@ -2109,14 +2164,60 @@ impl RuntimeState {
     }
 }
 
+/// 旧版固定盐 FNV 散列：只用于校验历史存档，登录成功后会升级为 Argon2id 并清零该字段。
 pub fn hash_password(password: &str) -> u64 {
-    // 演示用的稳定散列：不落盘明文口令，也不引入额外的加密依赖。
     let mut hash = PASSWORD_SALT;
     for byte in password.as_bytes() {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100_0000_01B3);
     }
     hash
+}
+
+/// 生产构建使用 `Argon2::default()`（Argon2id、19MiB 内存、t=2、p=1）；
+/// 测试构建改用较轻参数（4MiB、t=1），避免大量登录用例在 debug 构建下耗时数分钟——
+/// PHC 字符串自带参数，测试生成的散列在发布构建中同样可验证。
+fn password_hasher() -> Argon2<'static> {
+    #[cfg(test)]
+    {
+        use argon2::{Algorithm, Params, Version};
+        let params = Params::new(4096, 1, 1, None).expect("argon2 test params");
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+    }
+    #[cfg(not(test))]
+    {
+        Argon2::default()
+    }
+}
+
+/// 生成新的密码散列并写入账号：Argon2id（每次随机盐）。
+/// 成功后旧版 `password_hash` 清零，避免旧散列继续留在磁盘上被离线爆破。
+pub fn set_password(account: &mut Account, password: &str) {
+    let salt = SaltString::generate(&mut OsRng);
+    match password_hasher().hash_password(password.as_bytes(), &salt) {
+        Ok(hash) => {
+            account.password_hash_v2 = Some(hash.to_string());
+            account.password_hash = 0;
+        }
+        Err(_) => {
+            // Argon2 失败（理论上仅参数/系统熵异常）：退回旧版散列，至少不写入可登录的弱状态。
+            account.password_hash_v2 = None;
+            account.password_hash = hash_password(password);
+        }
+    }
+}
+
+/// 校验密码：存在 Argon2id 散列时只认它；否则按旧版固定盐散列校验（随后由登录流程升级）。
+pub fn verify_password(account: &Account, password: &str) -> bool {
+    if let Some(stored) = account.password_hash_v2.as_deref() {
+        let Ok(parsed) = PasswordHash::new(stored) else {
+            return false;
+        };
+        return password_hasher()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    account.password_hash != 0 && account.password_hash == hash_password(password)
 }
 
 /// 物品实例编码：unique_id:item_index:count:current_dura:max_dura。
@@ -2230,6 +2331,12 @@ pub(crate) fn load_accounts(path: &Path) -> HashMap<String, Account> {
             password_hash: hash,
             ..Default::default()
         };
+        // 第 9 列（下标 8）可选：Argon2id PHC 字符串；旧存档没有该列时继续使用旧版散列校验。
+        account.password_hash_v2 = fields
+            .get(8)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         if let Some(raw) = fields.get(5) {
             account.storage = decode_storage(raw);
         }
@@ -2499,10 +2606,11 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
         }).collect::<Vec<_>>().join(";");
         let mails = account.mails.iter().map(encode_mail).collect::<Vec<_>>().join(";");
         let storage = encode_storage(&account.storage);
-        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}",
+        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             name, account.password_hash, chars, friends, mails, storage,
             if account.has_expanded_storage { 1 } else { 0 },
-            if account.admin_account { 1 } else { 0 }));
+            if account.admin_account { 1 } else { 0 },
+            account.password_hash_v2.as_deref().unwrap_or("")));
     }
     lines.join("\n")
 }
@@ -2815,5 +2923,57 @@ mod tests {
         let legacy = load_accounts(&path);
         assert!(legacy.get("legacy_user").unwrap().characters[0].completed_quests.is_empty());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn passwords_use_salted_argon2id_and_legacy_hash_still_verifies() {
+        let mut modern = Account::default();
+        set_password(&mut modern, "secret123");
+        let stored = modern.password_hash_v2.clone().expect("应生成 Argon2id 散列");
+        assert!(stored.starts_with("$argon2id$"), "应为 Argon2id PHC 字符串：{stored}");
+        assert_eq!(modern.password_hash, 0, "升级后旧版散列应清零");
+        assert!(verify_password(&modern, "secret123"));
+        assert!(!verify_password(&modern, "wrong-password"));
+        let mut other = Account::default();
+        set_password(&mut other, "secret123");
+        assert_ne!(other.password_hash_v2, modern.password_hash_v2, "随机盐应使两次散列不同");
+
+        let legacy = Account { password_hash: hash_password("oldpass"), ..Default::default() };
+        assert!(verify_password(&legacy, "oldpass"));
+        assert!(!verify_password(&legacy, "bad"));
+    }
+
+    #[test]
+    fn argon2_hash_round_trips_through_account_file() {
+        let name = format!("rustcrystal-argon2-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(name);
+        let mut accounts = HashMap::new();
+        let mut account = Account::default();
+        set_password(&mut account, "pw12345");
+        accounts.insert("argon_user".into(), account);
+        save_accounts(&path, &accounts).unwrap();
+        let loaded = load_accounts(&path);
+        let account = loaded.get("argon_user").expect("账号应可重载");
+        assert!(account.password_hash_v2.as_deref().unwrap_or("").starts_with("$argon2id$"));
+        assert!(verify_password(account, "pw12345"));
+        assert_eq!(account.password_hash, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auth_throttle_blocks_after_five_failures_and_clears_on_success() {
+        let mut state = RuntimeState::new(
+            Path::new("target"),
+            PathBuf::from("target/rustcrystal-auth-throttle-unused.txt"),
+            false,
+        );
+        let key = "login:alice";
+        for _ in 0..5 {
+            assert!(!state.auth_throttled(key));
+            state.record_auth_failure(key);
+        }
+        assert!(state.auth_throttled(key), "连续 5 次失败后应锁定");
+        state.clear_auth_failure(key);
+        assert!(!state.auth_throttled(key), "认证成功后应解除锁定");
     }
 }

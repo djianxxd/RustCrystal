@@ -598,8 +598,21 @@ pub fn chat_command(
         let waiting = guard.sessions.get(&session_id)
             .map(|s| s.gm_login).unwrap_or(false);
         if waiting {
+            let auth_key = format!("gm:{session_id}");
+            if guard.auth_throttled(&auth_key) {
+                if let Some(session) = guard.sessions.get_mut(&session_id) {
+                    session.gm_login = false;
+                }
+                system(&guard, session_id, "登录尝试过于频繁，请稍后再试");
+                return true;
+            }
             let password = guard.gm_password.clone();
             let ok = !password.is_empty() && command == password;
+            if ok {
+                guard.clear_auth_failure(&auth_key);
+            } else {
+                guard.record_auth_failure(&auth_key);
+            }
             if let Some(session) = guard.sessions.get_mut(&session_id) {
                 session.gm_login = false;
                 if ok { session.is_gm = true; }

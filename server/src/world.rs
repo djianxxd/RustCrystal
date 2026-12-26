@@ -1642,23 +1642,35 @@ pub fn tick(state: &SharedState) -> Vec<String> {
     logs
 }
 
+/// 怪物 AI 每片处理的怪物数：每片单独获取/释放全局状态锁，限制单次锁持有时间。
+const MONSTER_TICK_BATCH: usize = 64;
+
 fn tick_active(state: &SharedState) -> Vec<String> {
     let mut logs = Vec::new();
     let mut direct: Vec<(u64, ServerMessage)> = Vec::new();
     let mut broadcast: Vec<ServerMessage> = Vec::new();
     let now = Instant::now();
 
+    let grid = {
+        let guard = state.lock_recover();
+        guard.grid.clone()
+    };
+    let Some(grid) = grid else { return logs };
+    // 以下变量在第一段锁内赋值，随后在各怪物分片之间复用（玩家快照与本 tick 开始时的语义一致）。
+    let current_map: String;
+    let players: Vec<(u64, u32, i32, i32, i32)>;
+    let hidden_players: HashSet<u64>;
+    let monster_ids: Vec<u32>;
     {
         let mut guard = state.lock_recover();
-        let Some(grid) = guard.grid.clone() else { return logs };
         // 每个世界 tick 开始时按实际怪物表重建占位索引一次；本 tick 内的移动/增删增量维护，
         // 使怪物移动的占位检查由 O(怪物数) 降到 O(1)，同时兜底任何直接改动 monsters 的路径。
         guard.world.rebuild_occupancy();
         // 只取当前活动地图上的玩家：怪物不能把别的地图同坐标的玩家当成目标。
-        let current_map = guard.current_map.clone();
+        current_map = guard.current_map.clone();
         // 技能：重试队列、延时魔法到期结算、`HealAmount` 延时治疗（C# HumanObject.Process / ActionList）。
         crate::magic::process_world_tick(&mut guard, &mut direct, &mut broadcast, &mut logs);
-        let players: Vec<(u64, u32, i32, i32, i32)> = guard.sessions.values()
+        players = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready)
             .filter(|s| guard.character_map(s.id).as_deref() == Some(current_map.as_str()))
             .filter_map(|s| {
@@ -1671,7 +1683,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             .collect();
 
         // 隐身玩家不进入怪物索敌目标（C# `HideFromTargets`）。
-        let hidden_players: HashSet<u64> = guard.sessions.values()
+        hidden_players = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready)
             .filter(|s| guard.character_map(s.id).as_deref() == Some(current_map.as_str()))
             .filter(|s| {
@@ -1789,174 +1801,38 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             }
         }
 
-        let monster_ids: Vec<u32> = guard.world.monsters.keys().copied().collect();
-        for id in monster_ids {
-            let roll = guard.rand();
-            // 一次性取出快照，后续随机/查表都不与 monster 的可变借用冲突。
-            let snapshot = {
-                let Some(m) = guard.world.monsters.get(&id) else { continue };
-                if m.is_pet || now < m.wake_at { continue; }
-                if crate::magic::monster_incapacitated(m, guard.time_ms) { continue; }
-                (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
-                 m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
-                 m.last_move, m.attack_speed_ms, m.move_speed_ms,
-                 !m.route.is_empty(), m.roam_at)
-            };
-            let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, ai, last_attack,
-                 sx, sy, spread, last_move, attack_speed_ms, move_speed_ms,
-                 has_route, roam_at) = snapshot;
+        monster_ids = guard.world.monsters.keys().copied().collect();
+    }
 
-            let target = players.iter()
-                .filter(|(sid, _, px, py, pk)| !hidden_players.contains(sid)
-                    && (mx - *px).abs().max((my - *py).abs()) <= view
-                    && monster_can_target_player(
-                        ai, *pk, crate::pk::in_safe_zone(&guard, &current_map, *px, *py)))
-                .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
-                .copied();
-            // 最近玩家距离：远处怪物不做无意义的空闲巡逻（节省全图几千只怪的 AI/广播）。
-            let nearest_player = players.iter()
-                .map(|(_, _, px, py, _)| (mx - *px).abs().max((my - *py).abs()))
-                .min();
-
-            let move_ready = last_move
-                .map(|last| now.duration_since(last) >= Duration::from_millis(move_speed_ms as u64))
-                .unwrap_or(true);
-            let Some((session_id, player_object_id, px, py, _pk)) = target else {
-                // 有巡逻路线的怪沿路线行走（C# `ProcessRoam` 优先调用 `ProcessRoute`），
-                // 带 ROUTE 的守卫/弓箭护卫按原版 `CanMove` 允许移动；不走随机闲逛。
-                if has_route {
-                    let route_ready = roam_at.map(|at| now >= at).unwrap_or(true);
-                    if move_speed_ms > 0 && route_ready {
-                        if let Some((nx, ny, direction)) =
-                            process_route(&mut guard, &grid, id, &players, now, move_ready, roll)
-                        {
-                            broadcast.push(ServerMessage::ObjectWalk {
-                                object_id: id, x: nx, y: ny, direction,
-                            });
-                        }
-                    }
-                    continue;
-                }
-                // 附近有玩家时按数据库移动速度小幅巡逻，保持地图有生气；
-                // 视野外的怪保持静止，玩家走近后自然恢复巡逻。
-                let awake = nearest_player.map(|d| d <= view.max(16) + 4).unwrap_or(false);
-                if awake && move_speed_ms > 0 && move_ready && roll.is_multiple_of(8) {
-                    let direction = ((roll >> 3) % 8) as u8;
-                    let (dx, dy) = step(direction);
-                    let (nx, ny) = (mx + dx, my + dy);
-                    let near_spawn = (nx - sx).abs() <= spread && (ny - sy).abs() <= spread;
-                    if near_spawn && grid.is_walkable(nx, ny) && !guard.monster_cell_taken(nx, ny) {
-                        if let Some(monster) = guard.world.monsters.get_mut(&id) {
-                            monster.direction = direction;
-                            monster.x = nx;
-                            monster.y = ny;
-                            monster.last_move = Some(now);
-                        }
-                        guard.world.occupancy_move((mx, my), (nx, ny));
-                        broadcast.push(ServerMessage::ObjectWalk {
-                            object_id: id, x: nx, y: ny, direction,
-                        });
-                    }
-                }
-                continue;
-            };
-
-            let distance = (mx - px).abs().max((my - py).abs());
-            let direction = direction_towards(px - mx, py - my);
-            if let Some(monster) = guard.world.monsters.get_mut(&id) {
-                monster.direction = direction;
-            }
-
-            let attack_range = monster_attack_range(ai, view);
-            if distance <= attack_range {
-                let ready = last_attack
-                    .map(|last| now.duration_since(last) >= Duration::from_millis(attack_speed_ms as u64))
-                    .unwrap_or(true);
-                if !ready {
-                    continue;
-                }
-                if let Some(monster) = guard.world.monsters.get_mut(&id) {
-                    monster.last_attack = Some(now);
-                }
-                let damage = ((monster_attack_damage(min_dc, max_dc, monster_level, ai, roll) as f32)
-                    * crate::magic::session_damage_rate(&guard, session_id)) as i32;
-                if matches!(ai, 57 | 113) {
-                    // C# TownArcher/ArcherGuard 用远程动画，不播放近战挥刀。
-                    broadcast.push(ServerMessage::ObjectRangeAttack {
-                        object_id: id, x: mx, y: my, direction,
-                        target_id: player_object_id, target_x: px, target_y: py, spell: 0,
-                    });
-                } else {
-                    broadcast.push(ServerMessage::ObjectAttack {
-                        object_id: id, x: mx, y: my, direction, spell: 0, level: 1, kind: 0,
-                    });
-                }
-                broadcast.push(ServerMessage::ObjectStruck {
-                    object_id: player_object_id, attacker_id: id, x: px, y: py, direction,
-                });
-                broadcast.push(ServerMessage::DamageIndicator {
-                    damage, kind: 0, object_id: player_object_id,
-                });
-                direct.push((session_id, ServerMessage::Struck { attacker_id: id }));
-                let (account, char_index) = {
-                    let Some(session) = guard.sessions.get(&session_id) else { continue };
-                    (session.account.clone(), session.char_index)
-                };
-                // C# `HumanObject.Attacked`：EnergyShield 概率回血（在扣血前结算）。
-                crate::magic::apply_energy_shield_heal(&mut guard, session_id);
-                let mut died = false;
-                if let Some(character) = account.as_ref()
-                    .and_then(|name| guard.accounts.get_mut(name))
-                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
-                {
-                    character.hp -= damage;
-                    died = character.hp <= 0;
-                    if !died {
-                        direct.push((session_id, ServerMessage::HealthChanged {
-                            hp: character.hp, mp: character.mp,
-                        }));
-                    }
-                }
-                if died {
-                    crate::pk::handle_player_death(&mut guard, session_id, &mut direct, &mut broadcast, &mut logs);
-                } else if let Some(acc) = account.as_deref() {
-                    if let Some((message, stats)) =
-                        crate::items::damage_armour(&mut guard, acc, char_index.unwrap_or(0))
-                    {
-                        direct.push((session_id, message));
-                        if let Some(stats) = stats {
-                            direct.push((session_id, stats));
-                        }
-                    }
-                }
-            } else if move_speed_ms > 0 && move_ready {
-                let (dx, dy) = step(direction);
-                let (nx, ny) = (mx + dx, my + dy);
-                let occupied = guard.monster_cell_taken(nx, ny)
-                    || players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny);
-                if grid.is_walkable(nx, ny) && !occupied {
-                    if let Some(monster) = guard.world.monsters.get_mut(&id) {
-                        monster.x = nx;
-                        monster.y = ny;
-                        monster.last_move = Some(now);
-                    }
-                    guard.world.occupancy_move((mx, my), (nx, ny));
-                    broadcast.push(ServerMessage::ObjectWalk {
-                        object_id: id, x: nx, y: ny, direction,
-                    });
-                }
-            }
+    // 怪物 AI 分片执行：每片重新获取全局状态锁，片间把已产生的广播发出，
+    // 让玩家移动/施法/聊天等网络线程可以在片间获得锁，避免整图 tick 一次性独占全局锁。
+    for chunk in monster_ids.chunks(MONSTER_TICK_BATCH) {
+        let mut guard = state.lock_recover();
+        // 分片之间可能发生玩家切图/激活世界切换；活动地图变化则中止剩余分片，等下个 tick 继续。
+        if guard.current_map != current_map {
+            break;
         }
-        broadcast_locked(&mut guard, broadcast, None);
-        // 视野同步：怪物移动/刷出/死亡或者掉落变化后，让同图玩家的可见集合与 ±DATA_RANGE 对齐。
-        let map_sessions: Vec<u64> = guard.sessions.values()
-            .filter(|s| s.stage == Stage::Game && s.world_ready
-                && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
-            .map(|s| s.id)
-            .collect();
-        // 一次 tick 只建一份空间桶索引，供同图全部玩家查询邻近实体：
-        // 把原来的 O(玩家数 × 全图怪物数) 降为 O(怪物数 + 玩家数 × 附近实体数)。
-        sync_map_player_visibility(&mut guard, &map_sessions);
+        process_monster_batch(
+            &mut guard, chunk, now, &grid, &players, &hidden_players, &current_map,
+            &mut direct, &mut broadcast, &mut logs,
+        );
+        if !broadcast.is_empty() {
+            broadcast_locked(&mut guard, std::mem::take(&mut broadcast), None);
+        }
+    }
+    // 视野同步单独放在一个短锁内完成。
+    {
+        let mut guard = state.lock_recover();
+        if guard.current_map == current_map {
+            let map_sessions: Vec<u64> = guard.sessions.values()
+                .filter(|s| s.stage == Stage::Game && s.world_ready
+                    && guard.character_map(s.id).as_deref() == Some(guard.current_map.as_str()))
+                .map(|s| s.id)
+                .collect();
+            // 一次 tick 只建一份空间桶索引，供同图全部玩家查询邻近实体：
+            // 把原来的 O(玩家数 × 全图怪物数) 降为 O(怪物数 + 玩家数 × 附近实体数)。
+            sync_map_player_visibility(&mut guard, &map_sessions);
+        }
     }
 
     for (id, message) in direct {
@@ -1968,6 +1844,179 @@ fn tick_active(state: &SharedState) -> Vec<String> {
         }
     }
     logs
+}
+
+/// 处理一批怪物 AI（世界 tick 分片执行：每片重新获取全局状态锁，片间让网络/持久化线程插入）。
+#[allow(clippy::too_many_arguments)]
+fn process_monster_batch(
+    guard: &mut RuntimeState,
+    ids: &[u32],
+    now: Instant,
+    grid: &MapGrid,
+    players: &[(u64, u32, i32, i32, i32)],
+    hidden_players: &HashSet<u64>,
+    current_map: &str,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    for &id in ids {
+        let roll = guard.rand();
+        // 一次性取出快照，后续随机/查表都不与 monster 的可变借用冲突。
+        let snapshot = {
+            let Some(m) = guard.world.monsters.get(&id) else { continue };
+            if m.is_pet || now < m.wake_at { continue; }
+            if crate::magic::monster_incapacitated(m, guard.time_ms) { continue; }
+            (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
+             m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
+             m.last_move, m.attack_speed_ms, m.move_speed_ms,
+             !m.route.is_empty(), m.roam_at)
+        };
+        let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, ai, last_attack,
+             sx, sy, spread, last_move, attack_speed_ms, move_speed_ms,
+             has_route, roam_at) = snapshot;
+
+        let target = players.iter()
+            .filter(|(sid, _, px, py, pk)| !hidden_players.contains(sid)
+                && (mx - *px).abs().max((my - *py).abs()) <= view
+                && monster_can_target_player(
+                    ai, *pk, crate::pk::in_safe_zone(guard, current_map, *px, *py)))
+            .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
+            .copied();
+        // 最近玩家距离：远处怪物不做无意义的空闲巡逻（节省全图几千只怪的 AI/广播）。
+        let nearest_player = players.iter()
+            .map(|(_, _, px, py, _)| (mx - *px).abs().max((my - *py).abs()))
+            .min();
+
+        let move_ready = last_move
+            .map(|last| now.duration_since(last) >= Duration::from_millis(move_speed_ms as u64))
+            .unwrap_or(true);
+        let Some((session_id, player_object_id, px, py, _pk)) = target else {
+            // 有巡逻路线的怪沿路线行走（C# `ProcessRoam` 优先调用 `ProcessRoute`），
+            // 带 ROUTE 的守卫/弓箭护卫按原版 `CanMove` 允许移动；不走随机闲逛。
+            if has_route {
+                let route_ready = roam_at.map(|at| now >= at).unwrap_or(true);
+                if move_speed_ms > 0 && route_ready {
+                    if let Some((nx, ny, direction)) =
+                        process_route(guard, grid, id, players, now, move_ready, roll)
+                    {
+                        broadcast.push(ServerMessage::ObjectWalk {
+                            object_id: id, x: nx, y: ny, direction,
+                        });
+                    }
+                }
+                continue;
+            }
+            // 附近有玩家时按数据库移动速度小幅巡逻，保持地图有生气；
+            // 视野外的怪保持静止，玩家走近后自然恢复巡逻。
+            let awake = nearest_player.map(|d| d <= view.max(16) + 4).unwrap_or(false);
+            if awake && move_speed_ms > 0 && move_ready && roll.is_multiple_of(8) {
+                let direction = ((roll >> 3) % 8) as u8;
+                let (dx, dy) = step(direction);
+                let (nx, ny) = (mx + dx, my + dy);
+                let near_spawn = (nx - sx).abs() <= spread && (ny - sy).abs() <= spread;
+                if near_spawn && grid.is_walkable(nx, ny) && !guard.monster_cell_taken(nx, ny) {
+                    if let Some(monster) = guard.world.monsters.get_mut(&id) {
+                        monster.direction = direction;
+                        monster.x = nx;
+                        monster.y = ny;
+                        monster.last_move = Some(now);
+                    }
+                    guard.world.occupancy_move((mx, my), (nx, ny));
+                    broadcast.push(ServerMessage::ObjectWalk {
+                        object_id: id, x: nx, y: ny, direction,
+                    });
+                }
+            }
+            continue;
+        };
+
+        let distance = (mx - px).abs().max((my - py).abs());
+        let direction = direction_towards(px - mx, py - my);
+        if let Some(monster) = guard.world.monsters.get_mut(&id) {
+            monster.direction = direction;
+        }
+
+        let attack_range = monster_attack_range(ai, view);
+        if distance <= attack_range {
+            let ready = last_attack
+                .map(|last| now.duration_since(last) >= Duration::from_millis(attack_speed_ms as u64))
+                .unwrap_or(true);
+            if !ready {
+                continue;
+            }
+            if let Some(monster) = guard.world.monsters.get_mut(&id) {
+                monster.last_attack = Some(now);
+            }
+            let damage = ((monster_attack_damage(min_dc, max_dc, monster_level, ai, roll) as f32)
+                * crate::magic::session_damage_rate(guard, session_id)) as i32;
+            if matches!(ai, 57 | 113) {
+                // C# TownArcher/ArcherGuard 用远程动画，不播放近战挥刀。
+                broadcast.push(ServerMessage::ObjectRangeAttack {
+                    object_id: id, x: mx, y: my, direction,
+                    target_id: player_object_id, target_x: px, target_y: py, spell: 0,
+                });
+            } else {
+                broadcast.push(ServerMessage::ObjectAttack {
+                    object_id: id, x: mx, y: my, direction, spell: 0, level: 1, kind: 0,
+                });
+            }
+            broadcast.push(ServerMessage::ObjectStruck {
+                object_id: player_object_id, attacker_id: id, x: px, y: py, direction,
+            });
+            broadcast.push(ServerMessage::DamageIndicator {
+                damage, kind: 0, object_id: player_object_id,
+            });
+            direct.push((session_id, ServerMessage::Struck { attacker_id: id }));
+            let (account, char_index) = {
+                let Some(session) = guard.sessions.get(&session_id) else { continue };
+                (session.account.clone(), session.char_index)
+            };
+            // C# `HumanObject.Attacked`：EnergyShield 概率回血（在扣血前结算）。
+            crate::magic::apply_energy_shield_heal(guard, session_id);
+            let mut died = false;
+            if let Some(character) = account.as_ref()
+                .and_then(|name| guard.accounts.get_mut(name))
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
+            {
+                character.hp -= damage;
+                died = character.hp <= 0;
+                if !died {
+                    direct.push((session_id, ServerMessage::HealthChanged {
+                        hp: character.hp, mp: character.mp,
+                    }));
+                }
+            }
+            if died {
+                crate::pk::handle_player_death(guard, session_id, direct, broadcast, logs);
+            } else if let Some(acc) = account.as_deref() {
+                if let Some((message, stats)) =
+                    crate::items::damage_armour(guard, acc, char_index.unwrap_or(0))
+                {
+                    direct.push((session_id, message));
+                    if let Some(stats) = stats {
+                        direct.push((session_id, stats));
+                    }
+                }
+            }
+        } else if move_speed_ms > 0 && move_ready {
+            let (dx, dy) = step(direction);
+            let (nx, ny) = (mx + dx, my + dy);
+            let occupied = guard.monster_cell_taken(nx, ny)
+                || players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny);
+            if grid.is_walkable(nx, ny) && !occupied {
+                if let Some(monster) = guard.world.monsters.get_mut(&id) {
+                    monster.x = nx;
+                    monster.y = ny;
+                    monster.last_move = Some(now);
+                }
+                guard.world.occupancy_move((mx, my), (nx, ny));
+                broadcast.push(ServerMessage::ObjectWalk {
+                    object_id: id, x: nx, y: ny, direction,
+                });
+            }
+        }
+    }
 }
 
 /// 供监听线程使用的便捷别名，保持 net.rs 的调用简洁。

@@ -28,11 +28,12 @@ use sdl3::render::Canvas;
 use sdl3::video::Window;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -319,58 +320,113 @@ impl RectContains for Rect {
 // 网络
 // ---------------------------------------------------------------------------
 
+/// 入站队列上限：进图时上千个 ObjectMonster 包也在此预算内；写满后网络线程阻塞读 socket，
+/// 形成对服务端的背压（服务端出站队列本身有界），不会无限占用客户端内存。
+const NET_INBOUND_CAPACITY: usize = 4096;
+/// 出站队列上限：UI 发送不阻塞；队列满/写线程退出时丢弃并记日志。
+const NET_OUTBOUND_CAPACITY: usize = 256;
+/// 每帧处理入站消息的时间预算与条数上限：初始化大包分摊到多帧，避免单帧卡顿。
+const NETWORK_PUMP_BUDGET: Duration = Duration::from_millis(6);
+const NETWORK_PUMP_MAX_EVENTS: usize = 256;
+
 struct NetClient {
-    outbound: Sender<Vec<u8>>,
+    outbound: SyncSender<Vec<u8>>,
     inbound: Receiver<Result<ServerMessage, String>>,
+    /// 网络线程 → SDL 主循环的唤醒标记：置位时已向 SDL 事件队列推送 NetworkWake。
+    wake_pending: Arc<AtomicBool>,
 }
 
+/// SDL 自定义事件：网络线程收到入站数据后用它唤醒处于阻塞等待的主循环。
+struct NetworkWake;
+
 impl NetClient {
+    /// 测试用：无 SDL 唤醒事件源。
+    #[cfg(test)]
     fn connect(host: &str, port: u16) -> Result<Self, String> {
+        Self::connect_with_wake(host, port, None)
+    }
+
+    fn connect_with_wake(
+        host: &str,
+        port: u16,
+        wake: Option<sdl3::event::EventSender>,
+    ) -> Result<Self, String> {
         let mut stream = TcpStream::connect((host, port))
             .map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
         stream.set_nodelay(true).ok();
         let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
-        let (outbound, outgoing_rx) = mpsc::channel::<Vec<u8>>();
-        let (inbound_tx, inbound) = mpsc::channel::<Result<ServerMessage, String>>();
+        let (outbound, outgoing_rx) = mpsc::sync_channel::<Vec<u8>>(NET_OUTBOUND_CAPACITY);
+        let (inbound_tx, inbound) =
+            mpsc::sync_channel::<Result<ServerMessage, String>>(NET_INBOUND_CAPACITY);
+        let wake_pending = Arc::new(AtomicBool::new(false));
 
         thread::spawn(move || {
             for bytes in outgoing_rx {
                 if stream.write_all(&bytes).is_err() { break; }
             }
         });
+        let reader_wake = Arc::clone(&wake_pending);
         thread::spawn(move || {
             let mut buffer = Vec::new();
             let mut chunk = [0u8; 8192];
+            let notify = |pending: &Arc<AtomicBool>| {
+                if let Some(sender) = &wake {
+                    // 合并唤醒：同一批尚未被 UI 消费的消息只推一个 SDL 事件。
+                    if !pending.swap(true, Ordering::AcqRel) {
+                        let _ = sender.push_custom_event(NetworkWake);
+                    }
+                }
+            };
             loop {
                 match reader.read(&mut chunk) {
-                    Ok(0) => { let _ = inbound_tx.send(Err("服务器已关闭连接".into())); break; }
+                    Ok(0) => {
+                        let _ = inbound_tx.send(Err("服务器已关闭连接".into()));
+                        notify(&reader_wake);
+                        break;
+                    }
                     Ok(n) => {
                         buffer.extend_from_slice(&chunk[..n]);
                         let frames = match protocol::take_frames(&mut buffer) {
                             Ok(frames) => frames,
-                            Err(e) => { let _ = inbound_tx.send(Err(e)); break; }
+                            Err(e) => {
+                                let _ = inbound_tx.send(Err(e));
+                                notify(&reader_wake);
+                                break;
+                            }
                         };
                         for (id, body) in frames {
                             match protocol::decode_server(id, &body) {
                                 Ok(Some(message)) => {
+                                    // 队列满时阻塞等待 UI 消费：socket 不再读取，形成背压。
                                     if inbound_tx.send(Ok(message)).is_err() { return; }
+                                    notify(&reader_wake);
                                 }
                                 Ok(None) => {}
-                                Err(e) => { let _ = inbound_tx.send(Err(format!("解析包 {id} 失败：{e}"))); }
+                                Err(e) => {
+                                    let _ = inbound_tx.send(Err(format!("解析包 {id} 失败：{e}")));
+                                    notify(&reader_wake);
+                                }
                             }
                         }
                     }
-                    Err(e) => { let _ = inbound_tx.send(Err(format!("读包失败：{e}"))); break; }
+                    Err(e) => {
+                        let _ = inbound_tx.send(Err(format!("读包失败：{e}")));
+                        notify(&reader_wake);
+                        break;
+                    }
                 }
             }
         });
-        Ok(Self { outbound, inbound })
+        Ok(Self { outbound, inbound, wake_pending })
     }
 
     fn send(&self, message: ClientMessage) {
         match message.try_encode() {
             Ok(bytes) => {
-                let _ = self.outbound.send(bytes);
+                // UI 线程不能被网络写阻塞：队列满/写线程退出时丢弃并记录。
+                if self.outbound.try_send(bytes).is_err() {
+                    eprintln!("[网络] 发送队列已满或写线程已退出，消息被丢弃");
+                }
             }
             Err(error) => eprintln!("[网络] 消息编码失败，未发送：{error}"),
         }
@@ -931,6 +987,9 @@ struct App {
     game_data_page: usize,
     /// Shift 修饰键状态（原版 `CMain.Shift`：Shift+左键拆分堆叠）。
     shift_down: bool,
+    /// SDL 事件子系统：每次建立连接时由它创建 EventSender 交给网络线程，
+    /// 收到入站包后推 NetworkWake 自定义事件唤醒主循环。
+    sdl_events: Option<sdl3::EventSubsystem>,
     /// 测试用出站包观测队列（生产构建不记录，避免额外拷贝）。
     #[cfg(test)]
     test_sent: RefCell<Vec<ClientMessage>>,
@@ -1006,6 +1065,7 @@ impl App {
             mail_compose_text: String::new(), show_mail_compose: false, mail_read: None,
             show_game_data: false, game_data_tab: 0, game_data_page: 0,
             shift_down: false,
+            sdl_events: None,
             #[cfg(test)]
             test_sent: RefCell::new(Vec::new()),
         }
@@ -1056,7 +1116,8 @@ impl App {
             return;
         }
         self.next_connect_at = now + Duration::from_secs(5);
-        match NetClient::connect(&self.host, self.port) {
+        let wake = self.sdl_events.as_ref().map(|events| events.event_sender());
+        match NetClient::connect_with_wake(&self.host, self.port, wake) {
             Ok(net) => {
                 self.net = Some(net);
                 self.status = format!("正在连接服务器 {}:{}…", self.host, self.port);
@@ -2697,10 +2758,15 @@ impl App {
         }
     }
 
-    fn pump_network(&mut self) {
+    /// 泵出入站消息：每帧限制处理条数与时间预算，进图初始化的大量对象包会分摊到多帧；
+    /// 返回本轮是否处理过网络事件（主循环据此决定是否需要重绘）。
+    fn pump_network(&mut self) -> bool {
+        let started = Instant::now();
         let mut events = Vec::new();
         if let Some(net) = &self.net {
-            for _ in 0..128 {
+            // 清空唤醒标记：之后若网络线程再入队新消息会重新推 SDL 事件。
+            net.wake_pending.store(false, Ordering::Release);
+            for _ in 0..NETWORK_PUMP_MAX_EVENTS {
                 match net.inbound.try_recv() {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
@@ -2709,9 +2775,14 @@ impl App {
                         break;
                     }
                 }
+                if started.elapsed() >= NETWORK_PUMP_BUDGET {
+                    break;
+                }
             }
         }
+        let handled = !events.is_empty();
         for event in events { self.handle_event(event); }
+        handled
     }
 
     /// 处理一次施法：切换施法动作（C# `MirAction.Spell`）、挂上 Magic 图库特效并播放施法音效。
@@ -6293,7 +6364,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut canvas: Canvas<Window> = window.into_canvas();
     let creator = canvas.texture_creator();
 
+    // 注册网络唤醒自定义事件：网络线程收到入站包后推此事件，主循环阻塞等待时会被立即唤醒。
+    let event_subsystem = sdl.event()?;
+    event_subsystem.register_custom_event::<NetworkWake>()?;
     let mut app = App::new(host, port, resources, maps);
+    app.sdl_events = Some(event_subsystem);
     app.gfx.set_creator(creator);
     // 音效设备初始化失败时保持静音，不影响游戏主流程（同 C# Sdl3Audio.Ready 判断）。
     if let Ok(audio) = sdl.audio() {
@@ -6307,8 +6382,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut event_pump = sdl.event_pump()?;
     let mut text_input_on = false;
+    let mut pending_events: VecDeque<Event> = VecDeque::new();
+    let mut first_frame = true;
     'running: loop {
-        for event in event_pump.poll_iter() {
+        let frame_start = Instant::now();
+        // 处理上一轮 wait_event_timeout 拿到的事件 + 当前队列里的全部事件。
+        let mut events: Vec<Event> = pending_events.drain(..).collect();
+        events.extend(event_pump.poll_iter());
+        let any_sdl_event = !events.is_empty();
+        for event in events {
             match event {
                 Event::Quit { .. } => break 'running,
                 Event::KeyDown { keycode: Some(Keycode::LShift | Keycode::RShift), .. } => {
@@ -6401,18 +6483,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let now = Instant::now();
+        let before_screen = app.screen;
         app.ensure_login_connection(now);
-        app.pump_network();
+        let had_network = app.pump_network();
         if let Some(sound) = &app.sound { sound.update(); }
-        app.update_mouse_movement(now);
-        app.update_auto_attack(now);
-        app.tick_animation();
-        match app.screen {
-            Screen::Login => app.draw_login(&mut canvas),
-            Screen::Select => app.draw_select(&mut canvas),
-            Screen::Game => app.draw_game(&mut canvas),
+        // 选人/游戏画面含持续动画，保持逐帧绘制；登录页静态空闲时由事件/网络唤醒驱动，
+        // 仅保留 250ms 心跳用于连接重试与后台音乐更新，不再固定 16ms 空转重绘。
+        let continuous = app.screen != Screen::Login;
+        let should_draw = first_frame || any_sdl_event || had_network || continuous
+            || app.screen != before_screen;
+        if should_draw {
+            first_frame = false;
+            app.update_mouse_movement(now);
+            app.update_auto_attack(now);
+            app.tick_animation();
+            match app.screen {
+                Screen::Login => app.draw_login(&mut canvas),
+                Screen::Select => app.draw_select(&mut canvas),
+                Screen::Game => app.draw_game(&mut canvas),
+            }
         }
-        thread::sleep(Duration::from_millis(16));
+        let wait = if continuous {
+            Duration::from_millis(16).saturating_sub(frame_start.elapsed())
+        } else if any_sdl_event || had_network || should_draw {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(250)
+        };
+        if wait.is_zero() {
+            std::thread::yield_now();
+            continue;
+        }
+        // 阻塞等待下一个 SDL 事件（网络线程推的 NetworkWake 会立即唤醒）；
+        // 超时用于动画下一帧或登录页连接重试心跳，不再固定 sleep 空转。
+        if let Some(event) = event_pump.wait_event_timeout(wait) {
+            pending_events.push_back(event);
+        }
     }
     Ok(())
 }

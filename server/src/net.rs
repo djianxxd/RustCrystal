@@ -2,9 +2,7 @@
 //! 包 ID 与字段顺序沿用 Crystal，旧客户端也能走完握手与登录。
 
 use crate::lock_ext::LockExt;
-use crate::state::{
-    hash_password, RuntimeState, SessionOutbox, Stage, SESSION_OUTBOX_CAPACITY,
-};
+use crate::state::{RuntimeState, SessionOutbox, Stage, SESSION_OUTBOX_CAPACITY};
 use rustcrystal_common::data::{load_map_grid, MapGrid, MapInfoEntry};
 use rustcrystal_common::protocol::{self, ClientMessage, ServerMessage};
 use std::io::{Read, Write};
@@ -412,10 +410,9 @@ fn handle(
                 } else if guard.accounts.contains_key(&account) {
                     7
                 } else {
-                    guard.accounts.insert(account.clone(), crate::state::Account {
-                        password_hash: hash_password(&password),
-                        ..Default::default()
-                    });
+                    let mut new_account = crate::state::Account::default();
+                    crate::state::set_password(&mut new_account, &password);
+                    guard.accounts.insert(account.clone(), new_account);
                     guard.save_account(&account);
                     8
                 }
@@ -435,10 +432,10 @@ fn handle(
                 } else if !valid_password(&new_password) {
                     3
                 } else if let Some(account_data) = guard.accounts.get_mut(&account) {
-                    if account_data.password_hash != hash_password(&current_password) {
+                    if !crate::state::verify_password(account_data, &current_password) {
                         5
                     } else {
-                        account_data.password_hash = hash_password(&new_password);
+                        crate::state::set_password(account_data, &new_password);
                         changed = true;
                         6
                     }
@@ -489,6 +486,7 @@ fn handle(
             // “是否已在线”的检查与 session.account/stage 的赋值必须在同一次加锁内完成，
             // 否则两个连接同时登录同一账号时可能都通过检查，随后争用同一角色。
             // 返回值：(characters, rejected, duplicate_login)
+            let auth_key = format!("login:{}", account.to_ascii_lowercase());
             let (characters, rejected, duplicate_login) = {
                 let mut guard = state.lock_recover();
                 let account_in_use = guard.sessions.values().any(|s| {
@@ -496,30 +494,47 @@ fn handle(
                         && s.stage != Stage::Login
                         && s.account.as_deref() == Some(account.as_str())
                 });
-                if account_in_use {
+                if guard.auth_throttled(&auth_key) {
+                    // 连续失败已达上限且仍在锁定窗口内：直接拒绝，不再尝试验证密码。
+                    (Vec::new(), true, false)
+                } else if account_in_use {
                     (Vec::new(), false, true)
                 } else if !guard.accounts.contains_key(&account) {
                     if !guard.allow_new_account {
+                        guard.record_auth_failure(&auth_key);
                         (Vec::new(), true, false)
                     } else {
                         push_log(logs, format!("[账号] 首次登录，自动创建 {account}"));
-                        guard.accounts.insert(account.clone(), crate::state::Account {
-                            password_hash: hash_password(&password),
-                            ..Default::default()
-                        });
+                        let mut new_account = crate::state::Account::default();
+                        crate::state::set_password(&mut new_account, &password);
+                        guard.accounts.insert(account.clone(), new_account);
                         if let Some(session) = guard.sessions.get_mut(&session_id) {
                             session.account = Some(account.clone());
                             session.stage = Stage::Select;
                         }
+                        guard.clear_auth_failure(&auth_key);
                         (Vec::new(), false, false)
                     }
                 } else {
                     let password_ok = guard.accounts.get(&account)
-                        .map(|a| a.password_hash == hash_password(&password))
+                        .map(|a| crate::state::verify_password(a, &password))
                         .unwrap_or(false);
                     if !password_ok {
+                        guard.record_auth_failure(&auth_key);
                         (Vec::new(), true, false)
                     } else {
+                        // 旧版 FNV 散列登录成功即原地升级为 Argon2id 并清零旧散列；
+                        // 随后落到选人界面，增量持久化会写入升级后的账号。
+                        let upgraded = if let Some(account_data) = guard.accounts.get_mut(&account) {
+                            if account_data.password_hash_v2.is_none() {
+                                crate::state::set_password(account_data, &password);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         let (chars, admin) = {
                             let acc = guard.accounts.get(&account).unwrap();
                             (acc.characters.iter().map(|c| c.to_select_info()).collect(),
@@ -530,6 +545,10 @@ fn handle(
                             session.stage = Stage::Select;
                             // C# `PlayerObject` 构造：Account.AdminAccount 为真时自动 IsGM = true。
                             session.is_gm = admin;
+                        }
+                        guard.clear_auth_failure(&auth_key);
+                        if upgraded {
+                            guard.save_account(&account);
                         }
                         (chars, false, false)
                     }
