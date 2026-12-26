@@ -134,7 +134,7 @@ impl SoundList {
                 let line = line.split(';').next().unwrap_or("").trim();
                 if line.is_empty() { continue; }
                 // 原版格式：`10001:  1.wav`，也可能用 Tab 分隔。
-                let parts: Vec<&str> = line.split(|c| c == ':' || c == '\t')
+                let parts: Vec<&str> = line.split([':', '\t'])
                     .map(str::trim).filter(|s| !s.is_empty()).collect();
                 if parts.len() < 2 { continue; }
                 if let Ok(index) = parts[0].parse::<i32>() {

@@ -7,6 +7,7 @@
 //! 逐条发会在进图瞬间产生数千帧，既慢又会干扰进图包的顺序。每批控制在
 //! 单帧 60KB 以内（`protocol::framed` 上限 64KB）。
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, send, SharedLog, SharedState};
 use rustcrystal_common::data::MapInfoEntry;
 use rustcrystal_common::protocol::{
@@ -43,7 +44,7 @@ pub fn handle_request(
 ) {
     // 快照数据：持锁把定义拷贝出来后分批发送，避免长时间占用主状态锁。
     let (monsters, items, npcs) = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         let monsters: Vec<MonsterDataView> = guard.entities.monsters.values()
             .map(|m| MonsterDataView {
                 id: m.id, name: m.name.clone(), image: m.image, ai: m.ai, effect: m.effect,
@@ -89,7 +90,7 @@ pub fn handle_request(
 }
 
 fn send_monster_batches(data: Vec<MonsterDataView>, session_id: u64, state: &SharedState) {
-    let chunks = ((data.len() + BATCH - 1) / BATCH).max(1) as u16;
+    let chunks = data.len().div_ceil(BATCH).max(1) as u16;
     if data.is_empty() {
         send(state, session_id, ServerMessage::GameData(GameData {
             kind: game_data_kind::MONSTERS, chunk: 0, chunks: 1,
@@ -106,7 +107,7 @@ fn send_monster_batches(data: Vec<MonsterDataView>, session_id: u64, state: &Sha
 }
 
 fn send_item_batches(data: Vec<ItemDataView>, session_id: u64, state: &SharedState) {
-    let chunks = ((data.len() + BATCH - 1) / BATCH).max(1) as u16;
+    let chunks = data.len().div_ceil(BATCH).max(1) as u16;
     if data.is_empty() {
         send(state, session_id, ServerMessage::GameData(GameData {
             kind: game_data_kind::ITEMS, chunk: 0, chunks: 1,
@@ -123,7 +124,7 @@ fn send_item_batches(data: Vec<ItemDataView>, session_id: u64, state: &SharedSta
 }
 
 fn send_spawn_batches(data: Vec<SpawnPointView>, session_id: u64, state: &SharedState) {
-    let chunks = ((data.len() + BATCH - 1) / BATCH).max(1) as u16;
+    let chunks = data.len().div_ceil(BATCH).max(1) as u16;
     if data.is_empty() {
         send(state, session_id, ServerMessage::GameData(GameData {
             kind: game_data_kind::SPAWNS, chunk: 0, chunks: 1,

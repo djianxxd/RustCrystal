@@ -39,6 +39,8 @@ const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 const JSON_CONTENT_TYPE: &str = "application/json; charset=UTF-8";
 const MAX_BATCH_BODY_BYTES: usize = 64 * 1024;
 const CONCURRENCY_WAIT_SECONDS: u64 = 30;
+/// 收到停止信号后等待在途下载自行结束的最长时间；超时由 runtime 丢弃连接强制收尾。
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct ServerStats {
@@ -72,7 +74,8 @@ impl ServerStats {
 struct ServerState {
     config: Arc<GatewayConfig>,
     logger: Arc<RequestLogger>,
-    library: LibraryReader,
+    /// 库读取器会被移入 `spawn_blocking` 任务，因此用 Arc 共享。
+    library: Arc<LibraryReader>,
     endpoint: ListenEndpoint,
     semaphore: Arc<Semaphore>,
     pending: Arc<AtomicUsize>,
@@ -97,14 +100,47 @@ impl Drop for PendingGuard {
     }
 }
 
+/// 访问日志在响应体真正结束（发送完毕/客户端断开）时记录：耗时包含流式传输，
+/// 字节数为实际写出的响应体字节数（HEAD/空响应为 0）。
+struct AccessLog {
+    logger: Arc<RequestLogger>,
+    meta: RequestMeta,
+    started: Instant,
+    status: i32,
+    body_bytes: i64,
+    logged: bool,
+}
+
 struct RequestGuard {
     _permit: OwnedSemaphorePermit,
     pending: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
+    access: Option<AccessLog>,
+}
+
+impl RequestGuard {
+    fn finish(&mut self) {
+        let Some(access) = self.access.as_mut() else { return };
+        if access.logged {
+            return;
+        }
+        access.logged = true;
+        let elapsed_ms = access.started.elapsed().as_millis() as i64;
+        access.logger.access(
+            &access.meta.client_ip,
+            &access.meta.method,
+            &redact_sensitive_query(&access.meta.raw_url),
+            access.status,
+            access.body_bytes,
+            elapsed_ms,
+        );
+    }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
+        // 先补记访问日志，再释放配额。
+        self.finish();
         self.pending.fetch_sub(1, Ordering::AcqRel);
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
@@ -173,7 +209,7 @@ pub async fn serve(
     let state = Arc::new(ServerState {
         config,
         logger,
-        library: LibraryReader::new(),
+        library: Arc::new(LibraryReader::new()),
         endpoint,
         semaphore: Arc::new(Semaphore::new(max_concurrent)),
         pending: Arc::new(AtomicUsize::new(0)),
@@ -184,15 +220,32 @@ pub async fn serve(
     let app = Router::new()
         .fallback(handle_request)
         .with_state(state.clone());
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = shutdown.await;
-    })
-    .await
-    .map_err(|error| format!("HTTP 服务异常退出：{error}"))
+    // 收到停止信号后先优雅等待在途响应；超过 GRACEFUL_SHUTDOWN_TIMEOUT 仍未结束则返回，
+    // 由调用方（runtime 线程）丢弃 Tokio runtime 强制关闭剩余连接，避免 GUI “停止”长时间卡死。
+    let (stopping_tx, stopping_rx) = oneshot::channel::<()>();
+    let graceful = async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.await;
+            let _ = stopping_tx.send(());
+        })
+        .await
+    };
+    tokio::pin!(graceful);
+    let force_stop = async move {
+        if stopping_rx.await.is_ok() {
+            tokio::time::sleep(GRACEFUL_SHUTDOWN_TIMEOUT).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = &mut graceful => result.map_err(|error| format!("HTTP 服务异常退出：{error}")),
+        _ = force_stop => Ok(()),
+    }
 }
 
 async fn handle_request(
@@ -246,10 +299,11 @@ async fn handle_request(
     if total == 1 {
         state.logger.info("已收到第一个请求，网关工作正常");
     }
-    let guard = RequestGuard {
+    let mut guard = RequestGuard {
         _permit: permit,
         pending,
         active: state.stats.active_requests.clone(),
+        access: None,
     };
 
     if state.config.artificial_delay_ms > 0 {
@@ -260,20 +314,21 @@ async fn handle_request(
     }
 
     let started = Instant::now();
-    let (mut response, sent_bytes) =
+    let (mut response, _planned_bytes) =
         process_request(&state, &meta, &method, &headers, &uri, body).await;
     for (name, value) in &state.common_headers {
         response.headers_mut().insert(name.clone(), value.clone());
     }
-    let elapsed_ms = started.elapsed().as_millis() as i64;
-    state.logger.access(
-        &meta.client_ip,
-        &meta.method,
-        &redact_sensitive_query(&meta.raw_url),
-        response.status().as_u16() as i32,
-        sent_bytes,
-        elapsed_ms,
-    );
+    // 访问日志推迟到响应体发送完毕/连接结束时写入（见 RequestGuard::finish），
+    // 这样流式下载的真实耗时与实际写出字节数才能被记录。
+    guard.access = Some(AccessLog {
+        logger: state.logger.clone(),
+        status: response.status().as_u16() as i32,
+        meta,
+        started,
+        body_bytes: 0,
+        logged: false,
+    });
     attach_guard(response, guard)
 }
 
@@ -303,13 +358,19 @@ fn attach_guard(response: Response, guard: RequestGuard) -> Response {
         Box::pin(body.into_data_stream());
     let guarded = stream::unfold(
         (data_stream, Some(guard)),
-        |(mut data_stream, guard)| async move {
+        |(mut data_stream, mut guard)| async move {
             match data_stream.next().await {
                 Some(item) => {
+                    if let Ok(bytes) = &item {
+                        if let Some(access) = guard.as_mut().and_then(|g| g.access.as_mut()) {
+                            access.body_bytes += bytes.len() as i64;
+                        }
+                    }
                     let item = item.map_err(io::Error::other);
                     Some((item, (data_stream, guard)))
                 }
                 None => {
+                    // drop 会调用 RequestGuard::finish：记录真实耗时与已发送字节数。
                     drop(guard);
                     None
                 }
@@ -377,7 +438,7 @@ fn binary_response(status: StatusCode, payload: Vec<u8>, head_only: bool) -> (Re
 }
 
 async fn process_request(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     meta: &RequestMeta,
     method: &Method,
     headers: &HeaderMap,
@@ -434,10 +495,10 @@ async fn process_request(
         return serve_resource_file(state, relative, headers, head_only).await;
     }
     if let Some(relative) = strip_prefix_ci(&route_path, LIBRARY_HEADER_ROUTE_PREFIX) {
-        return serve_library_header(state, relative, head_only);
+        return serve_library_header(state, relative, head_only).await;
     }
     if let Some(relative) = strip_prefix_ci(&route_path, LIBRARY_IMAGE_ROUTE_PREFIX) {
-        return serve_library_image(state, relative, head_only);
+        return serve_library_image(state, relative, head_only).await;
     }
     if is_post && is_batch_images_path {
         if let Some(relative) = strip_prefix_ci(&route_path, LIBRARY_IMAGES_ROUTE_PREFIX) {
@@ -582,8 +643,19 @@ fn fixed_time_equals(supplied: &str, expected: &str) -> bool {
     difference == 0
 }
 
+enum PreparedResource {
+    Ready {
+        path: PathBuf,
+        content_type: &'static str,
+        encoding: Option<&'static str>,
+    },
+    RootMissing,
+    Denied,
+    NotFound,
+}
+
 async fn serve_resource_file(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     relative_path: &str,
     headers: &HeaderMap,
     head_only: bool,
@@ -623,33 +695,75 @@ async fn serve_resource_file(
     if safe_segments.is_empty() {
         return text_response(StatusCode::NOT_FOUND, "not found", head_only);
     }
-    let root = &state.config.resource_root_full_path;
-    if root.as_os_str().is_empty() {
-        return text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "resource root not configured",
-            head_only,
-        );
-    }
-    let full_path = join_inside_root(root, &safe_segments);
-    let Some(full_path) = full_path else {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "bad request: parent traversal denied",
-            head_only,
-        );
-    };
-    match fs::metadata(&full_path) {
-        Ok(metadata) if metadata.is_file() => {}
-        _ => return text_response(StatusCode::NOT_FOUND, "not found", head_only),
-    }
-
     let range_header = header_joined(headers, RANGE.as_str());
     let accept_encoding = header_joined(headers, ACCEPT_ENCODING.as_str());
-    let gzip_path = try_get_precompressed_path(&full_path, &range_header, &accept_encoding);
-    let (path, content_type, encoding) = match gzip_path {
-        Some(path) => (path, JSON_CONTENT_TYPE, Some("gzip")),
-        None => (full_path, BINARY_CONTENT_TYPE, None),
+    let root = state.config.resource_root_full_path.clone();
+    let blocking_range = range_header.clone();
+    // 路径归属/符号链接规范化、metadata、预压缩旁文件探测都是阻塞文件系统调用，
+    // 放进 spawn_blocking，避免占用 Tokio 异步工作线程。
+    let prepared = tokio::task::spawn_blocking(move || -> PreparedResource {
+        if root.as_os_str().is_empty() {
+            return PreparedResource::RootMissing;
+        }
+        let Some(full_path) = join_inside_root(&root, &safe_segments) else {
+            return PreparedResource::Denied;
+        };
+        match fs::metadata(&full_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            _ => return PreparedResource::NotFound,
+        }
+        let gzip_path =
+            try_get_precompressed_path(&full_path, &blocking_range, &accept_encoding);
+        match gzip_path {
+            Some(path) => PreparedResource::Ready {
+                path,
+                content_type: JSON_CONTENT_TYPE,
+                encoding: Some("gzip"),
+            },
+            None => PreparedResource::Ready {
+                path: full_path,
+                content_type: BINARY_CONTENT_TYPE,
+                encoding: None,
+            },
+        }
+    })
+    .await;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            state
+                .logger
+                .error(format!("资源文件定位任务异常退出：{error}"));
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request error",
+                head_only,
+            );
+        }
+    };
+    let (path, content_type, encoding) = match prepared {
+        PreparedResource::Ready {
+            path,
+            content_type,
+            encoding,
+        } => (path, content_type, encoding),
+        PreparedResource::RootMissing => {
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "resource root not configured",
+                head_only,
+            )
+        }
+        PreparedResource::Denied => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "bad request: parent traversal denied",
+                head_only,
+            )
+        }
+        PreparedResource::NotFound => {
+            return text_response(StatusCode::NOT_FOUND, "not found", head_only)
+        }
     };
     match serve_file_body(&path, content_type, encoding, &range_header, head_only).await {
         Ok(result) => result,
@@ -861,7 +975,7 @@ enum LibraryPathStatus {
     NotFound,
 }
 
-fn resolve_library_file(state: &ServerState, raw_segments: &[&str]) -> LibraryPathStatus {
+fn resolve_library_file(root: &Path, raw_segments: &[&str]) -> LibraryPathStatus {
     if raw_segments.is_empty() {
         return LibraryPathStatus::NotFound;
     }
@@ -882,7 +996,7 @@ fn resolve_library_file(state: &ServerState, raw_segments: &[&str]) -> LibraryPa
     if segments.is_empty() {
         return LibraryPathStatus::NotFound;
     }
-    if let Some(path) = try_resolve_library_candidate(state, &segments) {
+    if let Some(path) = try_resolve_library_candidate(root, &segments) {
         return LibraryPathStatus::Ok(path);
     }
     if segments.len() > 1 {
@@ -893,15 +1007,14 @@ fn resolve_library_file(state: &ServerState, raw_segments: &[&str]) -> LibraryPa
             }
         }
         expanded.push(segments[segments.len() - 1].clone());
-        if let Some(path) = try_resolve_library_candidate(state, &expanded) {
+        if let Some(path) = try_resolve_library_candidate(root, &expanded) {
             return LibraryPathStatus::Ok(path);
         }
     }
     LibraryPathStatus::NotFound
 }
 
-fn try_resolve_library_candidate(state: &ServerState, segments: &[String]) -> Option<PathBuf> {
-    let root = &state.config.resource_root_full_path;
+fn try_resolve_library_candidate(root: &Path, segments: &[String]) -> Option<PathBuf> {
     if root.as_os_str().is_empty() {
         return None;
     }
@@ -920,92 +1033,126 @@ fn library_segments(relative_part: &str) -> Vec<&str> {
         .collect()
 }
 
-fn serve_library_header(
-    state: &ServerState,
+async fn serve_library_header(
+    state: &Arc<ServerState>,
     relative_part: &str,
     head_only: bool,
 ) -> (Response, i64) {
-    let raw_segments = library_segments(relative_part);
-    if raw_segments.is_empty() {
-        return text_response(StatusCode::NOT_FOUND, "not found", head_only);
-    }
-    let full_path = match resolve_library_file(state, &raw_segments) {
-        LibraryPathStatus::Ok(path) => path,
-        LibraryPathStatus::BadRequest => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                "bad request: illegal path segment",
+    let root = state.config.resource_root_full_path.clone();
+    let relative = relative_part.to_string();
+    let library = Arc::clone(&state.library);
+    // LibraryReader 使用同步 std::fs 读取/缓存头部；放到阻塞线程池，避免卡住 Tokio worker。
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<Vec<u8>>, LibraryPathStatus> {
+            let raw_segments = library_segments(&relative);
+            if raw_segments.is_empty() {
+                return Ok(None);
+            }
+            let full_path = match resolve_library_file(&root, &raw_segments) {
+                LibraryPathStatus::Ok(path) => path,
+                LibraryPathStatus::BadRequest => return Err(LibraryPathStatus::BadRequest),
+                LibraryPathStatus::NotFound => return Ok(None),
+            };
+            Ok(library.header_payload(&full_path))
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(Some(payload))) => binary_response(StatusCode::OK, payload, head_only),
+        Ok(Ok(None)) => text_response(StatusCode::NOT_FOUND, "not found", head_only),
+        Ok(Err(LibraryPathStatus::BadRequest)) => text_response(
+            StatusCode::BAD_REQUEST,
+            "bad request: illegal path segment",
+            head_only,
+        ),
+        Ok(Err(LibraryPathStatus::NotFound)) => {
+            text_response(StatusCode::NOT_FOUND, "not found", head_only)
+        }
+        Ok(Err(LibraryPathStatus::Ok(_))) => {
+            text_response(StatusCode::NOT_FOUND, "not found", head_only)
+        }
+        Err(error) => {
+            state
+                .logger
+                .error(format!("库头部读取任务异常退出：{error}"));
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request error",
                 head_only,
             )
         }
-        LibraryPathStatus::NotFound => {
-            return text_response(StatusCode::NOT_FOUND, "not found", head_only)
-        }
-    };
-    match state.library.header_payload(&full_path) {
-        Some(payload) => binary_response(StatusCode::OK, payload, head_only),
-        None => text_response(StatusCode::NOT_FOUND, "not found", head_only),
     }
 }
 
-fn serve_library_image(
-    state: &ServerState,
+async fn serve_library_image(
+    state: &Arc<ServerState>,
     relative_part: &str,
     head_only: bool,
 ) -> (Response, i64) {
-    let raw_segments = library_segments(relative_part);
+    let raw_segments: Vec<String> = library_segments(relative_part)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     if raw_segments.len() < 2 {
         return text_response(StatusCode::NOT_FOUND, "not found", head_only);
     }
-    let index_text = urldecode(raw_segments[raw_segments.len() - 1]);
+    let index_text = urldecode(&raw_segments[raw_segments.len() - 1]);
     let frame_index = match index_text.trim().parse::<i32>() {
         Ok(index) if index >= 0 => index,
         _ => return text_response(StatusCode::NOT_FOUND, "not found", head_only),
     };
-    let library_segments = &raw_segments[..raw_segments.len() - 1];
-    let full_path = match resolve_library_file(state, library_segments) {
-        LibraryPathStatus::Ok(path) => path,
-        LibraryPathStatus::BadRequest => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                "bad request: illegal path segment",
+    let root = state.config.resource_root_full_path.clone();
+    let library = Arc::clone(&state.library);
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<Vec<u8>>, LibraryPathStatus> {
+            let library_segments = &raw_segments[..raw_segments.len() - 1];
+            let refs: Vec<&str> = library_segments.iter().map(String::as_str).collect();
+            let full_path = match resolve_library_file(&root, &refs) {
+                LibraryPathStatus::Ok(path) => path,
+                LibraryPathStatus::BadRequest => return Err(LibraryPathStatus::BadRequest),
+                LibraryPathStatus::NotFound => return Ok(None),
+            };
+            Ok(library.image_payload(&full_path, frame_index))
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(Some(payload))) => binary_response(StatusCode::OK, payload, head_only),
+        Ok(Ok(None)) => text_response(StatusCode::NOT_FOUND, "not found", head_only),
+        Ok(Err(LibraryPathStatus::BadRequest)) => text_response(
+            StatusCode::BAD_REQUEST,
+            "bad request: illegal path segment",
+            head_only,
+        ),
+        Ok(Err(LibraryPathStatus::NotFound)) => {
+            text_response(StatusCode::NOT_FOUND, "not found", head_only)
+        }
+        Ok(Err(LibraryPathStatus::Ok(_))) => {
+            text_response(StatusCode::NOT_FOUND, "not found", head_only)
+        }
+        Err(error) => {
+            state
+                .logger
+                .error(format!("库图块读取任务异常退出：{error}"));
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request error",
                 head_only,
             )
         }
-        LibraryPathStatus::NotFound => {
-            return text_response(StatusCode::NOT_FOUND, "not found", head_only)
-        }
-    };
-    match state.library.image_payload(&full_path, frame_index) {
-        Some(payload) => binary_response(StatusCode::OK, payload, head_only),
-        None => text_response(StatusCode::NOT_FOUND, "not found", head_only),
     }
 }
 
 async fn serve_library_images(
-    state: &ServerState,
+    state: &Arc<ServerState>,
     relative_part: &str,
     raw_url: &str,
     headers: &HeaderMap,
     body: Body,
 ) -> (Response, i64) {
-    let raw_segments = library_segments(relative_part);
-    if raw_segments.is_empty() {
+    if library_segments(relative_part).is_empty() {
         return text_response(StatusCode::NOT_FOUND, "not found", false);
     }
-    let full_path = match resolve_library_file(state, &raw_segments) {
-        LibraryPathStatus::Ok(path) => path,
-        LibraryPathStatus::BadRequest => {
-            return text_response(
-                StatusCode::BAD_REQUEST,
-                "bad request: illegal path segment",
-                false,
-            )
-        }
-        LibraryPathStatus::NotFound => {
-            return text_response(StatusCode::NOT_FOUND, "not found", false)
-        }
-    };
 
     let declared = header_value(headers, CONTENT_LENGTH.as_str())
         .and_then(|value| value.trim().parse::<u64>().ok());
@@ -1060,9 +1207,46 @@ async fn serve_library_images(
             false,
         );
     }
-    match state.library.images_batch_payload(&full_path, &frames) {
-        Some(payload) => binary_response(StatusCode::OK, payload, false),
-        None => text_response(StatusCode::NOT_FOUND, "not found", false),
+    let root = state.config.resource_root_full_path.clone();
+    let relative = relative_part.to_string();
+    let library = Arc::clone(&state.library);
+    // 批量帧读取可能逐帧 seek/read，同步 std::fs 调用放到阻塞线程池执行。
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<Vec<u8>>, LibraryPathStatus> {
+            let raw_segments = library_segments(&relative);
+            let full_path = match resolve_library_file(&root, &raw_segments) {
+                LibraryPathStatus::Ok(path) => path,
+                LibraryPathStatus::BadRequest => return Err(LibraryPathStatus::BadRequest),
+                LibraryPathStatus::NotFound => return Ok(None),
+            };
+            Ok(library.images_batch_payload(&full_path, &frames))
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(Some(payload))) => binary_response(StatusCode::OK, payload, false),
+        Ok(Ok(None)) => text_response(StatusCode::NOT_FOUND, "not found", false),
+        Ok(Err(LibraryPathStatus::BadRequest)) => text_response(
+            StatusCode::BAD_REQUEST,
+            "bad request: illegal path segment",
+            false,
+        ),
+        Ok(Err(LibraryPathStatus::NotFound)) => {
+            text_response(StatusCode::NOT_FOUND, "not found", false)
+        }
+        Ok(Err(LibraryPathStatus::Ok(_))) => {
+            text_response(StatusCode::NOT_FOUND, "not found", false)
+        }
+        Err(error) => {
+            state
+                .logger
+                .error(format!("批量帧读取任务异常退出：{error}"));
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request error",
+                false,
+            )
+        }
     }
 }
 

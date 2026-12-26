@@ -1,6 +1,7 @@
 //! NPC 脚本执行器：把 Envir/NPCs 的页/段/条件/动作接到 CallNpc 协议上。
 //! 支持对话按钮、条件分支、金币/物品/经验/技能奖励、商店与 MOVE 换图。
 
+use crate::lock_ext::LockExt;
 use crate::items;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
@@ -153,6 +154,7 @@ fn script_spawn_at(guard: &mut RuntimeState, map: &str, monster_name: &str, coun
         monster.enter_seq = guard.alloc_enter_seq();
         packets.push(crate::world::monster_packet(&monster));
         guard.world.monsters.insert(object_id, monster);
+        guard.world.occupancy_add(px, py);
     }
     crate::world::broadcast_locked_to(guard, packets, map, None);
 }
@@ -198,7 +200,7 @@ pub fn call(
     let mut requested_input: Option<(u32, String)> = None;
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         if session.stage != Stage::Game {
             return;
@@ -345,8 +347,8 @@ pub fn call(
                 "@SELL" => to_session.push(ServerMessage::NpcSell),
                 "@REPAIR" => to_session.push(ServerMessage::NpcRepair { rate: NPC_RATE }),
                 "@SREPAIR" => to_session.push(ServerMessage::NpcSRepair { rate: NPC_RATE }),
-                "@BUYBACK" => {
-                    if goods_on {
+                "@BUYBACK"
+                    if goods_on => {
                         let items = guard.npc_buyback.get(&(npc_object_id, session_id))
                             .map(|list| list.iter()
                                 .map(|item| items::item_view(&guard, item))
@@ -357,7 +359,6 @@ pub fn call(
                             hide_added_stats: false,
                         });
                     }
-                }
                 _ => {}
             }
             log_line = Some(format!("[NPC脚本] {} 与 {} 对话 -> {}", player_name, npc.name, current));
@@ -369,7 +370,7 @@ pub fn call(
             // C# NPCScript.Call:1303：页面执行结束即移除 NPCInputStr。
             session.npc_input_str = None;
         }
-        guard.save();
+        guard.save_session(session_id);
     }
 
     if let Some((npc_id, page)) = requested_input {
@@ -404,7 +405,7 @@ pub fn confirm_input(
         return;
     }
     {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         if session.stage != Stage::Game || session.npc_object_id != Some(npc_id) {
             return;
@@ -415,7 +416,7 @@ pub fn confirm_input(
         }
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_input_str = Some(value.to_string());
         }
@@ -453,7 +454,7 @@ fn storage_access_ok(guard: &RuntimeState, session_id: u64) -> bool {
 /// 只把物品移入空的合法仓储格，背包空槽下标保持不动。
 pub fn store_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
     let response = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let mut success = false;
         if storage_access_ok(&guard, session_id) && from >= 0 && to >= 0 {
             let account_name = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
@@ -493,7 +494,7 @@ pub fn store_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
                     }
                 }
                 if success {
-                    guard.save();
+                    guard.save_account(&account_name);
                 }
             }
         }
@@ -505,7 +506,7 @@ pub fn store_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
 /// C# `C.TakeBackItem(16)` → `S.TakeBackItem(42)`（`PlayerObject.TakeBackItem`）。
 pub fn take_back_item(state: &SharedState, session_id: u64, from: i32, to: i32) {
     let response = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let mut success = false;
         if storage_access_ok(&guard, session_id) && from >= 0 && to >= 0 {
             let account_name = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
@@ -532,7 +533,7 @@ pub fn take_back_item(state: &SharedState, session_id: u64, from: i32, to: i32) 
                     }
                 }
                 if success {
-                    guard.save();
+                    guard.save_account(&account_name);
                 }
             }
         }
@@ -670,7 +671,7 @@ pub(crate) fn format_thousands(n: i32) -> String {
     let len = raw.len();
     let mut out = String::with_capacity(len + len / 3);
     for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 { out.push(','); }
+        if i > 0 && (len - i).is_multiple_of(3) { out.push(','); }
         out.push(ch);
     }
     out
@@ -686,7 +687,7 @@ fn player_name(guard: &RuntimeState, session_id: u64) -> String {
         .unwrap_or_else(|| format!("玩家{session_id}"))
 }
 
-fn character_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut Character> {
+fn character_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Character> {
     let (account, index) = {
         let session = guard.sessions.get(&session_id)?;
         (session.account.clone(), session.char_index)
@@ -809,7 +810,7 @@ fn apply_actions(
         match &action {
             ScriptAction::Break => break,
             ScriptAction::Goto(target) => {
-                if *goto == None {
+                if goto.is_none() {
                     *goto = Some(target.clone());
                 }
             }
@@ -949,12 +950,12 @@ fn apply_actions(
             ScriptAction::SetFlag { index, on } => {
                 if let Some(character) = character_mut(guard, session_id) {
                     if character.set_flag(*index, *on) {
-                        guard.save();
+                        guard.save_session(session_id);
                     }
                 }
             }
             ScriptAction::GivePet { name, count, level } => {
-                for _ in 0..(*count).max(0) {
+                for _ in 0..(*count) {
                     // C# `NPCSegment.Act ActionType.GivePet`：`monInfo == null` 时 return。
                     if !crate::magic::spawn_npc_pet(guard, session_id, name, *level, to_session) {
                         return;
@@ -1053,7 +1054,7 @@ fn apply_actions(
                     }
                 }
                 guard.conquests[ci].repair(*kind, *index);
-                guard.save();
+                guard.save_session(session_id);
             }
             // 展开后的 Raw 已重新解析为具体动作；此处仅作穷尽匹配。
             ScriptAction::Raw(_) => {}
@@ -1210,9 +1211,8 @@ fn original_repair_price(info: &rustcrystal_common::data::ItemInfo, max_dura: u1
     let price = info.price as f32;
     let durability = info.durability as f32;
     let p = (max_dura as f32 * ((price / 2.0) / durability) + price / 2.0).floor() as u64;
-    let cost = p.saturating_mul(count.max(1) as u64)
-        .saturating_sub(original_item_price(info, max_dura, current_dura, count));
-    cost
+    p.saturating_mul(count.max(1) as u64)
+        .saturating_sub(original_item_price(info, max_dura, current_dura, count))
 }
 
 /// 客户端购买商品：`C.BuyItem { ItemIndex = 商品 UniqueID, Count, Type }`。
@@ -1225,7 +1225,7 @@ pub fn buy(
 ) {
     let mut to_session: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         if session.stage != Stage::Game { return; }
         if panel_type != panel_type::BUY && panel_type != panel_type::BUY_SUB { return; }
@@ -1352,7 +1352,7 @@ pub fn buy(
         if let Some(stats) = stats_for_session(&guard, session_id) {
             to_session.push(ServerMessage::CharacterStats(stats));
         }
-        guard.save();
+        guard.save_session(session_id);
     }
     deliver(state, session_id, to_session);
 }
@@ -1361,7 +1361,7 @@ pub fn buy(
 pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
     let mut to_session: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         if session.stage != Stage::Game { return; }
         let Some(npc_object_id) = session.npc_object_id else { return };
@@ -1450,7 +1450,7 @@ pub fn sell(state: &SharedState, session_id: u64, unique_id: u64, count: u16) {
         if let Some(stats) = stats_for_session(&guard, session_id) {
             to_session.push(ServerMessage::CharacterStats(stats));
         }
-        guard.save();
+        guard.save_session(session_id);
     }
     deliver(state, session_id, to_session);
 }
@@ -1460,7 +1460,7 @@ pub fn repair(state: &SharedState, session_id: u64, unique_id: u64, special: boo
     let mut to_session: Vec<ServerMessage> = Vec::new();
     to_session.push(ServerMessage::RepairItem { unique_id });
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         'work: {
             let Some(session) = guard.sessions.get(&session_id) else { break 'work };
             if session.stage != Stage::Game { break 'work; }
@@ -1523,7 +1523,7 @@ pub fn repair(state: &SharedState, session_id: u64, unique_id: u64, special: boo
             if let Some(stats) = stats_for_session(&guard, session_id) {
                 to_session.push(ServerMessage::CharacterStats(stats));
             }
-            guard.save();
+            guard.save_session(session_id);
         }
     }
     deliver(state, session_id, to_session);
@@ -1531,7 +1531,8 @@ pub fn repair(state: &SharedState, session_id: u64, unique_id: u64, special: boo
 
 fn deliver(state: &SharedState, session_id: u64, messages: Vec<ServerMessage>) {
     if messages.is_empty() { return; }
-    if let Ok(guard) = state.lock() {
+    {
+        let guard = state.lock_recover();
         if let Some(session) = guard.sessions.get(&session_id) {
             for message in messages { let _ = session.tx.send(message.encode()); }
         }

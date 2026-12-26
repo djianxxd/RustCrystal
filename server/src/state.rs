@@ -658,6 +658,10 @@ impl SessionOutbox {
 
     /// 非阻塞入队。队列满或写线程已退出时返回 Err，调用方无需等待网络写入。
     pub fn send(&self, data: Vec<u8>) -> Result<(), ()> {
+        // 空帧不是合法的线格式（编码超限时 encode() 会返回空 Vec），不要入队。
+        if data.is_empty() {
+            return Err(());
+        }
         if self.overflowed.load(Ordering::Relaxed) {
             return Err(());
         }
@@ -1044,9 +1048,59 @@ pub struct GameWorld {
     /// 本图刷怪点（按 MapInfo 中有效怪物定义顺序）。
     pub respawns: Vec<RespawnPoint>,
     pub monsters: HashMap<u32, Monster>,
+    /// 怪物占位索引：(x, y) → 该格上的怪物数量（允许多只怪同格）。
+    /// 每次怪物移动的占位检查由 O(怪物数) 线性扫描降为 O(1)。
+    pub occupied_cells: HashMap<(i32, i32), u32>,
+    /// 占位索引是否与 `monsters` 同步；直接批量改动 `monsters`（换图、测试注入）后置 false，
+    /// 下次 `monster_cell_taken` 或世界 tick 开始时重建。
+    pub occupancy_valid: bool,
     pub npcs: HashMap<u32, Npc>,
     pub ground_items: HashMap<u32, GroundItem>,
     pub next_object_id: u32,
+}
+
+impl GameWorld {
+    /// 从当前 `monsters` 全量重建占位计数（每个世界 tick 开始调用一次，确保与任何直接改动同步）。
+    pub fn rebuild_occupancy(&mut self) {
+        self.occupied_cells.clear();
+        for monster in self.monsters.values() {
+            *self.occupied_cells.entry((monster.x, monster.y)).or_insert(0) += 1;
+        }
+        self.occupancy_valid = true;
+    }
+
+    /// 新怪加入 `monsters` 后登记其格子；索引尚未建立时无需处理（首次查询会重建）。
+    pub fn occupancy_add(&mut self, x: i32, y: i32) {
+        if self.occupancy_valid {
+            *self.occupied_cells.entry((x, y)).or_insert(0) += 1;
+        }
+    }
+
+    /// 怪物从 `monsters` 移除后注销其格子。
+    pub fn occupancy_remove(&mut self, x: i32, y: i32) {
+        if !self.occupancy_valid {
+            return;
+        }
+        if let Some(count) = self.occupied_cells.get_mut(&(x, y)) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.occupied_cells.remove(&(x, y));
+            }
+        }
+    }
+
+    /// 怪物从 `from` 移动到 `to` 后同步占位索引。
+    pub fn occupancy_move(&mut self, from: (i32, i32), to: (i32, i32)) {
+        if from != to {
+            self.occupancy_remove(from.0, from.1);
+            self.occupancy_add(to.0, to.1);
+        }
+    }
+
+    /// 查询格子是否被至少一只怪物占据（要求索引有效；由调用方保证已重建或维护）。
+    pub fn occupancy_contains(&self, x: i32, y: i32) -> bool {
+        self.occupied_cells.get(&(x, y)).copied().unwrap_or(0) > 0
+    }
 }
 
 /// 角色完整属性汇总：职业等级基础属性 + 装备属性 + 临时 Buff，
@@ -1378,12 +1432,28 @@ pub struct RuntimeState {
     pub critical_rate_weight: i32,
     pub critical_damage_weight: i32,
     pub max_luck: i32,
-    /// 账号/刷怪进度的后台顺序写入器；`save()` 只投递快照，不阻塞游戏线程。
+    /// 账号/刷怪进度的后台顺序写入器；`save_account*()` 只投递增量快照，不阻塞游戏线程。
     persistence: PersistWorker,
+    /// 自上次生成增量快照以来修改过、等待写入的账号名。
+    dirty_accounts: HashSet<String>,
+    /// 刷怪进度是否有未写入的修改。
+    dirty_respawns: bool,
 }
 
 impl RuntimeState {
+    /// 测试与无界面调用使用；服务端 GUI 走 [`RuntimeState::new_with_reporter`] 注入错误上报。
+    #[allow(dead_code)]
     pub fn new(root: &Path, accounts_path: PathBuf, allow_new_account: bool) -> Self {
+        Self::new_with_reporter(root, accounts_path, allow_new_account, None)
+    }
+
+    /// 允许注入持久化错误上报回调的构造；服务端 GUI 用它把写盘失败显示到界面日志。
+    pub fn new_with_reporter(
+        root: &Path,
+        accounts_path: PathBuf,
+        allow_new_account: bool,
+        reporter: Option<crate::persistence::ErrorReporter>,
+    ) -> Self {
         let accounts = load_accounts(&accounts_path);
         let next_item_unique_id = load_max_item_id(&accounts) + 1;
         let next_mail_id = accounts.values()
@@ -1400,7 +1470,12 @@ impl RuntimeState {
         let item_settings = rustcrystal_common::data::IniConfig::load(
             &root.join("Configs").join("Setup.ini"),
         ).unwrap_or_default();
-        let persistence = PersistWorker::spawn(accounts_path.clone(), respawn_saves_path.clone());
+        let persistence = match reporter {
+            Some(reporter) => PersistWorker::spawn_with_reporter(
+                accounts_path.clone(), respawn_saves_path.clone(), reporter,
+            ),
+            None => PersistWorker::spawn(accounts_path.clone(), respawn_saves_path.clone()),
+        };
         let entities = Arc::new(load_game_entities(root).unwrap_or_default());
         let conquests = load_conquests(root, &entities);
         Self {
@@ -1453,6 +1528,8 @@ impl RuntimeState {
             critical_damage_weight: item_settings.i32("Items", "CriticalDamageWeight", 50).max(1),
             max_luck: item_settings.i32("Items", "MaxLuck", 10).max(1),
             persistence,
+            dirty_accounts: HashSet::new(),
+            dirty_respawns: false,
         }
     }
 
@@ -1903,8 +1980,11 @@ impl RuntimeState {
         min + (self.rand() as i32 % (max - min + 1))
     }
 
-    pub fn monster_cell_taken(&self, x: i32, y: i32) -> bool {
-        self.world.monsters.values().any(|m| m.x == x && m.y == y)
+    pub fn monster_cell_taken(&mut self, x: i32, y: i32) -> bool {
+        if !self.world.occupancy_valid {
+            self.world.rebuild_occupancy();
+        }
+        self.world.occupancy_contains(x, y)
     }
 
     pub fn session_views(&self) -> Vec<SessionView> {
@@ -1918,13 +1998,77 @@ impl RuntimeState {
         views
     }
 
-    pub fn save(&self) {
-        // 锁内只做内存快照；序列化与磁盘 I/O 交给后台单写线程，避免每次交易/拾取都
-        // 让所有连接和 AI tick 等待全量文本重写与 fsync。
-        self.persistence.enqueue(PersistSnapshot {
-            accounts: self.accounts.clone(),
-            respawns: self.respawn_snapshot(),
-        });
+    /// 批量/复杂操作的兼容入口：把所有账号和刷怪进度都标记为脏后生成快照。
+    /// 高频单账号操作应改用 `save_account` / `save_session`，避免在全局锁内克隆全部账号。
+    pub fn save(&mut self) {
+        let all: Vec<String> = self.accounts.keys().cloned().collect();
+        self.dirty_accounts.extend(all);
+        self.dirty_respawns = true;
+        self.flush_dirty_snapshot();
+    }
+
+    /// 单个账号发生变化：只克隆该账号生成增量快照，交给后台单写线程合并落盘。
+    pub fn save_account(&mut self, account: &str) {
+        if self.accounts.contains_key(account) {
+            self.dirty_accounts.insert(account.to_string());
+        }
+        self.flush_dirty_snapshot();
+    }
+
+    /// 同一次操作修改多个账号（如交易双方）：合并成一个增量快照。
+    pub fn save_accounts(&mut self, accounts: &[&str]) {
+        for account in accounts {
+            if self.accounts.contains_key(*account) {
+                self.dirty_accounts.insert((*account).to_string());
+            }
+        }
+        self.flush_dirty_snapshot();
+    }
+
+    /// 以会话当前绑定的账号作为脏账号保存（未登录/账号为空时不做事）。
+    pub fn save_session(&mut self, session_id: u64) {
+        let account = self.sessions.get(&session_id)
+            .and_then(|session| session.account.clone());
+        if let Some(account) = account {
+            self.save_account(&account);
+        }
+    }
+
+    /// 多个会话涉及的账号在同一操作中变化（如交易双方）：分别标记后合并成一个增量快照。
+    pub fn save_sessions(&mut self, session_ids: &[u64]) {
+        let mut accounts: Vec<String> = Vec::new();
+        for session_id in session_ids {
+            if let Some(account) = self.sessions.get(session_id)
+                .and_then(|session| session.account.clone())
+            {
+                if !accounts.contains(&account) {
+                    accounts.push(account);
+                }
+            }
+        }
+        let names: Vec<&str> = accounts.iter().map(String::as_str).collect();
+        self.save_accounts(&names);
+    }
+
+    /// 把已标记的脏账号/脏刷怪进度合并成一个增量快照投递给后台写线程。
+    /// 后台线程使用单槽覆盖式队列与去抖写盘，因此这里只做少量内存操作。
+    fn flush_dirty_snapshot(&mut self) {
+        if self.dirty_accounts.is_empty() && !self.dirty_respawns {
+            return;
+        }
+        let mut accounts = HashMap::with_capacity(self.dirty_accounts.len());
+        for name in self.dirty_accounts.drain() {
+            if let Some(account) = self.accounts.get(&name) {
+                accounts.insert(name, account.clone());
+            }
+        }
+        let respawns = if self.dirty_respawns {
+            self.dirty_respawns = false;
+            Some(self.respawn_snapshot())
+        } else {
+            None
+        };
+        self.persistence.enqueue(PersistSnapshot { accounts, respawns });
     }
 
     /// 等待后台保存线程写完此前投递的全部快照（停服与测试使用）。
@@ -1993,7 +2137,7 @@ fn encode_bag(bag: &[Option<CharacterItem>]) -> String {
 
 fn decode_bag(raw: &str) -> Vec<Option<CharacterItem>> {
     let parts: Vec<&str> = raw.split('|').collect();
-    if parts.iter().any(|p| *p == "-") {
+    if parts.contains(&"-") {
         let mut bag = empty_bag();
         for (slot, part) in parts.into_iter().take(BAG_SLOTS as usize).enumerate() {
             if part != "-" {
@@ -2442,6 +2586,46 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "原子保存后不应残留临时文件：{leftovers:?}");
         drop(state);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dirty_account_snapshots_merge_into_full_file_and_flush_on_drop() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let name = format!("rustcrystal-dirty-save-{}-{stamp}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        let mut state = RuntimeState::new(Path::new("target"), path.clone(), false);
+        state.accounts.insert("alice".into(), Account { password_hash: 1, ..Default::default() });
+        state.accounts.insert("bob".into(), Account { password_hash: 2, ..Default::default() });
+        // 只保存 alice：bob 从未标记为脏，不应出现在磁盘上（证明不是全量账号克隆/写盘）。
+        state.save_account("alice");
+        state.flush_persistence();
+        let loaded = load_accounts(&path);
+        assert_eq!(loaded.get("alice").map(|a| a.password_hash), Some(1));
+        assert!(!loaded.contains_key("bob"), "未修改账号不应被写入增量快照");
+
+        // 连续快速修改同一账号 + 另一个账号：单槽合并后落盘的是最新值。
+        for round in 0..20u64 {
+            if let Some(alice) = state.accounts.get_mut("alice") {
+                alice.password_hash = 100 + round;
+            }
+            state.save_account("alice");
+            if round % 3 == 0 {
+                if let Some(bob) = state.accounts.get_mut("bob") {
+                    bob.password_hash = 200 + round;
+                }
+                state.save_account("bob");
+            }
+        }
+        // 不显式 flush：依赖 Drop 时写线程把待写槽落盘。
+        drop(state);
+        let loaded = load_accounts(&path);
+        assert_eq!(loaded.get("alice").map(|a| a.password_hash), Some(119));
+        assert_eq!(loaded.get("bob").map(|a| a.password_hash), Some(218));
         let _ = fs::remove_file(&path);
     }
 

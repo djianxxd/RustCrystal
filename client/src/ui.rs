@@ -173,7 +173,7 @@ fn format_thousands(n: i64) -> String {
     let digits = n.abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -2324,7 +2324,7 @@ impl App {
             return;
         }
         for i in 0..4 {
-            if in_rect(ix, iy, 165 + i as i32 * 16, by + 37, 16, 17) {
+            if in_rect(ix, iy, 165 + i * 16, by + 37, 16, 17) {
                 self.push_hint("英雄系统暂未开放");
                 return;
             }
@@ -2999,7 +2999,7 @@ impl App {
         self.draw_left_vcenter(canvas, "徒弟", dx + 15, dy + 94, 80, 16, 9, Color::GRAY);
         self.draw_left_vcenter(canvas, "徒弟经验", dx + 15, dy + 147, 80, 16, 9, Color::GRAY);
         if self.mentor_level > 0 {
-            let i_am_mentor = self.game.level as u16 > self.mentor_level;
+            let i_am_mentor = self.game.level > self.mentor_level;
             let (mentor, student) = if i_am_mentor {
                 (self.game.name.clone(), self.mentor_name.clone())
             } else {
@@ -3174,7 +3174,7 @@ impl App {
             self.draw_left_vcenter(canvas, flag, dx + 283, ry, 20, 30, 9,
                                    Color::RGB(200, 120, 90));
         }
-        let pages = (mails.len().max(1) + 9) / 10;
+        let pages = mails.len().max(1).div_ceil(10);
         self.draw_centered(canvas, &format!("{}/{}", self.mail_page + 1, pages),
                            dx + 120, dy + MAIL_H - 55, 67, 15, 9, Color::WHITE);
         self.draw_ui_button(canvas, "Prguse2", 240, 241, 242, dx + 102, dy + MAIL_H - 55, 16, 16);
@@ -3747,12 +3747,11 @@ impl App {
                         self.push_hint("当前没有配偶，已打开邮箱");
                     }
                 }
-                4 => {
-                    if !self.lover_name.is_empty() {
+                4
+                    if !self.lover_name.is_empty() => {
                         self.chat_input = format!("/{} ", self.lover_name);
                         self.focus = InputFocus::Chat;
                     }
-                }
                 _ => {}
             }
             return true;
@@ -3907,7 +3906,7 @@ mod tests {
         // 背包按钮 (W-96, by+76)
         app.game_click_btn((W - 96 + 5) as f32, (by + 76 + 5) as f32, 0, false);
         assert!(app.show_bag);
-        app.game_click_btn((0 + 289 + 5) as f32, 3.0 + 5.0, 0, false);
+        app.game_click_btn((289 + 5) as f32, 3.0 + 5.0, 0, false);
         assert!(!app.show_bag, "背包关闭按钮");
         // 人物按钮打开人物页，技能按钮切到技能页并再次点击关闭
         app.game_click_btn((W - 119 + 5) as f32, (by + 76 + 5) as f32, 0, false);
@@ -4618,8 +4617,8 @@ mod tests {
             let (_, _, w, h, _, _) = app.big_map_viewport();
             (w, h)
         };
-        let px = vx + target.0 as i32 * vw / mw;
-        let py = vy + target.1 as i32 * vh / mh;
+        let px = vx + target.0 * vw / mw;
+        let py = vy + target.1 * vh / mh;
         let actual = app.big_map_coord(px, py).unwrap_or(target);
         assert!(app.mouse_over_ui(dx + 100, dy + 100));
         app.game_click_btn(px as f32, py as f32, 0, false);

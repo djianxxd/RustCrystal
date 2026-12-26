@@ -11,6 +11,7 @@
 //! `HeroInventory` / `HeroEquipment`（英雄）、`Fishing`（鱼竿宝石槽）、`Refine`（精炼）、
 //! `EquipSlotItem`（坐骑/鱼竿/宝石镶嵌槽）。
 
+use crate::lock_ext::LockExt;
 use crate::items;
 use crate::net::{push_log, send, SharedLog, SharedState};
 use crate::state::{
@@ -48,7 +49,7 @@ fn character_key(guard: &RuntimeState, session_id: u64) -> Option<(String, i32)>
     Some((session.account.clone()?, session.char_index?))
 }
 
-fn character_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut crate::state::Character> {
+fn character_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut crate::state::Character> {
     let (account, index) = character_key(guard, session_id)?;
     guard.accounts.get_mut(&account)?
         .characters.iter_mut().find(|c| c.index == index)
@@ -133,7 +134,7 @@ fn can_put_in_belt_slot(
     let Some(info) = guard.entities.items.get(&item.item_index) else {
         return true;
     };
-    if slot >= AMULET_BELT_MINIMUM && slot < AMULET_BELT_MAXIMUM {
+    if (AMULET_BELT_MINIMUM..AMULET_BELT_MAXIMUM).contains(&slot) {
         return info.kind == ITEM_TYPE_AMULET;
     }
     if slot < POTION_BELT_MAXIMUM {
@@ -169,7 +170,7 @@ pub fn move_item(
     let mut out: Vec<ServerMessage> = Vec::new();
     let mut partner_out: Option<(u64, ServerMessage)> = None;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if character_key(&guard, session_id).is_none() { return; }
         let mut success = false;
         // C#：Trade 分支在 switch 内调用 TradeItem() 同步交易栏。
@@ -214,7 +215,7 @@ pub fn move_item(
             out.push(ServerMessage::MoveItem { grid, from, to, success: false });
         }
         if success {
-            guard.save();
+            guard.save_session(session_id);
         }
         if partner_sync && trade_partner(&guard, session_id).is_some() {
             partner_out = crate::trade::partner_items_message(&guard, session_id);
@@ -241,7 +242,7 @@ pub fn merge_item(
     let mut out: Vec<ServerMessage> = Vec::new();
     let mut partner_out: Option<(u64, ServerMessage)> = None;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if character_key(&guard, session_id).is_none() { return; }
         let mut success = false;
         let allowed = |g: u8| matches!(g, grid_type::INVENTORY | grid_type::EQUIPMENT | grid_type::TRADE);
@@ -320,7 +321,7 @@ pub fn merge_item(
                         if let Some(stats) = stats_of(&guard, session_id) {
                             out.push(stats);
                         }
-                        guard.save();
+                        guard.save_session(session_id);
                 }
             }
         }
@@ -354,7 +355,7 @@ pub fn split_item(
 ) {
     let mut out: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if character_key(&guard, session_id).is_none() { return; }
         let mut success = false;
         if grid == grid_type::INVENTORY {
@@ -380,7 +381,7 @@ pub fn split_item(
                         if let Some(stats) = stats_of(&guard, session_id) {
                             out.push(stats);
                         }
-                        guard.save();
+                        guard.save_session(session_id);
                     }
                 }
             }
@@ -421,7 +422,7 @@ fn place_split_item(bag: &mut Slots, fresh: CharacterItem, kind: u8, effect: u16
 pub fn sort_inventory(state: &SharedState, _logs: &SharedLog, session_id: u64) {
     let mut out: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(mut c) = character_clone(&guard, session_id) else { return };
         let start = BELT_SIZE;
         let end = c.inventory.len().min(BELT_SIZE + VISIBLE_BAG_SLOTS);
@@ -458,7 +459,7 @@ pub fn sort_inventory(state: &SharedState, _logs: &SharedLog, session_id: u64) {
         if let Some(stats) = stats_of(&guard, session_id) {
             out.push(stats);
         }
-        guard.save();
+        guard.save_session(session_id);
     }
     for message in out {
         send(state, session_id, message);
@@ -494,7 +495,7 @@ fn compare_bag_items(
 /// `S.InventoryRefresh(282)`（C# `PlayerObject.SendInventoryRefresh`）。
 pub fn send_inventory_refresh(state: &SharedState, session_id: u64) {
     let message = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         let Some(c) = character_clone(&guard, session_id) else { return };
         let items: Vec<Option<UserItemView>> = c.inventory.iter()
             .map(|slot| slot.as_ref().map(|item| items::item_view(&guard, item)))
@@ -517,7 +518,7 @@ pub fn equip_item(
     let mut out: Vec<ServerMessage> = Vec::new();
     let mut looks = None;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let fail = || ServerMessage::EquipItem { grid, unique_id, to, success: false };
         let Some((account, index)) = character_key(&guard, session_id) else { return };
         let (unlock_curse, object_id) = {
@@ -597,7 +598,7 @@ pub fn equip_item(
         if let Some(c) = character_clone(&guard, session_id) {
             out.push(ServerMessage::CharacterStats(items::stats_message(&guard, &c)));
         }
-        guard.save();
+        guard.save_session(session_id);
         if let Some((object_id, looks)) = looks {
             items::broadcast_looks(&guard, session_id, object_id, looks);
         }
@@ -620,7 +621,7 @@ pub fn remove_item(
     let mut out: Vec<ServerMessage> = Vec::new();
     let mut looks = None;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let fail = || ServerMessage::RemoveItem { grid, unique_id, to, success: false };
         let Some((account, index)) = character_key(&guard, session_id) else { return };
         let unlock_curse = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
@@ -664,7 +665,7 @@ pub fn remove_item(
         if let Some(c) = character_clone(&guard, session_id) {
             out.push(ServerMessage::CharacterStats(items::stats_message(&guard, &c)));
         }
-        guard.save();
+        guard.save_session(session_id);
         if let Some((object_id, looks)) = looks {
             items::broadcast_looks(&guard, session_id, object_id, looks);
         }

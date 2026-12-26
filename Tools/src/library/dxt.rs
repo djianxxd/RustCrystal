@@ -159,7 +159,7 @@ fn bgra(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
 /// 把 BGRA8888 像素转成 RGBA8888 像素（egui / image crate 使用）。
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; bgra.len()];
-    for (dst, chunk) in out.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+    for (dst, chunk) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgra.chunks_exact(4)) {
         dst[0] = chunk[2];
         dst[1] = chunk[1];
         dst[2] = chunk[0];

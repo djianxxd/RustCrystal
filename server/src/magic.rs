@@ -18,6 +18,7 @@
 //! FlameField(49) / MassHealing(75) 的 `Map.CompleteMagic` 延时结算。
 //! 其余技能仍走下方的 `legacy_effect` 纵切近似实现（已在 `DOC/UNFINISHED.md` 报备）。
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::pk;
 use crate::state::{
@@ -877,7 +878,7 @@ fn process_reincarnation_timeouts(
             direct.push((sid, ServerMessage::Chat {
                 message: "复生失败".to_string(), chat_type: 2,
             }));
-            logs.push(format!("[技能] 复生超时失效"));
+            logs.push("[技能] 复生超时失效".to_string());
         }
     }
 }
@@ -1480,7 +1481,7 @@ fn process_spell_objects(
                 }
                 direct.push((so.caster_session, ServerMessage::CancelReincarnation));
                 broadcast.push(ServerMessage::ObjectRemove { object_id: so.object_id });
-                logs.push(format!("[技能] 复生中断"));
+                logs.push("[技能] 复生中断".to_string());
                 continue;
             }
         }
@@ -1719,11 +1720,10 @@ pub(crate) fn get_attack_power(
         if luck > next_int(guard, max_luck) {
             return max;
         }
-    } else if luck < 0 {
-        if luck < -next_int(guard, max_luck) {
+    } else if luck < 0
+        && luck < -next_int(guard, max_luck) {
             return min;
         }
-    }
     min += next_int(guard, max - min + 1);
     min
 }
@@ -1783,7 +1783,7 @@ pub(crate) fn magic_cost(info: &MagicInfo, level: u8, spell: u8, stats: &Charact
     cost
 }
 
-fn get_character<'a>(guard: &'a RuntimeState, session_id: u64) -> Option<&'a Character> {
+fn get_character(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
     let session = guard.sessions.get(&session_id)?;
     if session.stage != Stage::Game {
         return None;
@@ -1963,7 +1963,8 @@ fn deliver_direct(state: &SharedState, direct: Vec<(u64, ServerMessage)>) {
     if direct.is_empty() {
         return;
     }
-    if let Ok(guard) = state.lock() {
+    {
+        let guard = state.lock_recover();
         for (sid, message) in direct {
             if let Some(session) = guard.sessions.get(&sid) {
                 let _ = session.tx.send(message.encode());
@@ -1984,10 +1985,7 @@ pub fn cast_magic(
     let mut broadcast: Vec<ServerMessage> = Vec::new();
     let mut log_lines: Vec<String> = Vec::new();
     {
-        let mut guard = match state.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let mut guard = state.lock_recover();
         if let Some(map) = guard.character_map(session_id) {
             guard.activate_world(&map);
         }
@@ -2022,7 +2020,8 @@ pub fn cast_magic(
     }
     deliver_direct(state, direct);
     if !broadcast.is_empty() {
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             world::broadcast_locked(&mut guard, broadcast, None);
         }
     }
@@ -2035,10 +2034,7 @@ pub fn cast_magic(
 /// `Key`/`OldKey` 超过 16 视为英雄技能键（英雄系统未实现，直接忽略）；其余按 C# 更新
 /// 本角色技能栏绑定：`Spell` 匹配的技能设为 `Key`，其他占用 `Key` 的技能清为 0。
 pub fn set_magic_key(state: &SharedState, session_id: u64, spell: u8, key: u8, old_key: u8) {
-    let mut guard = match state.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
+    let mut guard = state.lock_recover();
     if key > 16 || old_key > 16 {
         return;
     }
@@ -2055,7 +2051,7 @@ pub fn set_magic_key(state: &SharedState, session_id: u64, spell: u8, key: u8, o
             magic.key = key;
         }
     }
-    guard.save();
+    guard.save_account(&snap.account);
 }
 
 /// 执行一次施法（`CanCast` → 学会/射程 → 时间锁定 → 冷却 → 蓝耗 → 分技能分支 → 发包）。
@@ -2390,7 +2386,7 @@ fn attempt_cast(
     // 回包：本人 `S.Magic`，同图 DataRange 内其他玩家 `S.ObjectMagic`（MapObject.Broadcast 排除自己）。
     direct.push((session_id, ServerMessage::Magic {
         spell: req.spell,
-        target_id: target_id as u32,
+        target_id,
         x: req.x,
         y: req.y,
         cast,
@@ -2403,7 +2399,7 @@ fn attempt_cast(
         y: snap.y,
         direction: req.direction % 8,
         spell: req.spell,
-        target_id: target_id as u32,
+        target_id,
         target_x: req.x,
         target_y: req.y,
         cast,
@@ -3079,6 +3075,7 @@ fn complete_taoist_magic(
             pet.object_id = object_id;
             let packet = world::monster_packet(&pet);
             guard.world.monsters.insert(object_id, pet);
+            guard.world.occupancy_add(sx, sy);
             broadcast.push(packet);
             logs.push(format!("[技能] 召唤兽在 ({sx},{sy}) 出现"));
         }
@@ -3103,12 +3100,14 @@ fn complete_taoist_magic(
             if pet.x == tx && pet.y == ty {
                 return;
             }
+            let (old_x, old_y) = (pet.x, pet.y);
             broadcast.push(ServerMessage::ObjectRemove { object_id: pet_id });
             if let Some(pet) = guard.world.monsters.get_mut(&pet_id) {
                 pet.x = tx;
                 pet.y = ty;
                 pet.direction = odir;
             }
+            guard.world.occupancy_move((old_x, old_y), (tx, ty));
             if let Some(pet) = guard.world.monsters.get(&pet_id) {
                 broadcast.push(world::monster_packet(pet));
             }
@@ -3778,6 +3777,7 @@ pub(crate) fn spawn_npc_pet(
     pet.object_id = object_id;
     to_session.push(world::monster_packet(&pet));
     guard.world.monsters.insert(object_id, pet);
+    guard.world.occupancy_add(sx, sy);
     true
 }
 
@@ -3871,6 +3871,9 @@ fn push_target(
     direct: &mut Vec<(u64, ServerMessage)>,
     broadcast: &mut Vec<ServerMessage>,
 ) -> i32 {
+    // 推击可能发生在世界 tick 之外（施法请求线程），先按实际怪物表同步一次占位索引，
+    // 避免测试注入或其它直接改动 monsters 后索引过期。
+    guard.world.rebuild_occupancy();
     let mut moved = 0;
     match target {
         MagicTargetRef::Monster(id) => {
@@ -3886,6 +3889,7 @@ fn push_target(
                     m.x = nx;
                     m.y = ny;
                 }
+                guard.world.occupancy_move((x, y), (nx, ny));
                 broadcast.push(ServerMessage::ObjectWalk { object_id: id, x: nx, y: ny, direction: dir });
                 moved += 1;
             }
@@ -4190,13 +4194,13 @@ fn cast_taoist_spell(
             // C# `Reincarnation`（`HumanObject.cs:4731-4786`）：实际开始施放时 `cast = false`。
             if let Some(MagicTargetRef::Player(tid)) = target {
                 let target_dead = get_character(guard, tid).map(|c| c.dead).unwrap_or(false);
-                if target_dead {
-                    if find_amulet(guard, snap, 1, 3).is_some() {
+                if target_dead
+                    && find_amulet(guard, snap, 1, 3).is_some() {
                         let state = get_character(guard, snap.session_id)
                             .map(|c| (c.reincarnation_ready, c.active_reincarnation));
                         if state == Some((false, false)) {
                             *cast = false;
-                            let cast_time = (((level as i64 + 1) * 1000) - 9000).abs() as u64;
+                            let cast_time = (((level as i64 + 1) * 1000) - 9000).unsigned_abs();
                             let expire = now + cast_time;
                             if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
                                 c.reincarnation_ready = true;
@@ -4235,7 +4239,6 @@ fn cast_taoist_spell(
                             );
                         }
                     }
-                }
             }
         }
         spell::HALLUCINATION => {
@@ -4419,10 +4422,10 @@ fn apply_magic_damage_target(
     }
 }
 
-fn character_mut_by_session<'a>(
-    guard: &'a mut RuntimeState,
+fn character_mut_by_session(
+    guard: &mut RuntimeState,
     session_id: u64,
-) -> Option<&'a mut Character> {
+) -> Option<&mut Character> {
     let (account, index) = {
         let session = guard.sessions.get(&session_id)?;
         (session.account.clone()?, session.char_index?)
@@ -5051,6 +5054,7 @@ fn legacy_effect(
                     operate_time_ms: 0,
                 };
                 guard.world.monsters.insert(pet_id, pet);
+                guard.world.occupancy_add(sx, sy);
                 if let Some(pet) = guard.world.monsters.get(&pet_id) {
                     broadcast.push(world::monster_packet(pet));
                 }

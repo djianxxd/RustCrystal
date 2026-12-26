@@ -577,7 +577,7 @@ impl ItemInfo {
             4 => 8,
             5 => 16,
             6 => 1 | 2 | 4,
-            code if code >= 100 => (code - 100) as u8,
+            code if code >= 100 => code - 100,
             _ => 0x1F,
         }
     }
@@ -2398,7 +2398,7 @@ mod tests {
                 if (c.back_image & 0x1FFF_FFFF) > 0 { backed += 1; }
                 let f = (c.front_image as u16 & 0x7FFF) as i32 - 1;
                 if f >= 0 && c.front_index >= 0 { fronted += 1; }
-                if c.front_index == 2 && f >= 0 && f < 9999 { tall_front += 1; }
+                if c.front_index == 2 && (0..9999).contains(&f) { tall_front += 1; }
             }
         }
         assert!(backed > 200_000, "0.map 应有大量地面图块，实际 {backed}");

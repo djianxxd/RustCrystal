@@ -180,7 +180,7 @@ impl LibFile {
         }
         pixels.truncate(expected);
         // D3D A8R8G8B8 / GDI 32bppArgb is B,G,R,A in memory; convert to RGBA.
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         Some(Frame {
@@ -309,19 +309,17 @@ pub fn enumerate_libraries(client_root: &Path) -> Vec<String> {
             }
         }
         for entry in WalkDir::new(&data).min_depth(1).into_iter().flatten() {
-            if entry.file_type().is_file() && is_lib_path(entry.path()) {
-                if push(entry.path(), &mut seen, &mut out) {
+            if entry.file_type().is_file() && is_lib_path(entry.path())
+                && push(entry.path(), &mut seen, &mut out) {
                     return out;
                 }
-            }
         }
     }
     for entry in WalkDir::new(client_root).min_depth(1).into_iter().flatten() {
-        if entry.file_type().is_file() && is_lib_path(entry.path()) {
-            if push(entry.path(), &mut seen, &mut out) {
+        if entry.file_type().is_file() && is_lib_path(entry.path())
+            && push(entry.path(), &mut seen, &mut out) {
                 break;
             }
-        }
     }
     out
 }

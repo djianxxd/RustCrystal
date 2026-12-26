@@ -9,6 +9,7 @@
 //! - 邮件：`SendMail/ReadMail/CollectParcel/DeleteMail/LockMail/MailCost` +
 //!   `S.ReceiveMail/MailSent/ParcelCollected/MailCost`，收件箱保存于账号库第 5 列。
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
     bag_add_item, bag_items, FriendRecord, GuildMemberRecord, GuildRecord,
@@ -80,7 +81,7 @@ fn group_index(guard: &RuntimeState, session_id: u64) -> Option<usize> {
 }
 
 pub fn handle(message: ClientMessage, session_id: u64, state: &SharedState, logs: &SharedLog) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     match message {
         ClientMessage::SwitchGroup { allow } => {
             if let Some(session) = guard.sessions.get_mut(&session_id) {
@@ -347,7 +348,7 @@ fn add_friend(guard: &mut RuntimeState, session_id: u64, name: &str, blocked: bo
         memo: String::new(),
         blocked,
     });
-    guard.save();
+    guard.save_account(&account_name);
     push_log(logs, format!("[好友] {self_name} 添加 {target_name}（黑名单={blocked}）"));
     friends_update(guard, session_id);
 }
@@ -362,7 +363,7 @@ fn remove_friend(guard: &mut RuntimeState, session_id: u64, index: i32, logs: &S
         before != account.friends.len()
     };
     if removed {
-        guard.save();
+        guard.save_account(&account_name);
         push_log(logs, format!("[好友] 会话 #{session_id} 移除好友索引 {index}"));
     }
     friends_update(guard, session_id);
@@ -385,7 +386,7 @@ fn add_memo(guard: &mut RuntimeState, session_id: u64, index: i32, memo: String,
         }
     };
     if updated {
-        guard.save();
+        guard.save_account(&account_name);
         push_log(logs, format!("[好友] 更新好友索引 {index} 的备注"));
         friends_update(guard, session_id);
     }
@@ -584,7 +585,7 @@ pub fn chat_command(
     let command = message.trim();
     // C# `PlayerObject.Chat` 的 `@LOGIN` + GMPassword 聊天认证（密码留空时禁用）。
     if command.eq_ignore_ascii_case("@login") {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get_mut(&session_id) else { return true };
         if session.stage != Stage::Game { return true; }
         session.gm_login = true;
@@ -593,7 +594,7 @@ pub fn chat_command(
         return true;
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let waiting = guard.sessions.get(&session_id)
             .map(|s| s.gm_login).unwrap_or(false);
         if waiting {
@@ -627,7 +628,7 @@ pub fn chat_command(
         if parts.len() < 3 { return true; }
         let Ok(quest_id) = parts[1].parse::<i32>() else { return true };
         let Ok(quest_state) = parts[2].parse::<i32>() else { return true };
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let is_gm = guard.sessions.get(&session_id)
             .map(|s| s.stage == Stage::Game && s.is_gm).unwrap_or(false);
         if !is_gm || quest_id < 1 { return true; }
@@ -661,14 +662,14 @@ pub fn chat_command(
             target_name.map(|name| (name, ok))
         };
         if let Some((target_name, true)) = updated {
-            guard.save();
+            guard.save_session(target);
             push_log(logs, format!("[GM] {} 设置 {} 的任务 {quest_id} 状态为 {quest_state}",
                 session_name(&guard, session_id).unwrap_or_default(), target_name));
         }
         return true;
     }
     if command.eq_ignore_ascii_case("@allowtrade") {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(allow) = guard.sessions.get(&session_id).map(|s| !s.allow_trade) else {
             return true;
         };
@@ -684,7 +685,7 @@ pub fn chat_command(
     if !command.eq_ignore_ascii_case("@createguild") {
         return false;
     }
-    let guard = state.lock().unwrap();
+    let guard = state.lock_recover();
     let self_name = session_name(&guard, session_id).unwrap_or_default();
     if guild_index_of(&guard, &self_name).is_some() {
         system(&guard, session_id, "你已经在一个行会中");
@@ -773,7 +774,7 @@ fn update_character(
     let Some(character) = guard.accounts.get_mut(account)
         .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) else { return false };
     edit(character);
-    guard.save();
+    guard.save_account(account);
     true
 }
 
@@ -1154,7 +1155,7 @@ fn send_mail(
             account.mails.push(record);
         }
     }
-    guard.save();
+    guard.save_accounts(&[sender_account.as_str(), target_account.as_str()]);
     push_log(logs, format!("[邮件] {} 向 {} 发送邮件 #{mail_id}", sender.name, target_name));
     send_msg(guard, session_id, ServerMessage::MailSent { result: 0 });
     system(guard, session_id, format!("邮件已发送给 {target_name}（邮费 {cost}）"));
@@ -1170,11 +1171,11 @@ fn send_mail(
     }
 }
 
-fn mail_mut<'a>(
-    guard: &'a mut RuntimeState,
+fn mail_mut(
+    guard: &mut RuntimeState,
     session_id: u64,
     mail_id: u64,
-) -> Option<&'a mut MailRecord> {
+) -> Option<&mut MailRecord> {
     let account_name = account_of(guard, session_id)?;
     guard.accounts.get_mut(&account_name)?
         .mails.iter_mut().find(|m| m.mail_id == mail_id)
@@ -1184,7 +1185,7 @@ fn read_mail(guard: &mut RuntimeState, session_id: u64, mail_id: u64) {
     if let Some(mail) = mail_mut(guard, session_id, mail_id) {
         mail.opened = true;
     }
-    guard.save();
+    guard.save_session(session_id);
     send_mails(guard, session_id);
 }
 
@@ -1199,7 +1200,7 @@ fn delete_mail(guard: &mut RuntimeState, session_id: u64, mail_id: u64) {
             account.mails.retain(|m| m.mail_id != mail_id);
         }
     }
-    guard.save();
+    guard.save_session(session_id);
     send_mails(guard, session_id);
 }
 
@@ -1207,7 +1208,7 @@ fn lock_mail(guard: &mut RuntimeState, session_id: u64, mail_id: u64, lock: bool
     if let Some(mail) = mail_mut(guard, session_id, mail_id) {
         mail.locked = lock;
     }
-    guard.save();
+    guard.save_session(session_id);
     send_mails(guard, session_id);
 }
 
@@ -1251,7 +1252,7 @@ fn collect_parcel(guard: &mut RuntimeState, session_id: u64, mail_id: u64) {
             }
         }
     }
-    guard.save();
+    guard.save_account(&account_name);
     send_msg(guard, session_id, ServerMessage::ParcelCollected { result: 0 });
     for item in &items {
         send_msg(guard, session_id,

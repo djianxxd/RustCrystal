@@ -10,6 +10,7 @@
 //!   `HumanObject.cs:1427,7224,7331`、`MapObject.cs:212,476`
 //! - 配置：`Setup.ini [Game] PKDelay / [PKTown] / [DropGold]`，`MapInfo.txt SAFEZONE/NOFIGHT/NODROPPLAYER`
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, send, send_now, SharedLog, SharedState};
 use crate::state::{Character, CharacterItem, RuntimeState, Stage};
 use rustcrystal_common::data::{bind_mode, IniConfig, MapInfoEntry};
@@ -99,14 +100,14 @@ pub fn map_no_fight(guard: &RuntimeState, map: &str) -> bool {
     map_entry(guard, map).map(|m| m.no_fight).unwrap_or(false)
 }
 
-fn character_of<'a>(guard: &'a RuntimeState, session_id: u64) -> Option<&'a Character> {
+fn character_of(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
     let session = guard.sessions.get(&session_id)?;
     let account = session.account.as_ref()?;
     guard.accounts.get(account)?
         .characters.iter().find(|c| Some(c.index) == session.char_index)
 }
 
-fn character_of_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut Character> {
+fn character_of_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Character> {
     let session = guard.sessions.get(&session_id)?;
     let account = session.account.clone()?;
     let index = session.char_index?;
@@ -525,11 +526,11 @@ pub fn change_a_mode(state: &SharedState, session_id: u64, mode: u8) {
         return;
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if let Some(character) = character_of_mut(&mut guard, session_id) {
             character.a_mode = mode;
         } else { return; }
-        guard.save();
+        guard.save_session(session_id);
     }
     send(state, session_id, ServerMessage::ChangeAMode { mode });
 }
@@ -540,11 +541,11 @@ pub fn change_p_mode(state: &SharedState, session_id: u64, mode: u8) {
         return;
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if let Some(character) = character_of_mut(&mut guard, session_id) {
             character.p_mode = mode;
         } else { return; }
-        guard.save();
+        guard.save_session(session_id);
     }
     send(state, session_id, ServerMessage::ChangePMode { mode });
 }
@@ -553,7 +554,7 @@ pub fn change_p_mode(state: &SharedState, session_id: u64, mode: u8) {
 /// 红名（PK >= 200）传送到 `[PKTown]`，否则回绑定点；满血满蓝、发 `MapChanged`/`Revived`/`ObjectRevived`。
 pub fn town_revive(state: &SharedState, logs: &SharedLog, maps: std::sync::Arc<Vec<MapInfoEntry>>, session_id: u64) {
     let (target_map, tx, ty, object_id, dead) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(character) = character_of(&guard, session_id) else { return };
         if !character.dead {
             return;
@@ -583,7 +584,7 @@ pub fn town_revive(state: &SharedState, logs: &SharedLog, maps: std::sync::Arc<V
         return;
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let full = character_of(&guard, session_id)
             .map(|c| {
                 let d = guard.derived_stats(c);
@@ -602,7 +603,7 @@ pub fn town_revive(state: &SharedState, logs: &SharedLog, maps: std::sync::Arc<V
         return;
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let (hp, mp) = character_of(&guard, session_id)
             .map(|c| (c.hp, c.mp)).unwrap_or((0, 0));
         send_now(&mut guard, session_id, ServerMessage::Revived);
@@ -624,7 +625,7 @@ pub fn accept_reincarnation(
     session_id: u64,
 ) {
     let (map, x, y) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Game) {
             return;
         }
@@ -659,7 +660,7 @@ pub fn accept_reincarnation(
     if !crate::net::teleport_player(state, logs, maps, session_id, &map, x, y) {
         return;
     }
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     let (hp, mp) = character_of(&guard, session_id).map(|c| (c.hp, c.mp)).unwrap_or((0, 0));
     let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
     send_now(&mut guard, session_id, ServerMessage::Revived);
@@ -673,7 +674,7 @@ pub fn accept_reincarnation(
 /// `C.CancelReincarnation`（`MirConnection.cs:2533-2539`）：把 `ReincarnationExpireTime`
 /// 置为当前时间，下一帧 `Process` 清理复生状态并提示失败。
 pub fn cancel_reincarnation(state: &SharedState, session_id: u64) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Game) {
         return;
     }

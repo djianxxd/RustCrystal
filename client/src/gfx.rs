@@ -5,13 +5,21 @@ use rustcrystal_common::library::{LibFrame, LibImage, MLibrary};
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{BlendMode, Texture, TextureAccess, TextureCreator};
 use sdl3::video::WindowContext;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// SDL3 纹理（开启 unsafe_textures，用 Rc 共享缓存中的同一张纹理）。
 pub type Tex = Rc<Texture>;
+
+/// 文本纹理缓存上限：动态文本（坐标/血量/伤害数字/输入框等）会不断产生新串，
+/// 必须按数量与显存字节数做 LRU 淘汰，不能像静态图库帧那样永久缓存。
+const MAX_TEXT_TEXTURES: usize = 512;
+const MAX_TEXT_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+/// 地图纹理缓存上限：超出后只淘汰最旧的一部分，保留其余纹理避免整批重新解码。
+const MAX_MAP_TEXTURES: usize = 4096;
+const KEEP_MAP_TEXTURES_AFTER_EVICT: usize = MAX_MAP_TEXTURES * 3 / 4;
 
 /// 地面物品（金币/掉落物）图库：`Data/DNItems.Lib`（C# `Libraries.FloorItems`）。
 pub const FLOOR_ITEMS_LIB: &str = "DNItems";
@@ -213,6 +221,14 @@ pub struct Resources {
     libs: HashMap<String, MLibrary>,
     map_libs: HashMap<i16, Option<MLibrary>>,
     textures: HashMap<String, Option<Tex>>,
+    /// 文本/地图纹理的最近使用序号（单调递增，用于 LRU 淘汰）。
+    tex_tick: u64,
+    tex_last_used: HashMap<String, u64>,
+    /// 文本纹理 key → 上传字节数（RGBA32），用于按数量/字节预算淘汰。
+    text_tex_bytes: HashMap<String, usize>,
+    text_tex_total: usize,
+    /// 当前缓存中的地图纹理 key（含缺失帧的 None 占位），用于按数量预算部分淘汰。
+    map_tex_keys: HashSet<String>,
     /// `lib:index` → 非透明像素包围盒（C# `MImage.GetTrueSize`）。
     true_sizes: HashMap<String, (u16, u16)>,
     font: Option<Arc<FontVec>>,
@@ -226,10 +242,71 @@ impl Resources {
             libs: HashMap::new(),
             map_libs: HashMap::new(),
             textures: HashMap::new(),
+            tex_tick: 0,
+            tex_last_used: HashMap::new(),
+            text_tex_bytes: HashMap::new(),
+            text_tex_total: 0,
+            map_tex_keys: HashSet::new(),
             true_sizes: HashMap::new(),
             font: None,
             creator: None,
         }
+    }
+
+    fn mark_tex_used(&mut self, key: &str) {
+        self.tex_tick = self.tex_tick.wrapping_add(1);
+        self.tex_last_used.insert(key.to_string(), self.tex_tick);
+    }
+
+    /// 超出数量或字节预算时，按最后使用时间淘汰最旧的文本纹理。
+    fn evict_text_textures(&mut self) {
+        while self.text_tex_bytes.len() > MAX_TEXT_TEXTURES
+            || self.text_tex_total > MAX_TEXT_TEXTURE_BYTES
+        {
+            let Some(oldest) = self
+                .text_tex_bytes
+                .keys()
+                .min_by_key(|key| self.tex_last_used.get(*key).copied().unwrap_or(0))
+                .cloned()
+            else {
+                break;
+            };
+            if let Some(bytes) = self.text_tex_bytes.remove(&oldest) {
+                self.text_tex_total = self.text_tex_total.saturating_sub(bytes);
+            }
+            self.textures.remove(&oldest);
+            self.tex_last_used.remove(&oldest);
+        }
+    }
+
+    /// 地图纹理超出预算时只淘汰最旧的四分之一，而不是把全部地图纹理清空。
+    fn evict_map_textures(&mut self) {
+        if self.map_tex_keys.len() <= MAX_MAP_TEXTURES {
+            return;
+        }
+        let mut candidates: Vec<(u64, String)> = self
+            .map_tex_keys
+            .iter()
+            .map(|key| (self.tex_last_used.get(key).copied().unwrap_or(0), key.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(tick, _)| *tick);
+        let remove_count = self
+            .map_tex_keys
+            .len()
+            .saturating_sub(KEEP_MAP_TEXTURES_AFTER_EVICT);
+        for (_, key) in candidates.into_iter().take(remove_count) {
+            self.map_tex_keys.remove(&key);
+            self.textures.remove(&key);
+            self.tex_last_used.remove(&key);
+        }
+    }
+
+    /// 写入地图纹理缓存项（成功纹理或缺失占位）并标记最近使用、执行部分淘汰。
+    fn store_map_texture(&mut self, key: String, value: Option<Tex>) {
+        self.map_tex_keys.insert(key.clone());
+        self.textures.insert(key.clone(), value);
+        self.mark_tex_used(&key);
+        self.evict_map_textures();
     }
 
     pub fn set_creator(&mut self, creator: TextureCreator<WindowContext>) {
@@ -393,23 +470,23 @@ impl Resources {
             format!("map:{slot}:{index}")
         };
         if let Some(cached) = self.textures.get(&key) {
-            return cached.clone();
+            let value = cached.clone();
+            self.mark_tex_used(&key);
+            return value;
         }
         if !self.ensure_map_lib(slot) {
-            self.textures.insert(key, None);
+            self.store_map_texture(key, None);
             return None;
         }
         let frame = self.map_libs.get_mut(&slot).and_then(|l| l.as_mut()).and_then(|l| l.frame(index));
         let Some(image) = frame else {
-            self.textures.insert(key, None);
+            self.store_map_texture(key, None);
             return None;
         };
         let texture = self.make_texture_with(&image, additive).map(Rc::new);
-        self.textures.insert(key, texture.clone());
-        // 地图漫游会不断出现新瓦片，超过上限时丢弃旧地图纹理，避免显存无限增长。
-        if self.textures.len() > 4200 {
-            self.textures.retain(|k, _| !k.starts_with("map:"));
-        }
+        // 地图漫游会不断出现新瓦片，超过上限时按 LRU 淘汰最旧的一部分，
+        // 保留其余纹理，避免整批清空后在后续帧反复重新解码同一批图块。
+        self.store_map_texture(key, texture.clone());
         texture
     }
 
@@ -467,11 +544,15 @@ impl Resources {
     }
 
     /// 生成文本纹理（RGBA32 字节序），返回尺寸与纹理。
+    /// 文本纹理按数量与字节预算做 LRU 缓存，动态文本不会无限累积占用显存。
     pub fn text(&mut self, text: &str, size: u16, color: Color) -> Option<(Tex, u32, u32)> {
         let key = format!("T::{text}::{size}::{:?}", color.rgba());
         if let Some(Some(handle)) = self.textures.get(&key) {
             let q = handle.query();
-            return Some((Rc::clone(handle), q.width, q.height));
+            let handle = Rc::clone(handle);
+            let (w, h) = (q.width, q.height);
+            self.mark_tex_used(&key);
+            return Some((handle, w, h));
         }
         let font = self.font.clone()?;
         let (w, h, pixels) = raster_text(&font, text, size as f32, color);
@@ -485,7 +566,14 @@ impl Resources {
             .ok()?;
         texture.update(None, &pixels, w as usize * 4).ok()?;
         let texture = Rc::new(texture);
-        self.textures.insert(key, Some(Rc::clone(&texture)));
+        let bytes = w as usize * h as usize * 4;
+        self.textures.insert(key.clone(), Some(Rc::clone(&texture)));
+        self.text_tex_total = self.text_tex_total.saturating_add(bytes);
+        if let Some(old_bytes) = self.text_tex_bytes.insert(key.clone(), bytes) {
+            self.text_tex_total = self.text_tex_total.saturating_sub(old_bytes);
+        }
+        self.mark_tex_used(&key);
+        self.evict_text_textures();
         Some((texture, w, h))
     }
 }
@@ -650,7 +738,7 @@ mod tests {
         assert!(multi_h > single_h, "newline should add a line: {multi_h} vs {single_h}");
         assert!(occupied_cols * 3 > w, "glyphs collapsed into a narrow column: {occupied_cols}/{w}");
         // 直通 alpha 颜色：不透明处 RGB 应保持原色。
-        let idx = pixels.chunks_exact(4).position(|p| p[3] == 255).expect("opaque pixel");
+        let idx = pixels.as_chunks::<4>().0.iter().position(|p| p[3] == 255).expect("opaque pixel");
         assert_eq!(&pixels[idx * 4..idx * 4 + 3], &[255, 255, 255]);
     }
 
@@ -817,5 +905,56 @@ mod tests {
         assert_eq!(player_layer_offsets(CLASS_ASSASSIN, 1, false), (808, 416, 840));
         assert_eq!(player_layer_offsets(CLASS_ARCHER, 1, true), (352, 352, 352));
         assert_eq!(player_layer_offsets(CLASS_ARCHER, 0, true), (0, 0, 0));
+    }
+
+    #[test]
+    fn text_texture_cache_evicts_oldest_over_budget() {
+        let mut res = Resources::new(PathBuf::new());
+        let key_of = |index: usize| format!("T::text-{index}::12::[255, 255, 255, 255]");
+        for index in 0..(MAX_TEXT_TEXTURES + 5) {
+            let key = key_of(index);
+            res.textures.insert(key.clone(), None);
+            res.text_tex_bytes.insert(key.clone(), 64);
+            res.text_tex_total += 64;
+            res.mark_tex_used(&key);
+        }
+        // 让最早的一条变成最近使用：LRU 应保留它，转而淘汰接下来的最旧条目。
+        let hot = key_of(0);
+        res.mark_tex_used(&hot);
+        res.evict_text_textures();
+        assert_eq!(res.text_tex_bytes.len(), MAX_TEXT_TEXTURES);
+        assert!(res.text_tex_total <= MAX_TEXT_TEXTURE_BYTES);
+        assert!(res.text_tex_bytes.contains_key(&hot), "最近使用的文本纹理应保留");
+        assert!(!res.textures.contains_key(&key_of(1)), "最旧的文本纹理应被淘汰");
+        assert!(!res.text_tex_bytes.contains_key(&key_of(1)));
+        let newest = key_of(MAX_TEXT_TEXTURES + 4);
+        assert!(res.textures.contains_key(&newest));
+
+        // 单条超过字节预算时也应能淘汰，不能因为只剩一条而死循环。
+        let mut small = Resources::new(PathBuf::new());
+        let huge = "T::huge::16::[255, 255, 255, 255]".to_string();
+        small.textures.insert(huge.clone(), None);
+        small.text_tex_bytes.insert(huge.clone(), MAX_TEXT_TEXTURE_BYTES + 1);
+        small.text_tex_total = MAX_TEXT_TEXTURE_BYTES + 1;
+        small.evict_text_textures();
+        assert!(small.text_tex_bytes.is_empty());
+        assert!(!small.textures.contains_key(&huge));
+    }
+
+    #[test]
+    fn map_texture_cache_evicts_only_oldest_quarter() {
+        let mut res = Resources::new(PathBuf::new());
+        res.textures.insert("Tiles:0".to_string(), None);
+        for index in 0..=MAX_MAP_TEXTURES {
+            res.store_map_texture(format!("map:0:{index}"), None);
+        }
+        assert_eq!(res.map_tex_keys.len(), KEEP_MAP_TEXTURES_AFTER_EVICT);
+        assert_eq!(
+            res.textures.keys().filter(|k| k.starts_with("map:")).count(),
+            KEEP_MAP_TEXTURES_AFTER_EVICT
+        );
+        assert!(!res.textures.contains_key("map:0:0"), "最旧的地图纹理应被淘汰");
+        assert!(res.textures.contains_key(&format!("map:0:{MAX_MAP_TEXTURES}")));
+        assert!(res.textures.contains_key("Tiles:0"), "非地图缓存不应受影响");
     }
 }

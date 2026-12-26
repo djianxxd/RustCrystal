@@ -733,3 +733,51 @@
             );
         }
     }
+
+    #[test]
+    fn monster_occupancy_index_tracks_rebuild_move_add_and_remove() {
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        let total = guard.world.monsters.len() as u32;
+        assert!(total > 0, "真实 0.map 应刷出怪物");
+
+        // 首次查询会按实际怪物表重建索引（覆盖测试/脚本直接改 monsters 的情况）。
+        let (id, (mx, my)) = guard.world.monsters.iter()
+            .next().map(|(id, m)| (*id, (m.x, m.y))).unwrap();
+        assert!(guard.monster_cell_taken(mx, my));
+        assert!(guard.world.occupancy_valid);
+        assert_eq!(guard.world.occupied_cells.values().sum::<u32>(), total);
+
+        // 选一个当前没有怪物的空格作为移动目标；移动后旧格计数-1、新格+1。
+        let mut target = (-10_000i32, -10_000i32);
+        while guard.world.occupancy_contains(target.0, target.1) {
+            target.0 += 1;
+        }
+        if let Some(m) = guard.world.monsters.get_mut(&id) {
+            m.x = target.0;
+            m.y = target.1;
+        }
+        guard.world.occupancy_move((mx, my), target);
+        assert!(guard.world.occupancy_contains(target.0, target.1));
+        assert_eq!(guard.world.occupied_cells.values().sum::<u32>(), total);
+        assert_eq!(guard.world.occupancy_contains(mx, my),
+            guard.world.monsters.values().any(|m| m.x == mx && m.y == my));
+
+        // remove_monster 统一入口会同步注销占位计数。
+        remove_monster(&mut guard, id);
+        assert!(!guard.world.occupancy_contains(target.0, target.1),
+            "唯一占据该格的怪物移除后格子应释放");
+        assert_eq!(guard.world.occupied_cells.values().sum::<u32>(), total - 1);
+
+        // 同格多只怪：计数允许重复 +1/-1，直到归零才释放。
+        let cell = (12_345, 67_890);
+        guard.world.occupancy_add(cell.0, cell.1);
+        guard.world.occupancy_add(cell.0, cell.1);
+        assert_eq!(guard.world.occupied_cells.get(&cell), Some(&2));
+        guard.world.occupancy_remove(cell.0, cell.1);
+        assert_eq!(guard.world.occupied_cells.get(&cell), Some(&1));
+        guard.world.occupancy_remove(cell.0, cell.1);
+        assert!(!guard.world.occupancy_contains(cell.0, cell.1));
+    }

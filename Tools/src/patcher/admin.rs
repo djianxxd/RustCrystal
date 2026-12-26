@@ -5,7 +5,7 @@
 
 use super::plist::{
     build_integrity_manifest, build_release_manifest, compare, parse_plist, release_manifest_to_files,
-    safe_client_path, scan_local_files, sha256_bytes, validate_manifest_paths,
+    safe_client_path, scan_local_files, sha256_bytes, sha256_file, validate_manifest_paths,
     verify_and_attach_integrity, verify_release_bundle, write_plist, FileInformation,
     IntegrityManifest, PatchCompareResult, ReleasePointer, Settings, CONTENT_OBJECTS_DIR,
     INTEGRITY_FILE_NAME, PATCH_FILE_NAME, RELEASE_MANIFEST_DIR, RELEASE_POINTER_FILE,
@@ -19,6 +19,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1195,6 +1196,67 @@ fn write_temp_upload(relative: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(relative)
 }
 
+/// 把客户端源文件流式写入暂存目录 `Out/<out_name>`（可选 gzip 压缩），不把整文件读入内存。
+/// 返回 `(原始字节数, 暂存文件字节数)`。
+fn stage_upload_file(local_path: &Path, out_name: &str, compress: bool) -> Result<(u64, u64), String> {
+    const CHUNK: usize = 256 * 1024;
+    let relative = out_name.replace('\\', "/");
+    let dest = Path::new(TEMP_UPLOAD).join(&relative);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建临时目录 {}：{e}", parent.display()))?;
+    }
+    let mut src = std::fs::File::open(local_path)
+        .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+    let original_len = src
+        .metadata()
+        .map(|meta| meta.len())
+        .map_err(|e| format!("读取本地文件 {} 元数据失败：{e}", local_path.display()))?;
+    let mut buffer = vec![0u8; CHUNK];
+    if compress {
+        let dst = std::fs::File::create(&dest)
+            .map_err(|e| format!("无法写入临时文件 {}：{e}", dest.display()))?;
+        let mut encoder = GzEncoder::new(std::io::BufWriter::new(dst), Compression::default());
+        loop {
+            let n = src
+                .read(&mut buffer)
+                .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            encoder
+                .write_all(&buffer[..n])
+                .map_err(|e| format!("压缩 {} 失败：{e}", local_path.display()))?;
+        }
+        let mut writer = encoder
+            .finish()
+            .map_err(|e| format!("压缩 {} 失败：{e}", local_path.display()))?;
+        writer
+            .flush()
+            .map_err(|e| format!("写入临时文件 {} 失败：{e}", dest.display()))?;
+        drop(writer);
+    } else {
+        let mut dst = std::fs::File::create(&dest)
+            .map_err(|e| format!("无法写入临时文件 {}：{e}", dest.display()))?;
+        loop {
+            let n = src
+                .read(&mut buffer)
+                .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buffer[..n])
+                .map_err(|e| format!("写入临时文件 {} 失败：{e}", dest.display()))?;
+        }
+        dst.flush()
+            .map_err(|e| format!("写入临时文件 {} 失败：{e}", dest.display()))?;
+    }
+    let stored_len = std::fs::metadata(&dest)
+        .map(|meta| meta.len())
+        .map_err(|e| format!("读取暂存文件 {} 元数据失败：{e}", dest.display()))?;
+    Ok((original_len, stored_len))
+}
+
 fn timestamp_id() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1234,32 +1296,6 @@ fn format_elapsed(d: Duration) -> String {
     } else {
         format!("{secs}s")
     }
-}
-
-fn compress_gzip(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(raw).map_err(|e| e.to_string())?;
-    enc.finish().map_err(|e| e.to_string())
-}
-
-fn decompress_gzip(raw: &[u8], original_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(original_len.min(8 * 1024 * 1024));
-    let mut dec = GzDecoder::new(raw);
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = dec.read(&mut buf).map_err(|e| format!("解压失败：{e}"))?;
-        if n == 0 {
-            break;
-        }
-        if (out.len() as u64) + (n as u64) > MAX_DECOMPRESS_BYTES {
-            return Err(format!(
-                "解压结果超过 {} MB（疑似压缩炸弹或文件损坏），已中止",
-                MAX_DECOMPRESS_BYTES / (1024 * 1024)
-            ));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
 }
 
 fn ensure_remote_dirs(
@@ -1383,7 +1419,7 @@ fn publish_versioned_release(
             &format!("{RELEASE_MANIFEST_DIR}/{manifest_sha}.json"),
         );
         let manifest_len = manifest_bytes.len() as u64;
-        if t.get_file_length(&manifest_remote).map(|len| len == manifest_len).unwrap_or(false) == false {
+        if !t.get_file_length(&manifest_remote).map(|len| len == manifest_len).unwrap_or(false) {
             t.ensure_directory(&remote_dir(&manifest_remote))?;
             let local = Path::new(TEMP_UPLOAD).join(&manifest_local);
             t.upload_file(&local, &manifest_remote, &mut |_| {})?;
@@ -1477,16 +1513,11 @@ fn do_publish(
             s.overall = (i as f32 / total.max(1) as f32) * 0.2;
         });
         let local = Path::new(&settings.client).join(&info.file_name);
-        let raw = std::fs::read(&local)
-            .map_err(|e| format!("读取本地文件 {} 失败：{e}", local.display()))?;
-        original_bytes += raw.len() as i64;
-        let (data, out_name) = if settings.compress_files && rel != PATCH_FILE_NAME {
-            (compress_gzip(&raw)?, format!("{rel}.gz"))
-        } else {
-            (raw, rel.clone())
-        };
-        compressed_bytes += data.len() as i64;
-        write_temp_upload(&out_name, &data)?;
+        let compress = settings.compress_files && rel != PATCH_FILE_NAME;
+        let out_name = if compress { format!("{rel}.gz") } else { rel.clone() };
+        let (original_len, stored_len) = stage_upload_file(&local, &out_name, compress)?;
+        original_bytes += original_len as i64;
+        compressed_bytes += stored_len as i64;
         content_files.push(out_name);
         report_row(
             state,
@@ -1726,17 +1757,21 @@ fn clean_up(
     Ok(())
 }
 
-fn verify_downloaded_content(info: &FileInformation, data: &[u8]) -> Result<(), String> {
+/// 对已下载到磁盘的文件做长度与 SHA-256 校验（不读入内存）。
+fn verify_downloaded_file(info: &FileInformation, path: &Path) -> Result<(), String> {
     if info.sha256.is_empty() {
         return Ok(());
     }
-    if data.len() as i64 != info.length as i64 {
+    let actual_len = std::fs::metadata(path)
+        .map_err(|e| format!("读取已下载文件 {} 元数据失败：{e}", path.display()))?
+        .len();
+    if actual_len as i64 != info.length as i64 {
         return Err(format!(
             "文件 {} 长度不一致：清单 {} 字节，实际 {} 字节",
-            info.file_name, info.length, data.len()
+            info.file_name, info.length, actual_len
         ));
     }
-    let actual = sha256_bytes(data);
+    let actual = sha256_file(path)?;
     if !actual.eq_ignore_ascii_case(&info.sha256) {
         return Err(format!(
             "文件 {} SHA-256 校验失败：清单 {}，实际 {}",
@@ -1746,24 +1781,78 @@ fn verify_downloaded_content(info: &FileInformation, data: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// 写入客户端临时文件并 fsync，然后替换目标；校验失败的文件不会触碰正式客户端文件。
-fn replace_client_file(tmp_dest: &Path, dest: &Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
+/// 流式写入客户端临时文件并同步计算长度/SHA-256；校验通过才原子替换正式文件。
+/// `max_bytes` 用于解压上限保护（原始文件可直接传 `u64::MAX`）。
+fn stream_to_client_file(
+    tmp_dest: &Path,
+    dest: &Path,
+    reader: &mut dyn Read,
+    info: &FileInformation,
+    max_bytes: u64,
+) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(tmp_dest)
         .map_err(|e| format!("打开临时文件 {} 失败：{e}", tmp_dest.display()))?;
-    file.write_all(data)
-        .map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp_dest.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("同步临时文件 {} 失败：{e}", tmp_dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    let result = (|| -> Result<(), String> {
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| format!("读取下载数据失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_bytes {
+                return Err(format!(
+                    "解压结果超过 {} MB（疑似压缩炸弹或文件损坏），已中止",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            file.write_all(&buffer[..n])
+                .map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp_dest.display()))?;
+            hasher.update(&buffer[..n]);
+        }
+        file.sync_all()
+            .map_err(|e| format!("同步临时文件 {} 失败：{e}", tmp_dest.display()))?;
+        Ok(())
+    })();
     drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(tmp_dest);
+        return Err(error);
+    }
+    if !info.sha256.is_empty() {
+        if total as i64 != info.length as i64 {
+            let _ = std::fs::remove_file(tmp_dest);
+            return Err(format!(
+                "文件 {} 长度不一致：清单 {} 字节，实际 {} 字节",
+                info.file_name, info.length, total
+            ));
+        }
+        let digest = hasher.finalize();
+        let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if !actual.eq_ignore_ascii_case(&info.sha256) {
+            let _ = std::fs::remove_file(tmp_dest);
+            return Err(format!(
+                "文件 {} SHA-256 校验失败：清单 {}，实际 {}",
+                info.file_name, info.sha256, actual
+            ));
+        }
+    }
+    finalize_replace(tmp_dest, dest)
+}
+
+/// 原子替换：优先 rename 覆盖；个别 Windows 文件系统不允许时退回删除再改名。
+fn finalize_replace(tmp_dest: &Path, dest: &Path) -> Result<(), String> {
     match std::fs::rename(tmp_dest, dest) {
         Ok(()) => Ok(()),
         Err(first) => {
-            // 个别 Windows 文件系统不允许 rename 覆盖；仅在这种情况下退回删除再改名。
             if dest.exists() {
                 std::fs::remove_file(dest)
                     .map_err(|e| format!("替换客户端文件 {} 失败：{first}；删除旧文件失败：{e}", dest.display()))?;
@@ -1804,11 +1893,10 @@ fn do_download_versioned(
                 s.overall = (i as f32 / list.len().max(1) as f32) * 0.8;
             });
             let remote = combine_remote(root_path, &format!("{CONTENT_OBJECTS_DIR}/{sha}"));
-            let bytes = t.download_file(&remote)?;
-            verify_downloaded_content(info, &bytes)?;
             let local = Path::new(TEMP_DOWNLOAD).join(&sha);
-            std::fs::write(&local, &bytes)
-                .map_err(|e| format!("写入下载对象 {} 失败：{e}", local.display()))?;
+            // 流式下载到临时对象文件（分块写盘），不再把整个内容对象读成 Vec。
+            t.download_to_file(&remote, &local, &mut |_| {})?;
+            verify_downloaded_file(info, &local)?;
         }
         Ok::<(), String>(())
     })?;
@@ -1817,9 +1905,6 @@ fn do_download_versioned(
         check_cancel(cancel)?;
         let sha = info.sha256.to_ascii_lowercase();
         let downloaded = Path::new(TEMP_DOWNLOAD).join(&sha);
-        let data = std::fs::read(&downloaded)
-            .map_err(|e| format!("读取下载对象 {} 失败：{e}", downloaded.display()))?;
-        verify_downloaded_content(info, &data)?;
         let Some(dest) = safe_client_path(&settings.client, &info.file_name) else {
             return Err(format!("清单路径不安全，拒绝写入客户端目录：{}", info.file_name));
         };
@@ -1830,7 +1915,10 @@ fn do_download_versioned(
         let Some(tmp_dest) = safe_client_path(&settings.client, &tmp_name) else {
             return Err(format!("清单路径不安全，拒绝写入客户端临时文件：{}", info.file_name));
         };
-        replace_client_file(&tmp_dest, &dest, &data)?;
+        // 流式复制到客户端临时文件并在复制过程中再次做长度/SHA-256 校验，校验通过才替换。
+        let mut source = std::fs::File::open(&downloaded)
+            .map_err(|e| format!("读取下载对象 {} 失败：{e}", downloaded.display()))?;
+        stream_to_client_file(&tmp_dest, &dest, &mut source, info, u64::MAX)?;
         report(state, |s| {
             s.overall = 0.8 + 0.2 * ((i + 1) as f32 / list.len().max(1) as f32);
         });
@@ -1871,14 +1959,13 @@ fn do_download(
                 s.file = remote_name.clone();
                 s.overall = (i as f32 / old.len().max(1) as f32) * 0.8;
             });
-            let bytes = t.download_file(&remote)?;
             let local = safe_client_path(TEMP_DOWNLOAD, &remote_name)
                 .ok_or_else(|| format!("PList 路径不安全，拒绝写入临时目录：{}", info.file_name))?;
             if let Some(parent) = local.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
-            std::fs::write(&local, &bytes)
-                .map_err(|e| format!("写入下载文件 {} 失败：{e}", local.display()))?;
+            // 流式下载到临时文件（.gz 或原始文件），避免整文件 Vec 与随后的整读。
+            t.download_to_file(&remote, &local, &mut |_| {})?;
         }
         Ok::<(), String>(())
     })?;
@@ -1904,16 +1991,17 @@ fn do_download(
             return Err(format!("PList 路径不安全，拒绝写入客户端目录：{}", info.file_name));
         };
         if info.length != info.compressed {
-            let raw = std::fs::read(&downloaded)
+            // 流式解压到客户端临时文件，同时计算哈希；不把 .gz 或解压结果整块读入内存。
+            let gz = std::fs::File::open(&downloaded)
                 .map_err(|e| format!("读取下载文件 {} 失败：{e}", downloaded.display()))?;
-            let plain = decompress_gzip(&raw, info.length.max(0) as usize)?;
-            verify_downloaded_content(info, &plain)?;
-            replace_client_file(&tmp_dest, &dest, &plain)?;
+            let mut decoder = GzDecoder::new(std::io::BufReader::new(gz));
+            stream_to_client_file(
+                &tmp_dest, &dest, &mut decoder, info, MAX_DECOMPRESS_BYTES,
+            )?;
         } else {
-            let data = std::fs::read(&downloaded)
+            let mut source = std::fs::File::open(&downloaded)
                 .map_err(|e| format!("读取下载文件 {} 失败：{e}", downloaded.display()))?;
-            verify_downloaded_content(info, &data)?;
-            replace_client_file(&tmp_dest, &dest, &data)?;
+            stream_to_client_file(&tmp_dest, &dest, &mut source, info, u64::MAX)?;
         }
         report(state, |s| {
             s.overall = 0.8 + 0.2 * ((i + 1) as f32 / old.len().max(1) as f32);

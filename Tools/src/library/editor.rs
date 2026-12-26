@@ -807,15 +807,26 @@ impl EditorApp {
         if files.is_empty() {
             return;
         }
-        {
+        // 检查与置位在同一次加锁内完成：转换运行期间禁止再次启动，
+        // 否则多个线程会共享 ConvertProgress 并同时写同一批输出 .Lib。
+        let busy = {
             let mut p = self.convert_progress.lock().unwrap();
-            *p = ConvertProgress {
-                total: files.len(),
-                done: 0,
-                current: String::new(),
-                errors: Vec::new(),
-                running: true,
-            };
+            if p.running {
+                true
+            } else {
+                *p = ConvertProgress {
+                    total: files.len(),
+                    done: 0,
+                    current: String::new(),
+                    errors: Vec::new(),
+                    running: true,
+                };
+                false
+            }
+        };
+        if busy {
+            self.err("已有格式转换任务在运行，请等待完成");
+            return;
         }
         let n = files.len();
         let progress = self.convert_progress.clone();
@@ -993,8 +1004,8 @@ impl EditorApp {
                     self.import_images(files, true);
                 }
             }
-            if theme::ghost_button(ui, "替换图像") {
-                if self.selected.is_some() {
+            if theme::ghost_button(ui, "替换图像")
+                && self.selected.is_some() {
                     if let Some(p) = tool_ui::pick_file(
                         "选择替换图像",
                         &["png", "bmp", "jpg", "jpeg", "gif", "webp"],
@@ -1020,9 +1031,8 @@ impl EditorApp {
                         }
                     }
                 }
-            }
-            if theme::ghost_button(ui, "删除") {
-                if self.selected.is_some() {
+            if theme::ghost_button(ui, "删除")
+                && self.selected.is_some() {
                     self.dialog = DialogState::Confirm {
                         title: "删除选中项",
                         message: "确定要删除选中的图像帧吗？".into(),
@@ -1030,7 +1040,6 @@ impl EditorApp {
                         danger: true,
                     };
                 }
-            }
             ui.separator();
             if theme::ghost_button(ui, "批量偏移") {
                 self.dialog = DialogState::BulkOffset { dx: 0, dy: 0 };
@@ -1038,14 +1047,17 @@ impl EditorApp {
             if theme::ghost_button(ui, "导出图像") {
                 self.export_selected();
             }
-            if theme::ghost_button(ui, "格式转换") {
-                if let Some(files) = tool_ui::pick_files(
-                    "选择 WTL / WIL / WZL / MIZ / V1 .Lib 文件",
-                    &["wtl", "wil", "wzl", "miz", "Lib"],
-                ) {
-                    self.start_conversion(files);
+            let converting = self.convert_progress.lock().map(|p| p.running).unwrap_or(false);
+            ui.add_enabled_ui(!converting, |ui| {
+                if theme::ghost_button(ui, "格式转换") {
+                    if let Some(files) = tool_ui::pick_files(
+                        "选择 WTL / WIL / WZL / MIZ / V1 .Lib 文件",
+                        &["wtl", "wil", "wzl", "miz", "Lib"],
+                    ) {
+                        self.start_conversion(files);
+                    }
                 }
-            }
+            });
         });
     }
 

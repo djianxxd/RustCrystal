@@ -6,6 +6,7 @@
 //! 放入交易栏的物品会先从角色背包移除；取消交易时按原格 `RetrieveTradeItem` 退回背包
 //! （背包满则走邮件，同 C# `GainItemMail`）；双方都锁定后校验背包空间与金币上限并交换。
 
+use crate::lock_ext::LockExt;
 use crate::items::{item_view, stats_message};
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
@@ -42,13 +43,13 @@ fn character_key(guard: &RuntimeState, session_id: u64) -> Option<(String, i32)>
     Some((session.account.clone()?, session.char_index?))
 }
 
-fn character<'a>(guard: &'a RuntimeState, session_id: u64) -> Option<&'a Character> {
+fn character(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
     let (account, index) = character_key(guard, session_id)?;
     guard.accounts.get(&account)?
         .characters.iter().find(|c| c.index == index)
 }
 
-fn character_mut<'a>(guard: &'a mut RuntimeState, session_id: u64) -> Option<&'a mut Character> {
+fn character_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Character> {
     let (account, index) = character_key(guard, session_id)?;
     guard.accounts.get_mut(&account)?
         .characters.iter_mut().find(|c| c.index == index)
@@ -317,12 +318,12 @@ fn cancel_pair(guard: &mut RuntimeState, session_id: u64) {
     if partner_exists {
         send(guard, partner, ServerMessage::TradeCancel { unlock: false });
     }
-    guard.save();
+    guard.save_sessions(&[session_id, partner]);
 }
 
 /// C# `PlayerObject.TradeRequest`：面向 1 格内、互相面对的玩家发起交易邀请。
 pub fn request(state: &SharedState, logs: &SharedLog, session_id: u64) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     let now = Instant::now();
     {
         let Some(session) = guard.sessions.get(&session_id) else { return };
@@ -370,7 +371,7 @@ pub fn request(state: &SharedState, logs: &SharedLog, session_id: u64) {
 
 /// C# `PlayerObject.TradeReply`：接受后双方进入交易状态并互相收到 `TradeAccept`。
 pub fn reply(state: &SharedState, logs: &SharedLog, session_id: u64, accept: bool) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     let Some(inviter) = guard.sessions.get(&session_id).and_then(|s| s.trade_invite) else { return };
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         session.trade_invite = None;
@@ -410,7 +411,7 @@ pub fn reply(state: &SharedState, logs: &SharedLog, session_id: u64, accept: boo
 
 /// `C.DepositTradeItem`：把背包 `from` 槽物品放入自己的交易栏 `to` 格（C# `PlayerObject.DepositTradeItem`）。
 pub fn deposit(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32, to: i32) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     let fail = |guard: &RuntimeState| {
         send(guard, session_id, ServerMessage::DepositTradeItem { from, to, success: false });
     };
@@ -460,13 +461,13 @@ pub fn deposit(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32
     send(&guard, session_id, ServerMessage::DepositTradeItem { from, to, success: true });
     notify_partner_items(&guard, session_id);
     send_stats(&guard, session_id);
-    guard.save();
+    guard.save_session(session_id);
     let _ = logs;
 }
 
 /// `C.RetrieveTradeItem`：把自己交易栏 `from` 格物品放回背包（C# `PlayerObject.RetrieveTradeItem`）。
 pub fn retrieve(state: &SharedState, logs: &SharedLog, session_id: u64, from: i32, to: i32) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     let fail = |guard: &RuntimeState, to: i32| {
         send(guard, session_id, ServerMessage::RetrieveTradeItem { from, to, success: false });
     };
@@ -507,13 +508,13 @@ pub fn retrieve(state: &SharedState, logs: &SharedLog, session_id: u64, from: i3
     });
     notify_partner_items(&guard, session_id);
     send_stats(&guard, session_id);
-    guard.save();
+    guard.save_session(session_id);
     let _ = logs;
 }
 
 /// `C.TradeGold`：向交易栏追加金币（C# `PlayerObject.TradeGold`）。
 pub fn gold(state: &SharedState, logs: &SharedLog, session_id: u64, amount: u32) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     if amount == 0 { return; }
     let Some(partner) = guard.sessions.get(&session_id).and_then(|s| s.trade_partner) else { return };
     let have = character(&guard, session_id).map(|c| c.gold).unwrap_or(0);
@@ -534,13 +535,13 @@ pub fn gold(state: &SharedState, logs: &SharedLog, session_id: u64, amount: u32)
     send(&guard, session_id, ServerMessage::LoseGold { gold: amount });
     send(&guard, partner, ServerMessage::TradeGold { amount: trade_gold });
     send_stats(&guard, session_id);
-    guard.save();
+    guard.save_session(session_id);
     let _ = logs;
 }
 
 /// `C.TradeConfirm`：锁定/解锁交易；双方都锁定后校验并交换物品与金币（C# `PlayerObject.TradeConfirm`）。
 pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: bool) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     if !locked {
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.trade_locked = false;
@@ -683,7 +684,7 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
     for message in to_other { send(&guard, partner, message); }
     if let Some(stats) = me_stats { send(&guard, session_id, ServerMessage::CharacterStats(stats)); }
     if let Some(stats) = other_stats { send(&guard, partner, ServerMessage::CharacterStats(stats)); }
-    guard.save();
+    guard.save_sessions(&[session_id, partner]);
     if let (Some(a), Some(b)) = (character_name(&guard, session_id), character_name(&guard, partner)) {
         push_log(logs, format!("[交易] {a} 与 {b} 交易成功"));
     }
@@ -691,7 +692,7 @@ pub fn confirm(state: &SharedState, logs: &SharedLog, session_id: u64, locked: b
 
 /// `C.TradeCancel`：主动取消交易。
 pub fn cancel(state: &SharedState, logs: &SharedLog, session_id: u64) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     if !guard.sessions.contains_key(&session_id) { return; }
     cancel_pair(&mut guard, session_id);
     let _ = logs;
@@ -699,7 +700,7 @@ pub fn cancel(state: &SharedState, logs: &SharedLog, session_id: u64) {
 
 /// `C.ChangeTrade`：设置是否允许他人向自己发起交易（C# `PlayerObject.AllowTrade`）。
 pub fn change_trade(state: &SharedState, session_id: u64, allow: bool) {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock_recover();
     if let Some(session) = guard.sessions.get_mut(&session_id) {
         session.allow_trade = allow;
     }

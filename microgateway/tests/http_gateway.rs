@@ -101,6 +101,20 @@ impl TestServer {
         }
         text
     }
+
+    /// 日志写线程是异步的：轮询等待任意一个期望片段出现（或 3 秒超时后返回当前内容）。
+    fn wait_log_text(&self, needles: &[&str]) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = self.log_text();
+            if needles.iter().any(|needle| text.contains(needle))
+                || std::time::Instant::now() >= deadline
+            {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn free_port() -> u16 {
@@ -319,7 +333,10 @@ fn health_root_options_head_and_auth_headers() {
     );
     assert_eq!(server.get("/api/health?code=wrong", &[]).status, 200);
 
-    let logs = server.log_text();
+    let logs = server.wait_log_text(&["code=*** -> 200", "第一个请求"]);
+    // 再等待一条，确保同一批异步日志都已写出后再做反向检查。
+    std::thread::sleep(Duration::from_millis(50));
+    let logs = format!("{logs}{}", server.log_text());
     assert!(logs.contains("/api/file/Data/x.txt?code=*** -> 200"));
     assert!(
         !logs.contains("code=s3cret"),
@@ -681,7 +698,7 @@ fn lib_header_single_frame_batch_and_path_forms() {
     assert_eq!(too_many.status, 400);
     assert_eq!(too_many.text(), "bad request: too many frames (max=6)");
     assert!(server
-        .log_text()
+        .wait_log_text(&["批量帧请求超过上限（7 > MaxBatchFrames=6）"])
         .contains("批量帧请求超过上限（7 > MaxBatchFrames=6）"));
 
     let unreadable = server.post(
@@ -776,8 +793,9 @@ fn artificial_delay_is_concurrent_and_backlog_overflow_returns_503() {
     assert_eq!(ok, 4, "{outcomes:?}");
     assert_eq!(unavailable.len(), 2, "{outcomes:?}");
     assert_eq!(server.runtime.total_requests(), 5);
+    let logs = server.wait_log_text(&["积压已满", "并发已满"]);
     assert!(
-        server.log_text().contains("积压已满") || server.log_text().contains("并发已满"),
+        logs.contains("积压已满") || logs.contains("并发已满"),
         "expected backlog warning in logs"
     );
     // All accepted requests hold the single permit through full body streaming.
@@ -796,4 +814,33 @@ fn artificial_delay_is_concurrent_and_backlog_overflow_returns_503() {
     );
     assert_eq!(DEFAULT_MAX_BATCH_FRAMES, 128);
     let _ = server.url("/");
+}
+
+#[test]
+fn stop_is_bounded_when_a_slow_client_holds_a_download_open() {
+    let server = start_server(&[], |root| {
+        fs::create_dir_all(root.join("Data")).unwrap();
+        // 16MB 文件远大于本机回环 socket 缓冲：慢客户端只读响应头不读正文时，
+        // 服务器端会阻塞在流式响应上，用于验证停止超时强制收尾。
+        fs::write(root.join("Data/big.bin"), vec![7u8; 16 * 1024 * 1024]).unwrap();
+    });
+    let mut stream = TcpStream::connect(server.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(
+            b"GET /api/file/Data/big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .unwrap();
+    let mut header_prefix = [0u8; 16];
+    let _ = stream.read(&mut header_prefix).unwrap();
+    let started = std::time::Instant::now();
+    server.runtime.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "停止应在优雅超时后强制收尾，实际耗时 {elapsed:?}"
+    );
+    drop(stream);
 }

@@ -1,6 +1,7 @@
 //! 大地图 / 地图搜索：按 C# `PlayerObject.CheckMapInfo` / `SearchMap` 生成
 //! `S.NewMapInfo`、`S.WorldMapSetupInfo` 与 `S.SearchMapResult`。
 
+use crate::lock_ext::LockExt;
 use crate::net::{send, send_now, SharedLog, SharedState};
 use crate::state::RuntimeState;
 use rustcrystal_common::data::MapInfoEntry;
@@ -109,7 +110,7 @@ pub fn teleport_to_npc(
     object_id: u32,
 ) {
     let plan = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(account_name) = guard.sessions.get(&session_id)
             .and_then(|s| s.account.clone()) else { return };
         let Some(map) = guard.character_map(session_id) else { return };
@@ -150,13 +151,13 @@ pub fn teleport_to_npc(
     };
     let (account_name, index, map, x, y) = plan;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if let Some(character) = guard.accounts.get_mut(&account_name)
             .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
         {
             character.gold = character.gold.saturating_sub(TELEPORT_TO_NPC_COST as u32);
         }
-        guard.save();
+        guard.save_account(&account_name);
         if let Some(character) = guard.accounts.get(&account_name)
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
         {
@@ -203,7 +204,7 @@ pub fn teleport_to(
         });
     };
     let plan = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(map) = guard.character_map(session_id) else { return };
         guard.activate_world(&map);
         if !has_teleport_ring(&guard, session_id) {
@@ -243,7 +244,7 @@ pub fn request(
     maps: &[MapInfoEntry],
 ) {
     let message = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if !guard.sessions.contains_key(&session_id) {
             return;
         }
@@ -271,7 +272,7 @@ pub fn search(
     let found_map = maps.iter().find(|m| m.title.contains(query)).cloned();
     if let Some(map) = found_map {
         let info = {
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock_recover();
             if !guard.sessions.contains_key(&session_id) {
                 return;
             }
@@ -288,7 +289,7 @@ pub fn search(
     }
 
     let found_npc = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         guard.world.npcs.values()
             .find(|n| n.name.contains(query))
             .map(|n| (n.object_id, guard.character_map(session_id)))
@@ -302,7 +303,7 @@ pub fn search(
         return;
     };
     let info = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if !guard.sessions.contains_key(&session_id) {
             return;
         }

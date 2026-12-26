@@ -1,6 +1,7 @@
 //! TCP 监听与登录/选人/进游戏/移动/聊天的最小服务端流程。
 //! 包 ID 与字段顺序沿用 Crystal，旧客户端也能走完握手与登录。
 
+use crate::lock_ext::LockExt;
 use crate::state::{
     hash_password, RuntimeState, SessionOutbox, Stage, SESSION_OUTBOX_CAPACITY,
 };
@@ -26,7 +27,7 @@ fn dotnet_now_ticks() -> i64 {
 }
 
 pub fn push_log(logs: &SharedLog, message: impl Into<String>) {
-    let mut guard = logs.lock().unwrap();
+    let mut guard = logs.lock_recover();
     guard.push(message.into());
     let excess = guard.len().saturating_sub(400);
     if excess > 0 {
@@ -46,7 +47,8 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(state: SharedState, logs: SharedLog, maps: Vec<MapInfoEntry>) -> Self {
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             guard.maps = maps.clone();
         }
         Self {
@@ -131,7 +133,8 @@ impl Runtime {
         if let Some(listener) = self.listener.take() {
             drop(listener);
         }
-        if let Ok(mut guard) = self.state.lock() {
+        {
+        let mut guard = self.state.lock_recover();
             for session in guard.sessions.values() {
                 let _ = session.tx.send(ServerMessage::Disconnect { reason: 0 }.encode());
             }
@@ -152,8 +155,15 @@ impl Runtime {
 }
 
 pub(crate) fn send(state: &SharedState, session_id: u64, message: ServerMessage) {
-    let data = message.encode();
-    if let Ok(guard) = state.lock() {
+    let data = match message.try_encode() {
+        Ok(data) => data,
+        Err(error) => {
+            eprintln!("[网络] 会话 #{session_id} 消息编码失败，已丢弃：{error}");
+            return;
+        }
+    };
+    {
+        let guard = state.lock_recover();
         if let Some(session) = guard.sessions.get(&session_id) {
             let _ = session.tx.send(data);
         }
@@ -161,7 +171,8 @@ pub(crate) fn send(state: &SharedState, session_id: u64, message: ServerMessage)
 }
 
 fn broadcast_game(state: &SharedState, messages: Vec<ServerMessage>, except: Option<u64>) {
-    if let Ok(mut guard) = state.lock() {
+    {
+        let mut guard = state.lock_recover();
         // 视野感知分派：实体进入包按 ±DataRange 裁剪并记入可见集合，移除包清理可见集合。
         crate::world::broadcast_events(&mut guard, messages, except);
     }
@@ -236,7 +247,7 @@ fn serve_client(
         let _ = writer.shutdown(std::net::Shutdown::Both);
     });
     let (session_id, greeting) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let id = guard.next_session_id;
         guard.next_session_id += 1;
         let secret = nonce();
@@ -314,14 +325,15 @@ fn serve_client(
     }
 
     let object_id = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         guard.sessions.get(&session_id).map(|s| s.object_id)
     };
     if let Some(object_id) = object_id {
         broadcast_game(&state, vec![ServerMessage::ObjectRemove { object_id }], Some(session_id));
     }
     let mut pet_removals = Vec::new();
-    if let Ok(mut guard) = state.lock() {
+    {
+        let mut guard = state.lock_recover();
         let maps = guard.active_maps();
         for map in maps {
             guard.activate_world(&map);
@@ -329,7 +341,7 @@ fn serve_client(
                 .filter(|(_, m)| m.is_pet && m.owner_session == Some(session_id))
                 .map(|(id, _)| *id).collect();
             for id in pets {
-                guard.world.monsters.remove(&id);
+                crate::world::remove_monster(&mut guard, id);
                 pet_removals.push(ServerMessage::ObjectRemove { object_id: id });
             }
         }
@@ -346,8 +358,11 @@ fn serve_client(
             }
         }
         guard.npc_buyback.retain(|(_, sid), _| *sid != session_id);
+        let closed_account = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
         guard.sessions.remove(&session_id);
-        guard.save();
+        if let Some(account) = closed_account {
+            guard.save_account(&account);
+        }
     }
     if !pet_removals.is_empty() {
         broadcast_game(&state, pet_removals, None);
@@ -365,8 +380,11 @@ fn handle(
     // 分发层统一闸门：除握手、登录/选人流程和控制包外，所有游戏消息都必须已经
     // 进入 Stage::Game，避免未登录或仍在选人的连接直接调用世界/社交 handler。
     if requires_game_stage(&message) {
-        let in_game = state.lock()
-            .map(|guard| guard.sessions.get(&session_id).map(|s| s.stage == Stage::Game).unwrap_or(false))
+        let in_game = state
+            .lock_recover()
+            .sessions
+            .get(&session_id)
+            .map(|s| s.stage == Stage::Game)
             .unwrap_or(false);
         if !in_game {
             return;
@@ -384,7 +402,7 @@ fn handle(
         }
         ClientMessage::NewAccount { account, password, .. } => {
             let result = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = state.lock_recover();
                 let stage_ok = guard.sessions.get(&session_id)
                     .map(|s| s.stage == Stage::Login).unwrap_or(false);
                 if !stage_ok || !valid_account_id(&account) {
@@ -398,7 +416,7 @@ fn handle(
                         password_hash: hash_password(&password),
                         ..Default::default()
                     });
-                    guard.save();
+                    guard.save_account(&account);
                     8
                 }
             };
@@ -406,7 +424,7 @@ fn handle(
         }
         ClientMessage::ChangePassword { account, current_password, new_password } => {
             let (result, changed) = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = state.lock_recover();
                 let stage_ok = guard.sessions.get(&session_id)
                     .map(|s| s.stage == Stage::Login).unwrap_or(false);
                 let mut changed = false;
@@ -430,8 +448,9 @@ fn handle(
                 (result, changed)
             };
             if changed {
-                if let Ok(guard) = state.lock() {
-                    guard.save();
+                {
+        let mut guard = state.lock_recover();
+                    guard.save_account(&account);
                 }
             }
             send(state, session_id, ServerMessage::ChangePassword { result });
@@ -440,7 +459,7 @@ fn handle(
             // 一个连接只能从 Login 阶段登录一次；进入选人/游戏后不得靠重发 Login
             // 把当前角色会话悄悄切回选人阶段。
             let stage_ok = {
-                let guard = state.lock().unwrap();
+                let guard = state.lock_recover();
                 guard.sessions.get(&session_id).map(|s| s.stage == Stage::Login).unwrap_or(false)
             };
             if !stage_ok {
@@ -448,7 +467,7 @@ fn handle(
                 return;
             }
             let nonce_ok = {
-                let guard = state.lock().unwrap();
+                let guard = state.lock_recover();
                 guard.sessions.get(&session_id)
                     .map(|s| s.nonce == sent_nonce)
                     .unwrap_or(false)
@@ -467,45 +486,39 @@ fn handle(
             }
             // 单账号单会话：同账号已登录（选人或游戏阶段）时拒绝新登录，防止两个
             // Session 同时驱动同一个 Character、占用两个 object_id 并互相覆盖状态。
-            let account_in_use = {
-                let guard = state.lock().unwrap();
-                guard.sessions.values().any(|s| {
+            // “是否已在线”的检查与 session.account/stage 的赋值必须在同一次加锁内完成，
+            // 否则两个连接同时登录同一账号时可能都通过检查，随后争用同一角色。
+            // 返回值：(characters, rejected, duplicate_login)
+            let (characters, rejected, duplicate_login) = {
+                let mut guard = state.lock_recover();
+                let account_in_use = guard.sessions.values().any(|s| {
                     s.id != session_id
                         && s.stage != Stage::Login
                         && s.account.as_deref() == Some(account.as_str())
-                })
-            };
-            if account_in_use {
-                push_log(logs, format!("[账号] 拒绝重复登录：{account} 已在其他连接在线"));
-                send(state, session_id, ServerMessage::Login { result: 4 });
-                return;
-            }
-            let (characters, rejected) = {
-                let mut guard = state.lock().unwrap();
-                if !guard.accounts.contains_key(&account) {
+                });
+                if account_in_use {
+                    (Vec::new(), false, true)
+                } else if !guard.accounts.contains_key(&account) {
                     if !guard.allow_new_account {
-                        (Vec::new(), true)
+                        (Vec::new(), true, false)
                     } else {
                         push_log(logs, format!("[账号] 首次登录，自动创建 {account}"));
                         guard.accounts.insert(account.clone(), crate::state::Account {
                             password_hash: hash_password(&password),
                             ..Default::default()
                         });
-                        let chars: Vec<_> = {
-                            if let Some(session) = guard.sessions.get_mut(&session_id) {
-                                session.account = Some(account.clone());
-                                session.stage = Stage::Select;
-                            }
-                            Vec::new()
-                        };
-                        (chars, false)
+                        if let Some(session) = guard.sessions.get_mut(&session_id) {
+                            session.account = Some(account.clone());
+                            session.stage = Stage::Select;
+                        }
+                        (Vec::new(), false, false)
                     }
                 } else {
                     let password_ok = guard.accounts.get(&account)
                         .map(|a| a.password_hash == hash_password(&password))
                         .unwrap_or(false);
                     if !password_ok {
-                        (Vec::new(), true)
+                        (Vec::new(), true, false)
                     } else {
                         let (chars, admin) = {
                             let acc = guard.accounts.get(&account).unwrap();
@@ -518,10 +531,15 @@ fn handle(
                             // C# `PlayerObject` 构造：Account.AdminAccount 为真时自动 IsGM = true。
                             session.is_gm = admin;
                         }
-                        (chars, false)
+                        (chars, false, false)
                     }
                 }
             };
+            if duplicate_login {
+                push_log(logs, format!("[账号] 拒绝重复登录：{account} 已在其他连接在线"));
+                send(state, session_id, ServerMessage::Login { result: 4 });
+                return;
+            }
             if rejected {
                 send(state, session_id, ServerMessage::Login { result: 4 });
                 return;
@@ -531,7 +549,7 @@ fn handle(
         }
         ClientMessage::NewCharacter { name, gender, class_id } => {
             let (result, created) = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = state.lock_recover();
                 let account_name = guard.sessions.get(&session_id)
                     .filter(|s| s.stage == Stage::Select)
                     .and_then(|s| s.account.clone());
@@ -619,7 +637,7 @@ fn handle(
                     if let Some(account) = guard.accounts.get_mut(&account_name) {
                         account.characters.push(character);
                     }
-                    guard.save();
+                    guard.save_account(&account_name);
                     push_log(logs, format!("[角色] {account_name} 创建角色 {name} (#{index})"));
                     (10, Some(info))
                 }
@@ -631,16 +649,25 @@ fn handle(
         }
         ClientMessage::DeleteCharacter { index } => {
             let result = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = state.lock_recover();
                 let account_name = guard.sessions.get(&session_id)
                     .and_then(|s| s.account.clone());
-                match account_name.and_then(|n| guard.accounts.get_mut(&n)) {
+                let deleted = match account_name.as_deref()
+                    .and_then(|name| guard.accounts.get_mut(name))
+                {
                     Some(account) if account.characters.iter().any(|c| c.index == index) => {
                         account.characters.retain(|c| c.index != index);
-                        guard.save();
-                        10
+                        true
                     }
-                    _ => 1,
+                    _ => false,
+                };
+                if deleted {
+                    if let Some(name) = account_name.as_deref() {
+                        guard.save_account(name);
+                    }
+                    10
+                } else {
+                    1
                 }
             };
             if result == 10 {
@@ -693,7 +720,7 @@ fn handle(
         }
         ClientMessage::Magic { object_id, spell, direction, target_id, x, y, spell_target_lock } => {
             let _ = object_id;
-            if crate::magic::player_blocked_cast(&state.lock().unwrap(), session_id) {
+            if crate::magic::player_blocked_cast(&state.lock_recover(), session_id) {
                 return; // C# HumanObject.CanCast：麻痹/冰冻/眩晕/昏迷不可施法
             }
             crate::magic::cast_magic(state, logs, session_id, crate::magic::CastRequest {
@@ -772,7 +799,7 @@ fn handle(
                 return;
             }
             let name = {
-                let guard = state.lock().unwrap();
+                let guard = state.lock_recover();
                 guard.sessions.get(&session_id)
                     .and_then(|s| s.account.clone())
                     .unwrap_or_else(|| format!("玩家{session_id}"))
@@ -880,7 +907,7 @@ fn enter_game(
     maps: &Arc<Vec<MapInfoEntry>>,
 ) {
     let (character, object_id, maps_dir, max_experience, start_hp, start_mp) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if guard.sessions.get(&session_id).map(|s| s.stage) != Some(Stage::Select) {
             send_now(&mut guard, session_id, ServerMessage::StartGame {
                 result: 1, resolution: 1024, assist: true,
@@ -934,7 +961,7 @@ fn enter_game(
         }
     });
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         guard.activate_world(&map_name);
         guard.grids.insert(map_name.clone(), grid.clone());
         guard.grid = Some(grid.clone());
@@ -953,7 +980,7 @@ fn enter_game(
         }
     }
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let account = guard.sessions.get(&session_id).and_then(|s| s.account.clone());
         if let Some(account) = account {
             if let Some(c) = guard.accounts.get_mut(&account)
@@ -1016,7 +1043,7 @@ fn enter_game(
     }
 
     let (weapon, weapon_effect, armour, wing_effect) = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         crate::items::character_looks(&guard, &character)
     };
     let my_packet = ServerMessage::ObjectPlayer(rustcrystal_common::protocol::ObjectPlayerPacket {
@@ -1035,7 +1062,7 @@ fn enter_game(
         wing_effect,
     });
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         guard.activate_world(&map_name);
         // 通知同图玩家：新玩家进入视野（只发给 ±DataRange 内并在其可见集合登记）。
         crate::world::broadcast_events(&mut guard, vec![my_packet.clone()], Some(session_id));
@@ -1043,7 +1070,7 @@ fn enter_game(
     // 下发角色背包/装备/技能。
     crate::items::send_loadout(state, session_id);
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         crate::mapinfo::maybe_send_world_setup(&mut guard, session_id, maps);
         crate::social::send_initial(&mut guard, session_id);
         // 视野同步（对应 C# `PlayerObject.GetObjects`）：只下发 ±DataRange 内的
@@ -1056,7 +1083,7 @@ fn enter_game(
         }
     }
     let world_counts = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         (guard.world.npcs.len(), guard.world.monsters.len())
     };
     push_log(logs, format!(
@@ -1086,7 +1113,7 @@ pub fn teleport_player(
     };
 
     let (old_map, object_id, account, index, player, player_name) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let values = {
             let Some(session) = guard.sessions.get(&session_id) else { return false };
             let Some(account_name) = session.account.clone() else { return false };
@@ -1123,7 +1150,7 @@ pub fn teleport_player(
 
     let (player_class, player_gender, player_level) = (player.class_id, player.gender, player.level);
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if old_map != map.file {
             guard.activate_world(&old_map);
             let remove = ServerMessage::ObjectRemove { object_id }.encode();
@@ -1196,8 +1223,8 @@ pub fn teleport_player(
             session.world_ready = true;
         }
         let _ = (player_name, player_class, player_gender, player_level);
-        let _ = (object_id, index, account);
-        guard.save();
+        let _ = (object_id, index);
+        guard.save_account(&account);
     }
     push_log(logs, format!("[地图] 玩家切换到 {}（{target}）({x}, {y})", map.title));
     true
@@ -1205,7 +1232,13 @@ pub fn teleport_player(
 
 /// 已持有 state 锁时直接写入会话通道，避免重复加锁死锁。
 pub(crate) fn send_now(guard: &mut RuntimeState, session_id: u64, message: ServerMessage) {
-    let data = message.encode();
+    let data = match message.try_encode() {
+        Ok(data) => data,
+        Err(error) => {
+            eprintln!("[网络] 会话 #{session_id} 消息编码失败，已丢弃：{error}");
+            return;
+        }
+    };
     if let Some(session) = guard.sessions.get(&session_id) {
         let _ = session.tx.send(data);
     }
@@ -1213,7 +1246,7 @@ pub(crate) fn send_now(guard: &mut RuntimeState, session_id: u64, message: Serve
 
 fn turn(session_id: u64, direction: u8, state: &SharedState) {
     let info = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get_mut(&session_id) else { return };
         if session.stage != Stage::Game { return; }
         let object_id = session.object_id;
@@ -1240,7 +1273,7 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
         return;
     }
     let (object_id, account, index, grid) = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let (object_id, account, index) = {
             let Some(session) = guard.sessions.get(&session_id) else { return };
             if session.stage != Stage::Game {
@@ -1255,7 +1288,7 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
     };
     let Some(grid) = grid else { return };
     let (mut px, mut py) = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         let Some(current) = account.as_ref()
             .and_then(|name| guard.accounts.get(name))
             .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index)) else { return };
@@ -1277,7 +1310,7 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
     }
     if moved {
         {
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock_recover();
             if let (Some(account), Some(index)) = (account, index) {
                 if let Some(c) = guard.accounts.get_mut(&account)
                     .and_then(|a| a.characters.iter_mut().find(|c| c.index == index)) {
@@ -1295,7 +1328,8 @@ fn move_player(session_id: u64, direction: u8, run: bool, state: &SharedState) {
         };
         broadcast_game(state, vec![message], Some(session_id));
         // 走到新位置后按 ±DataRange 增量补发/移除视野内实体，并让同图其他玩家看见/移出自己。
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             if let Some(map) = guard.character_map(session_id) {
                 guard.activate_world(&map);
             }

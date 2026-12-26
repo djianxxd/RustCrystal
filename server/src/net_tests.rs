@@ -3918,7 +3918,7 @@
             let mut guard = state.lock().unwrap();
             let (sword_index, max_dura) = guard.entities.items.values()
                 .find(|info| info.name == "木剑")
-                .map(|info| (info.id, info.durability as u16))
+                .map(|info| (info.id, info.durability))
                 .expect("真实物品表应有木剑");
             let character = guard.accounts.get_mut("storageuser").unwrap()
                 .characters.iter_mut().find(|c| c.index == index).unwrap();

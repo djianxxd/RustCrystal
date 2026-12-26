@@ -234,7 +234,7 @@ pub fn load_wemade(path: &Path) -> Result<LibFile, String> {
                     index += 1;
                 }
             }
-            if (detected == 1 || detected == 4) && w % 4 > 0 {
+            if (detected == 1 || detected == 4) && !w.is_multiple_of(4) {
                 let stride = width_bytes(if bo16bit { 16 } else { 8 }, w);
                 index += stride.saturating_sub(w * if bo16bit { 2 } else { 1 });
             }
@@ -368,7 +368,7 @@ fn decode_wemade_mir3(
                     x += (file_bytes[off + 3] as usize) << 8 | file_bytes[off + 2] as usize;
                     off += 4;
                 }
-                193 | 194 | 195 => {
+                193..=195 => {
                     if off + 4 > file_bytes.len() {
                         break;
                     }

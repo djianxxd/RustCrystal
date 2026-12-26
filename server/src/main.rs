@@ -1,5 +1,6 @@
 mod gamedata;
 mod inventory;
+mod lock_ext;
 mod items;
 mod magic;
 mod mapinfo;
@@ -13,6 +14,7 @@ mod state;
 mod trade;
 mod world;
 
+use crate::lock_ext::LockExt;
 use eframe::egui;
 use rustcrystal_common::data::{query_game_data_table, DataTableView, LoadedData, DATA_TABLES};
 use rustcrystal_common::ui::install_chinese_font;
@@ -55,10 +57,16 @@ impl ServerApp {
         // 原版登录不会替不存在的账号自动建号；需要在登录框点 Account 注册。
         // 服务端控制台仍可勾选“首次登录自动建号（演示）”显式开启。
         let allow_new_account = false;
-        let shared_state = Arc::new(Mutex::new(RuntimeState::new(
+        // 持久化写盘失败要进入界面日志（用户可见），而不是只写到看不到的 stderr。
+        let report_logs = logs.clone();
+        let persistence_reporter: crate::persistence::ErrorReporter = Arc::new(move |message| {
+            push_log(&report_logs, message);
+        });
+        let shared_state = Arc::new(Mutex::new(RuntimeState::new_with_reporter(
             &root,
             accounts_path.clone(),
             allow_new_account,
+            Some(persistence_reporter),
         )));
         let runtime = Runtime::new(shared_state.clone(), logs.clone(), Vec::new());
         push_log(&logs, "RustCrystal 服务端已启动，点「加载数据」读取现有 Crystal 数据");
@@ -141,12 +149,12 @@ impl ServerApp {
                     push_log(&self.logs, format!("[数据警告] {error}"));
                 }
                 if let Some(map) = data.maps.iter().find(|m| m.start.is_some()) {
-                    let mut guard = self.shared_state.lock().unwrap();
+                    let mut guard = self.shared_state.lock_recover();
                     guard.start_map = map.file.clone();
                     guard.start_pos = map.start.unwrap();
                 }
                 {
-                    let mut guard = self.shared_state.lock().unwrap();
+                    let mut guard = self.shared_state.lock_recover();
                     guard.maps_dir = root.join("Maps");
                     guard.routes_dir = root.join("Envir").join("Routes");
                     guard.respawn_tick = state::RespawnTimer::load(&root);
@@ -220,7 +228,7 @@ impl eframe::App for ServerApp {
                     }
                     if ui.button("清除日志").clicked() {
                         ui.close_menu();
-                        self.logs.lock().unwrap().clear();
+                        self.logs.lock_recover().clear();
                         push_log(&self.logs, "日志已清空");
                     }
                 });
@@ -230,7 +238,7 @@ impl eframe::App for ServerApp {
                         self.accounts_open = true;
                     }
                     ui.separator();
-                    let mut guard = self.shared_state.lock().unwrap();
+                    let mut guard = self.shared_state.lock_recover();
                     ui.checkbox(&mut guard.allow_new_account, "允许首次登录自动建号");
                 });
                 ui.menu_button("数据库", |ui| {
@@ -295,7 +303,7 @@ impl eframe::App for ServerApp {
                 ui.add_space(12.0);
                 ui.heading("账号");
                 {
-                    let mut guard = self.shared_state.lock().unwrap();
+                    let mut guard = self.shared_state.lock_recover();
                     ui.checkbox(&mut guard.allow_new_account, "首次登录自动建号（演示）");
                     ui.label(format!("账号库：{}", self.accounts_path.display()));
                     ui.label(format!("已登记账号：{}", guard.accounts.len()));
@@ -322,7 +330,7 @@ impl eframe::App for ServerApp {
                 });
                 ui.add_space(6.0);
                 {
-                    let guard = self.shared_state.lock().unwrap();
+                    let guard = self.shared_state.lock_recover();
                     ui.label(format!(
                         "当前世界：地图 {}，怪物 {}，NPC {}，刷怪点 {}（已激活 {}）",
                         guard.world.map_file,
@@ -345,7 +353,7 @@ impl eframe::App for ServerApp {
             ui.add_space(10.0);
             ui.heading("当前连接");
             let sessions = {
-                let guard = self.shared_state.lock().unwrap();
+                let guard = self.shared_state.lock_recover();
                 guard.session_views()
             };
             egui::Grid::new("sessions_grid").striped(true).show(ui, |ui| {
@@ -362,7 +370,7 @@ impl eframe::App for ServerApp {
             ui.add_space(10.0);
             ui.heading("日志");
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let logs = self.logs.lock().unwrap();
+                let logs = self.logs.lock_recover();
                 for line in logs.iter() {
                     ui.monospace(line);
                 }
@@ -371,7 +379,7 @@ impl eframe::App for ServerApp {
 
         if self.accounts_open {
             let accounts: Vec<(String, Vec<(i32, String, u8, u8, u16, String)>)> = {
-                let guard = self.shared_state.lock().unwrap();
+                let guard = self.shared_state.lock_recover();
                 guard.accounts.iter().map(|(name, account)| {
                     (name.clone(), account.characters.iter().map(|c| {
                         (c.index, c.name.clone(), c.gender, c.class_id, c.level, c.map.clone())

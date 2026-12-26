@@ -39,4 +39,4 @@ url = "2"
 ureq = "2.12"
 russh = { version = "0.54", default-features = false, features = ["ring"] }
 russh-sftp = "2"
-tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "fs"] }

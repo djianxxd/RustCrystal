@@ -234,8 +234,7 @@ impl ViewerApp {
                 .unwrap_or(false)
             {
                 self.full_preview
-                    .as_ref()
-                    .and_then(|(_, _, img)| Some(img.clone()))
+                    .as_ref().map(|(_, _, img)| img.clone())
             } else {
                 let frame = self.entries[i].frame_index;
                 self.load_full_image(i, frame)
@@ -403,7 +402,7 @@ impl ViewerApp {
             ui.label("帧索引");
             let mut frame = frame_index;
             if ui
-                .add(egui::Slider::new(&mut frame, 0..=count.saturating_sub(1).max(0)).step_by(1.0))
+                .add(egui::Slider::new(&mut frame, 0..=count.saturating_sub(1)).step_by(1.0))
                 .changed()
             {
                 self.frame_override = Some(frame);

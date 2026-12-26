@@ -434,7 +434,7 @@
             "第 1 步命中应 LevelMagic：{direct:?}");
         let exp1 = {
             let guard = state.lock().unwrap();
-            assert_eq!(guard.world.monsters.get(&1051).unwrap().hp < 500, true);
+            assert!(guard.world.monsters.get(&1051).unwrap().hp < 500);
             assert_eq!(guard.pending_magic.len(), 1);
             assert_eq!(guard.pending_magic[0].due_ms, 5_600);
             guard.accounts.get("hf_train").unwrap().characters[0].magics[0].experience
@@ -1227,7 +1227,7 @@
             assert_eq!(ch.attack_time_ms, 5_000 + 600);
             assert_eq!(guard.pending_magic.len(), 1);
             let pending = &guard.pending_magic[0];
-            assert_eq!(pending.due_ms, 5_000 + 1 * 50 + 500, "延迟 = MaxDistance*50+500");
+            assert_eq!(pending.due_ms, 5_000 + 50 + 500, "延迟 = MaxDistance*50+500");
             let derived = guard.derived_stats(ch);
             match &pending.kind {
                 PendingMagicKind::SingleDamage { target, target_x, target_y, damage } => {
@@ -1578,7 +1578,7 @@
             ServerMessage::DamageIndicator { damage, kind: 0, object_id: 8 } => Some(*damage),
             _ => None,
         }).expect("命中玩家应广播 DamageIndicator kind=0");
-        assert!(dealt >= 1 && dealt <= 30,
+        assert!((1..=30).contains(&dealt),
             "MAC 防御 [{}, {}] 后实际伤害应在 1..=30，实际 {dealt}", victim_max_mac.0, victim_max_mac.1);
         assert_eq!(victim.hp, 100 - dealt, "玩家扣血 = 伤害 - MAC 防御");
         assert!(broadcast.iter().any(|m| matches!(m,
@@ -3013,7 +3013,7 @@
             let m = guard.world.monsters.get(&950).unwrap();
             // 5 级怪：DC +2+5*2=12，AC +4+5=9。
             assert_eq!((m.min_dc, m.max_dc), (1 + 12, 5 + 12));
-            assert_eq!((m.min_ac, m.max_ac), (0 + 9, 0 + 9));
+            assert_eq!((m.min_ac, m.max_ac), (9, 9));
             let b = m.monster_buffs.iter()
                 .find(|b| b.buff_type == buff_type::PET_ENHANCER).expect("应有 PET_ENHANCER");
             assert_eq!(b.expire_time_ms, duration as i64 * 1000);

@@ -1991,6 +1991,12 @@ impl PacketWriter {
     }
 }
 
+impl Default for PacketWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn write_7bit_len(out: &mut Vec<u8>, mut value: usize) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
@@ -2092,10 +2098,19 @@ impl<'a> PacketReader<'a> {
 }
 
 fn framed(id: i16, body: Vec<u8>) -> Vec<u8> {
-    let len = 4 + body.len();
-    if len > u16::MAX as usize {
+    let Some(len) = 4usize
+        .checked_add(body.len())
+        .filter(|len| *len <= u16::MAX as usize)
+    else {
+        // 保留 encode() 的旧签名（返回空 Vec）；需要感知失败的调用方应使用 try_encode()。
+        // 这里记录日志，避免超长消息被静默丢弃而无从排查。
+        eprintln!(
+            "[protocol] 消息帧超出单帧上限：包 {id} 正文 {} 字节，单帧正文上限 {} 字节",
+            body.len(),
+            u16::MAX as usize - 4
+        );
         return Vec::new();
-    }
+    };
     let mut out = Vec::with_capacity(len);
     out.extend_from_slice(&(len as u16).to_le_bytes());
     out.extend_from_slice(&id.to_le_bytes());
@@ -2360,7 +2375,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::CHANGE_PASSWORD => ServerMessage::ChangePassword { result: r.u8()? },
         ids::s::LOGIN_SUCCESS => {
             let count = r.i32()?;
-            if count < 0 || count > 512 {
+            if !(0..=512).contains(&count) {
                 return Err("角色数量非法".into());
             }
             let mut characters = Vec::with_capacity(count as usize);
@@ -2873,7 +2888,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
         ids::s::GUILD_NAME_REQUEST => ServerMessage::GuildNameRequest,
         ids::s::GUILD_NOTICE_CHANGE => {
             let count = r.i32()?;
-            if count < 0 || count > 256 {
+            if !(0..=256).contains(&count) {
                 return Err("行会公告行数非法".into());
             }
             let mut notice = Vec::with_capacity(count as usize);
@@ -2996,15 +3011,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             if !(0..=64).contains(&count) {
                 return Err("宠物列表数量非法".into());
             }
-            for _ in 0..count {
-                let _pet_type = r.u8()?;
-                let _icon = r.i32()?;
-                let _custom_name = r.string()?;
-                let _fullness = r.i32()?;
-                let _slot_index = r.i32()?;
-                let _expire = r.i64()?;
-                let _blackstone_time = r.i64()?;
-                let _pet_mode = r.u8()?;
+            if count > 0 {
                 // 后续 CreatureRules / Filter 在 C# 中还有额外字段；本服务端只下发空列表。
                 return Err("暂不支持非空宠物列表".into());
             }
@@ -3109,6 +3116,19 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
 }
 
 impl ServerMessage {
+    /// 编码为线格式帧；正文超过单帧上限（65531 字节）时返回错误。
+    pub fn try_encode(&self) -> Result<Vec<u8>, String> {
+        let bytes = self.encode();
+        if bytes.is_empty() {
+            Err(format!(
+                "服务端消息帧超出单帧上限（正文上限 {} 字节）",
+                u16::MAX as usize - 4
+            ))
+        } else {
+            Ok(bytes)
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             ServerMessage::Connected { nonce } => {
@@ -4046,6 +4066,19 @@ impl ServerMessage {
 }
 
 impl ClientMessage {
+    /// 编码为线格式帧；正文超过单帧上限（65531 字节）时返回错误。
+    pub fn try_encode(&self) -> Result<Vec<u8>, String> {
+        let bytes = self.encode();
+        if bytes.is_empty() {
+            Err(format!(
+                "客户端消息帧超出单帧上限（正文上限 {} 字节）",
+                u16::MAX as usize - 4
+            ))
+        } else {
+            Ok(bytes)
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             ClientMessage::ClientVersion { hash } => {
@@ -5881,5 +5914,24 @@ mod tests {
             decode_server(frames[0].0, &frames[0].1).unwrap(),
             Some(ServerMessage::TakeBackItem { from: 7, to: 3, success: false })
         ));
+    }
+
+    #[test]
+    fn oversized_frame_reports_error_instead_of_silently_truncating() {
+        // 正文 65535 字节 + 消息头 4 字节 > u16::MAX，必然超过单帧上限。
+        let huge = "x".repeat(u16::MAX as usize);
+        let server = ServerMessage::NpcResponse { lines: vec![huge.clone()] };
+        assert!(server.try_encode().is_err());
+        // 旧接口保持兼容：返回空 Vec，但 framed() 会把失败原因写到 stderr。
+        assert!(server.encode().is_empty());
+
+        let client = ClientMessage::Chat { message: huge };
+        assert!(client.try_encode().is_err());
+        assert!(client.encode().is_empty());
+
+        // 恰好接近上限的普通消息不应被误判失败。
+        let ok = ServerMessage::NpcResponse { lines: vec!["x".repeat(1024)] };
+        let bytes = ok.try_encode().unwrap();
+        assert!(bytes.len() >= 4);
     }
 }

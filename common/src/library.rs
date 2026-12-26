@@ -117,7 +117,7 @@ impl MLibrary {
         }
         let count = read_i32(&mut reader).ok_or_else(|| truncated("Lib 帧数"))?;
         // 地图大库帧数很多（Tiles.Lib 15.5 万帧），上限放宽到 50 万。
-        if count < 0 || count > 500_000 {
+        if !(0..=500_000).contains(&count) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("异常的帧数量 {count}"),
@@ -161,12 +161,12 @@ impl MLibrary {
             return None;
         }
         self.reader.seek(SeekFrom::Start(offset as u64)).ok()?;
-        let width = read_i16(&mut self.reader)? as i16;
-        let height = read_i16(&mut self.reader)? as i16;
-        let x = read_i16(&mut self.reader)? as i16;
-        let y = read_i16(&mut self.reader)? as i16;
-        let _shadow_x = read_i16(&mut self.reader)? as i16;
-        let _shadow_y = read_i16(&mut self.reader)? as i16;
+        let width = read_i16(&mut self.reader)?;
+        let height = read_i16(&mut self.reader)?;
+        let x = read_i16(&mut self.reader)?;
+        let y = read_i16(&mut self.reader)?;
+        let _shadow_x = read_i16(&mut self.reader)?;
+        let _shadow_y = read_i16(&mut self.reader)?;
         let shadow = read_u8(&mut self.reader)?;
         let length = read_i32(&mut self.reader)? as usize;
         if width <= 0 || height <= 0 || length == 0 || length > 200_000_000 {
@@ -181,7 +181,7 @@ impl MLibrary {
         }
         // D3D A8R8G8B8 在内存里是 B,G,R,A；转成 SDL 使用的 RGBA8888。
         let mut pixels = Vec::with_capacity(bgra.len());
-        for chunk in bgra.chunks_exact(4) {
+        for chunk in bgra.as_chunks::<4>().0 {
             pixels.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
         }
         // v2/v3 的 mask 层在跳过的 length 之后，UI 动画用不到，这里不读取。

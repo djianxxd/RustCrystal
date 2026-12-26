@@ -656,7 +656,7 @@ pub fn decode_layer(layer: &mut Layer, version: u32) -> Option<&RgbaImage> {
 pub fn encode_rgba(rgba: &RgbaImage, remove_black: bool) -> Result<Vec<u8>, String> {
     let mut bgra = dxt::rgba_to_bgra(rgba.as_raw());
     if remove_black {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             if px[0] == 0 && px[1] == 0 && px[2] == 0 {
                 px[3] = 0;
             }

@@ -1,6 +1,7 @@
 //! 地图世界：按 MapInfo 的 RESPAWN 刷怪、NPC 摆放、怪物 AI 与战斗结算。
 //! 所有写入都在持有 RuntimeState 锁时完成，发包在放锁后统一发出。
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::rarity::{MonsterRarity, RARITY_NORMAL};
 use crate::state::{GameWorld, GroundItem, Monster, Npc, RespawnPoint, RuntimeState, Stage};
@@ -98,7 +99,7 @@ fn pick_spawn_cell(
         for x in (cx - spread)..=(cx + spread) {
             if free(x, y) {
                 count += 1;
-                if next_rand(rng) % count == 0 {
+                if next_rand(rng).is_multiple_of(count) {
                     picked = Some((x, y));
                 }
             }
@@ -340,6 +341,7 @@ fn spawn_at_slot(
         *next_enter_seq = next_enter_seq.saturating_add(1);
         broadcast.push(monster_packet(&monster));
         world.monsters.insert(object_id, monster);
+        world.occupancy_add(x, y);
         if let Some(point) = world.respawns.get_mut(slot) {
             point.alive += 1;
         }
@@ -353,6 +355,7 @@ fn spawn_at_slot(
 /// 正常死亡流程由调用方在移除后广播 `ObjectDied` / `ObjectRemove` 并结算掉落。
 pub fn remove_monster(guard: &mut RuntimeState, object_id: u32) -> Option<Monster> {
     let monster = guard.world.monsters.remove(&object_id)?;
+    guard.world.occupancy_remove(monster.x, monster.y);
     if let Some(slot) = monster.spawn_slot {
         if let Some(point) = guard.world.respawns.get_mut(slot) {
             point.alive = (point.alive - 1).max(0);
@@ -701,7 +704,10 @@ pub fn broadcast_events_to(
     }
     for message in messages {
         if let Some((object_id, x, y)) = entity_add_target(&message) {
-            let payload = message.encode();
+            let Ok(payload) = message.try_encode() else {
+                eprintln!("[广播] 消息编码失败（超出单帧上限），已丢弃");
+                continue;
+            };
             let targets: Vec<u64> = guard.sessions.values()
                 .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
                     && s.object_id != object_id)
@@ -723,7 +729,10 @@ pub fn broadcast_events_to(
             continue;
         }
         if let ServerMessage::ObjectRemove { object_id } = message {
-            let payload = ServerMessage::ObjectRemove { object_id }.encode();
+            let Ok(payload) = (ServerMessage::ObjectRemove { object_id }).try_encode() else {
+                eprintln!("[广播] ObjectRemove 编码失败，已丢弃");
+                continue;
+            };
             let ids: Vec<u64> = guard.sessions.values()
                 .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
                 .map(|s| s.id)
@@ -739,7 +748,10 @@ pub fn broadcast_events_to(
             continue;
         }
         if let Some((area_x, area_y)) = event_area(&message) {
-            let payload = message.encode();
+            let Ok(payload) = message.try_encode() else {
+                eprintln!("[广播] 消息编码失败（超出单帧上限），已丢弃");
+                continue;
+            };
             let targets: Vec<u64> = guard.sessions.values()
                 .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
                 .filter_map(|s| {
@@ -756,7 +768,10 @@ pub fn broadcast_events_to(
         }
         if let Some(subjects) = event_subjects(&message) {
             let locations = subject_locations(guard, &subjects);
-            let payload = message.encode();
+            let Ok(payload) = message.try_encode() else {
+                eprintln!("[广播] 消息编码失败（超出单帧上限），已丢弃");
+                continue;
+            };
             let targets: Vec<u64> = guard.sessions.values()
                 .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except)
                 .filter_map(|s| {
@@ -780,7 +795,10 @@ pub fn broadcast_events_to(
             continue;
         }
         // 聊天、声音、无主体的全局提示等保留同图广播。
-        let payload = message.encode();
+        let Ok(payload) = message.try_encode() else {
+            eprintln!("[广播] 消息编码失败（超出单帧上限），已丢弃");
+            continue;
+        };
         let ids: Vec<u64> = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
                 && guard.character_map(s.id).as_deref() == Some(map))
@@ -1139,7 +1157,7 @@ fn process_route(
         return None;
     }
 
-    let free = |guard: &RuntimeState, nx: i32, ny: i32| -> bool {
+    let free = |guard: &mut RuntimeState, nx: i32, ny: i32| -> bool {
         grid.is_walkable(nx, ny)
             && !guard.monster_cell_taken(nx, ny)
             && !players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny)
@@ -1168,6 +1186,7 @@ fn process_route(
                 m.y = ny;
                 m.last_move = Some(now);
             }
+            guard.world.occupancy_move((mx, my), (nx, ny));
             return Some((nx, ny, direction));
         }
     }
@@ -1190,7 +1209,7 @@ pub fn player_attack(
     let mut hit_name = None;
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let (object_id, account, char_index) = {
             let Some(session) = guard.sessions.get(&session_id) else { return };
             if session.stage != Stage::Game {
@@ -1418,7 +1437,8 @@ pub fn player_attack(
         broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
-        if let Ok(guard) = state.lock() {
+        {
+        let guard = state.lock_recover();
             if let Some(session) = guard.sessions.get(&id) {
                 let _ = session.tx.send(message.encode());
             }
@@ -1449,7 +1469,7 @@ pub fn player_range_attack(
     let mut kill_line = None;
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let (object_id, account, char_index) = {
             let Some(session) = guard.sessions.get(&session_id) else { return };
             if session.stage != Stage::Game { return; }
@@ -1569,7 +1589,8 @@ pub fn player_range_attack(
         broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
-        if let Ok(guard) = state.lock() {
+        {
+        let guard = state.lock_recover();
             if let Some(session) = guard.sessions.get(&id) { let _ = session.tx.send(message.encode()); }
         }
     }
@@ -1582,7 +1603,8 @@ pub fn tick(state: &SharedState) -> Vec<String> {
     let mut logs = Vec::new();
     // 全局刷怪波次计时（C# `Envir.RespawnTick.Process`，全服一份、与地图无关）与
     // 临时增益过期（归档不写账号库）。
-    if let Ok(mut guard) = state.lock() {
+    {
+        let mut guard = state.lock_recover();
         let now = Instant::now();
         // C# `Envir.Time` 逻辑时钟（每 250ms 主循环一跳）与 PK 点衰减 / LastHitter 超时。
         guard.time_ms = guard.time_ms.saturating_add(250);
@@ -1604,14 +1626,15 @@ pub fn tick(state: &SharedState) -> Vec<String> {
         // 各活动地图 tick 中处理，这里不再按 `Instant` 截断。
     }
     let maps = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         guard.active_maps()
     };
     if maps.is_empty() {
         return logs;
     }
     for map in maps {
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             guard.activate_world(&map);
         }
         logs.extend(tick_active(state));
@@ -1626,8 +1649,11 @@ fn tick_active(state: &SharedState) -> Vec<String> {
     let now = Instant::now();
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(grid) = guard.grid.clone() else { return logs };
+        // 每个世界 tick 开始时按实际怪物表重建占位索引一次；本 tick 内的移动/增删增量维护，
+        // 使怪物移动的占位检查由 O(怪物数) 降到 O(1)，同时兜底任何直接改动 monsters 的路径。
+        guard.world.rebuild_occupancy();
         // 只取当前活动地图上的玩家：怪物不能把别的地图同坐标的玩家当成目标。
         let current_map = guard.current_map.clone();
         // 技能：重试队列、延时魔法到期结算、`HealAmount` 延时治疗（C# HumanObject.Process / ActionList）。
@@ -1727,6 +1753,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             pet.x = nx;
                             pet.y = ny;
                         }
+                        guard.world.occupancy_move((px, py), (nx, ny));
                         broadcast.push(ServerMessage::ObjectWalk {
                             object_id: id, x: nx, y: ny, direction: dir,
                         });
@@ -1753,6 +1780,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             pet.x = nx;
                             pet.y = ny;
                         }
+                        guard.world.occupancy_move((px, py), (nx, ny));
                         broadcast.push(ServerMessage::ObjectWalk {
                             object_id: id, x: nx, y: ny, direction: dir,
                         });
@@ -1812,7 +1840,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                 // 附近有玩家时按数据库移动速度小幅巡逻，保持地图有生气；
                 // 视野外的怪保持静止，玩家走近后自然恢复巡逻。
                 let awake = nearest_player.map(|d| d <= view.max(16) + 4).unwrap_or(false);
-                if awake && move_speed_ms > 0 && move_ready && roll % 8 == 0 {
+                if awake && move_speed_ms > 0 && move_ready && roll.is_multiple_of(8) {
                     let direction = ((roll >> 3) % 8) as u8;
                     let (dx, dy) = step(direction);
                     let (nx, ny) = (mx + dx, my + dy);
@@ -1824,6 +1852,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             monster.y = ny;
                             monster.last_move = Some(now);
                         }
+                        guard.world.occupancy_move((mx, my), (nx, ny));
                         broadcast.push(ServerMessage::ObjectWalk {
                             object_id: id, x: nx, y: ny, direction,
                         });
@@ -1911,6 +1940,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                         monster.y = ny;
                         monster.last_move = Some(now);
                     }
+                    guard.world.occupancy_move((mx, my), (nx, ny));
                     broadcast.push(ServerMessage::ObjectWalk {
                         object_id: id, x: nx, y: ny, direction,
                     });
@@ -1930,7 +1960,8 @@ fn tick_active(state: &SharedState) -> Vec<String> {
     }
 
     for (id, message) in direct {
-        if let Ok(guard) = state.lock() {
+        {
+        let guard = state.lock_recover();
             if let Some(session) = guard.sessions.get(&id) {
                 let _ = session.tx.send(message.encode());
             }

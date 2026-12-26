@@ -1,6 +1,7 @@
 //! 背包、装备、技能与怪物掉落：纵切实现。
 //! 所有状态写入都在持有 RuntimeState 锁时完成，发包在放锁后统一发出。
 
+use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
     bag_consume_one, bag_items, bag_position_by_uid, bag_take,
@@ -97,7 +98,7 @@ pub fn damage_weapon(
     account: &str,
     char_index: i32,
 ) -> Option<(ServerMessage, Option<ServerMessage>)> {
-    if guard.rand() % 7 != 0 { return None; }
+    if !guard.rand().is_multiple_of(7) { return None; }
     let item_index = guard.accounts.get(account)
         .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
         .and_then(|c| c.equipment.first().and_then(|e| e.as_ref()))
@@ -127,7 +128,7 @@ pub fn damage_armour(
     account: &str,
     char_index: i32,
 ) -> Option<(ServerMessage, Option<ServerMessage>)> {
-    if guard.rand() % 8 != 0 { return None; }
+    if !guard.rand().is_multiple_of(8) { return None; }
     let slots: Vec<usize> = {
         let c = guard.accounts.get(account)?.characters.iter().find(|c| c.index == char_index)?;
         c.equipment.iter().enumerate().filter_map(|(slot, e)| {
@@ -252,7 +253,7 @@ pub(crate) fn broadcast_looks(guard: &RuntimeState, session_id: u64, object_id: 
 /// 进图时把背包、装备、金币和技能下发给客户端。
 pub fn send_loadout(state: &SharedState, session_id: u64) {
     let messages: Vec<ServerMessage> = {
-        let guard = state.lock().unwrap();
+        let guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         let (account, index) = (session.account.clone(), session.char_index);
         let Some(character) = account.as_ref()
@@ -311,7 +312,8 @@ pub fn send_loadout(state: &SharedState, session_id: u64) {
         out.push(ServerMessage::CharacterStats(stats_message(&guard, character)));
         out
     };
-    if let Ok(guard) = state.lock() {
+    {
+        let guard = state.lock_recover();
         if let Some(session) = guard.sessions.get(&session_id) {
             for message in messages {
                 let _ = session.tx.send(message.encode());
@@ -443,7 +445,7 @@ pub fn pick_up(
     let mut broadcast: Vec<ServerMessage> = Vec::new();
     let mut log_line = None;
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         if session.stage != Stage::Game { return; }
         activate_player_world(&mut guard, session_id);
@@ -514,7 +516,7 @@ pub fn pick_up(
                 log_line = Some(format!("[物品] 玩家拾取 {name}"));
             }
             }
-            guard.save();
+            guard.save_session(session_id);
         } else {
             to_session.push(ServerMessage::Chat {
                 message: "附近没有可拾取的物品".into(), chat_type: 1,
@@ -522,14 +524,16 @@ pub fn pick_up(
         }
     }
     for message in to_session {
-        if let Ok(guard) = state.lock() {
+        {
+        let guard = state.lock_recover();
             if let Some(session) = guard.sessions.get(&session_id) {
                 let _ = session.tx.send(message.encode());
             }
         }
     }
     if !broadcast.is_empty() {
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             crate::world::broadcast_locked(&mut guard, broadcast, Some(session_id));
         }
     }
@@ -587,7 +591,7 @@ fn can_use_item_block(
 pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
     let mut to_session: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         let Some(session) = guard.sessions.get(&session_id) else { return };
         let (account, index) = (session.account.clone(), session.char_index);
         // C# `MirGridType.Inventory`。
@@ -606,13 +610,13 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
         let Some((pos, item, character)) = found else {
             to_session.push(fail());
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         };
         let Some(info) = guard.entities.items.get(&item.item_index).cloned() else {
             to_session.push(fail());
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         };
         // C# PlayerObject.cs:6612：英雄专用技能书放在 `CanUseItem` 之前，玩家双击只提示、不消耗、不学。
@@ -623,7 +627,7 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             });
             to_session.push(fail());
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         }
         // C# PlayerObject.cs:6619：CanUseItem 性别/职业/需要条件校验，失败提示走 ChatType.System。
@@ -634,14 +638,14 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             });
             to_session.push(fail());
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         }
         // C# PlayerObject.cs:6624：死亡状态不能用物品，复活卷轴（Scroll.Shape == 6）除外。
         if character.dead && !(info.kind == 17 && info.shape == 6) {
             to_session.push(fail());
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         }
         // 技能书（C# `ItemType.Book = 20`）：`Item.Shape` 为技能编号，双击学习并消耗一本。
@@ -651,7 +655,7 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             if !guard.entities.magics.contains_key(&spell) {
                 to_session.push(fail());
                 drop(guard);
-                deliver(&state, session_id, to_session);
+                deliver(state, session_id, to_session);
                 return;
             }
             let magic = CharacterMagic { spell, level: 0, experience: 0, key: 0, cast_time_ms: 0 };
@@ -662,7 +666,7 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 else {
                     to_session.push(fail());
                     drop(guard);
-                    deliver(&state, session_id, to_session);
+                    deliver(state, session_id, to_session);
                     return;
                 };
                 // C# PlayerObject.cs:6903：`Info.Magics.Add(magic); SendMagicInfo(magic); RefreshStats();`
@@ -674,9 +678,9 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             to_session.push(ServerMessage::NewMagic(magic_view(&guard, &magic)));
             to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
             to_session.push(ServerMessage::UseItem { unique_id, success: true, grid });
-            guard.save();
+            guard.save_session(session_id);
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         }
         // C# `PlayerObject.cs:6645..6654`：神秘水（ItemType.Potion.Shape == 2）解锁一次诅咒装备卸下。
@@ -689,7 +693,7 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 });
                 to_session.push(fail());
                 drop(guard);
-                deliver(&state, session_id, to_session);
+                deliver(state, session_id, to_session);
                 return;
             }
             to_session.push(ServerMessage::Chat {
@@ -706,9 +710,9 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 bag_consume_one(&mut character.inventory, pos);
             }
             to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            guard.save();
+            guard.save_session(session_id);
             drop(guard);
-            deliver(&state, session_id, to_session);
+            deliver(state, session_id, to_session);
             return;
         }
         let (max_hp, max_mp) = {
@@ -744,9 +748,9 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                 message: format!("{} 暂不可使用", info.name), chat_type: 1,
             });
         }
-        guard.save();
+        guard.save_session(session_id);
     }
-    deliver(&state, session_id, to_session);
+    deliver(state, session_id, to_session);
 }
 
 /// 丢弃背包物品：在角色脚边生成地面物。
@@ -754,7 +758,7 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
     let mut to_session: Vec<ServerMessage> = Vec::new();
     let mut broadcast: Vec<ServerMessage> = Vec::new();
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock_recover();
         if !guard.sessions.contains_key(&session_id) { return; }
         activate_player_world(&mut guard, session_id);
         let (account, index, px, py) = {
@@ -809,11 +813,12 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
             }));
         }
         to_session.push(ServerMessage::DeleteItem { unique_id, count: drop_count });
-        guard.save();
+        guard.save_session(session_id);
     }
-    deliver(&state, session_id, to_session);
+    deliver(state, session_id, to_session);
     if !broadcast.is_empty() {
-        if let Ok(mut guard) = state.lock() {
+        {
+        let mut guard = state.lock_recover();
             crate::world::broadcast_locked(&mut guard, broadcast, Some(session_id));
         }
     }
@@ -913,7 +918,8 @@ pub fn stats_message(guard: &RuntimeState, character: &Character) -> CharacterSt
 
 fn deliver(state: &SharedState, session_id: u64, messages: Vec<ServerMessage>) {
     if messages.is_empty() { return; }
-    if let Ok(guard) = state.lock() {
+    {
+        let guard = state.lock_recover();
         if let Some(session) = guard.sessions.get(&session_id) {
             for message in messages { let _ = session.tx.send(message.encode()); }
         }

@@ -274,7 +274,7 @@ fn fit_image(frame: &Frame, max_w: u32, max_h: u32, allow_upscale: bool) -> Colo
     let off_x = (canvas_w - dw) / 2;
     let off_y = (canvas_h - dh) / 2;
     let mut pixels = vec![0u8; (canvas_w * canvas_h * 4) as usize];
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[50, 50, 54, 255]);
     }
     for dy in 0..dh {
@@ -519,6 +519,7 @@ enum Modal {
     },
 }
 
+#[derive(Default)]
 struct PickerState {
     open: bool,
     libs: Vec<String>,
@@ -534,24 +535,6 @@ struct PickerState {
     preview_tex: Option<TextureHandle>,
 }
 
-impl Default for PickerState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            libs: Vec::new(),
-            selected_idx: 0,
-            index: 0,
-            count: 0,
-            page: 0,
-            lib: None,
-            error: None,
-            page_gen: 0,
-            thumbs: HashMap::new(),
-            preview_index: None,
-            preview_tex: None,
-        }
-    }
-}
 
 struct DragState {
     id: NodeId,

@@ -8,6 +8,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// `download_file` 只用于 PList/清单等小文件；大文件（内容对象/补丁包）必须走 `download_to_file` 流式落盘。
+const MAX_INLINE_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
 pub trait Transport: Send {
     fn file_exists(&mut self, remote_path: &str) -> Result<bool, String>;
     fn directory_exists(&mut self, remote_path: &str) -> Result<bool, String>;
@@ -22,7 +26,25 @@ pub trait Transport: Send {
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, String>;
     fn get_file_length(&mut self, remote_path: &str) -> Result<u64, String>;
+    /// 只用于 PList/清单等小文件（实现方应限制在 [`MAX_INLINE_DOWNLOAD_BYTES`] 内）。
     fn download_file(&mut self, remote_path: &str) -> Result<Vec<u8>, String>;
+    /// 流式下载到本地文件（分块读写，不把整个文件读进内存），返回写入字节数。
+    fn download_to_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: &mut dyn FnMut(f64),
+    ) -> Result<u64, String> {
+        let bytes = self.download_file(remote_path)?;
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        std::fs::write(local_path, &bytes)
+            .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+        progress(1.0);
+        Ok(bytes.len() as u64)
+    }
     fn upload_file(
         &mut self,
         local_path: &Path,
@@ -359,10 +381,65 @@ impl Transport for FtpTransport {
         let _ = data.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = self.send(&format!("RETR {path}"), &[150, 125]);
         let mut bytes = Vec::new();
-        data.read_to_end(&mut bytes)
-            .map_err(|e| format!("FTP 下载失败：{e}"))?;
+        {
+            let mut limited = (&mut data).take(MAX_INLINE_DOWNLOAD_BYTES + 1);
+            limited
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("FTP 下载失败：{e}"))?;
+        }
+        if bytes.len() as u64 > MAX_INLINE_DOWNLOAD_BYTES {
+            let _ = data.shutdown(std::net::Shutdown::Both);
+            let _ = self.expect_transfer_complete();
+            return Err(format!(
+                "FTP 小文件接口拒绝下载超过 {} MB 的文件 {path}，请改用流式下载",
+                MAX_INLINE_DOWNLOAD_BYTES / (1024 * 1024)
+            ));
+        }
+        drop(data);
         self.expect_transfer_complete()?;
         Ok(bytes)
+    }
+
+    fn download_to_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: &mut dyn FnMut(f64),
+    ) -> Result<u64, String> {
+        let path = normalize_remote(remote_path);
+        let total = self.get_file_length(remote_path).unwrap_or(0).max(1);
+        let mut data = self.pasv()?;
+        let _ = data.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = self.send(&format!("RETR {path}"), &[150, 125]);
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        let mut local = std::fs::File::create(local_path)
+            .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut written = 0u64;
+        loop {
+            let n = data
+                .read(&mut buffer)
+                .map_err(|e| format!("FTP 下载失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            local
+                .write_all(&buffer[..n])
+                .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+            written += n as u64;
+            progress((written as f64 / total as f64).min(1.0));
+        }
+        local
+            .flush()
+            .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+        drop(local);
+        drop(data);
+        self.expect_transfer_complete()?;
+        progress(1.0);
+        Ok(written)
     }
 
     fn upload_file(
@@ -372,21 +449,29 @@ impl Transport for FtpTransport {
         progress: &mut dyn FnMut(f64),
     ) -> Result<(), String> {
         let path = normalize_remote(remote_path);
-        let raw = std::fs::read(local_path)
+        let mut local = std::fs::File::open(local_path)
             .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+        let total = local.metadata().map(|m| m.len()).unwrap_or(0).max(1);
         let mut data = self.pasv()?;
         let _ = data.set_write_timeout(Some(Duration::from_secs(120)));
         let _ = self.send(&format!("STOR {path}"), &[150, 125]);
-        let mut written = 0usize;
-        while written < raw.len() {
-            let end = (written + 64 * 1024).min(raw.len());
-            data.write_all(&raw[written..end])
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut sent = 0u64;
+        loop {
+            let n = local
+                .read(&mut buffer)
+                .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            data.write_all(&buffer[..n])
                 .map_err(|e| format!("FTP 上传失败：{e}"))?;
-            written = end;
-            progress(written as f64 / raw.len().max(1) as f64);
+            sent += n as u64;
+            progress((sent as f64 / total as f64).min(1.0));
         }
         drop(data);
         self.expect_transfer_complete()?;
+        progress(1.0);
         Ok(())
     }
 
@@ -657,11 +742,73 @@ impl Transport for HttpTransport {
             .request("GET", remote_path)?
             .call()
             .map_err(|e| format!("GET 失败：{e}"))?;
+        if let Some(length) = resp
+            .header("Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            if length > MAX_INLINE_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "HTTP 小文件接口拒绝下载超过 {} MB 的文件 {remote_path}，请改用流式下载",
+                    MAX_INLINE_DOWNLOAD_BYTES / (1024 * 1024)
+                ));
+            }
+        }
         let mut bytes = Vec::new();
         resp.into_reader()
+            .take(MAX_INLINE_DOWNLOAD_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("读取 HTTP 响应失败：{e}"))?;
+        if bytes.len() as u64 > MAX_INLINE_DOWNLOAD_BYTES {
+            return Err(format!(
+                "HTTP 响应超过 {} MB 的小文件上限：{remote_path}，请改用流式下载",
+                MAX_INLINE_DOWNLOAD_BYTES / (1024 * 1024)
+            ));
+        }
         Ok(bytes)
+    }
+
+    fn download_to_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: &mut dyn FnMut(f64),
+    ) -> Result<u64, String> {
+        let resp = self
+            .request("GET", remote_path)?
+            .call()
+            .map_err(|e| format!("GET 失败：{e}"))?;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .max(1);
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        let mut reader = resp.into_reader();
+        let mut local = std::fs::File::create(local_path)
+            .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut written = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| format!("读取 HTTP 响应失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            local
+                .write_all(&buffer[..n])
+                .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+            written += n as u64;
+            progress((written as f64 / total as f64).min(1.0));
+        }
+        local
+            .flush()
+            .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+        progress(1.0);
+        Ok(written)
     }
 
     fn upload_file(
@@ -670,14 +817,22 @@ impl Transport for HttpTransport {
         remote_path: &str,
         progress: &mut dyn FnMut(f64),
     ) -> Result<(), String> {
-        let data = std::fs::read(local_path)
+        // ureq 的 send(Read) 会分块读取（16KB 缓冲）；显式 Content-Length 保持定长 PUT，
+        // 不把整文件读入内存，也不依赖服务端支持 chunked 请求体。
+        let mut local = std::fs::File::open(local_path)
             .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+        let total = local
+            .metadata()
+            .map(|meta| meta.len())
+            .map_err(|e| format!("读取本地文件 {} 元数据失败：{e}", local_path.display()))?;
         let url = self.url(remote_path)?;
         let mut req = self.agent.request("PUT", &url);
         if let Some(auth) = &self.auth {
             req = req.set("Authorization", auth);
         }
-        req.send_bytes(&data)
+        req = req.set("Content-Length", &total.to_string());
+        progress(0.0);
+        req.send(&mut local)
             .map_err(|e| format!("PUT 失败：{e}"))?;
         progress(1.0);
         Ok(())
@@ -930,9 +1085,74 @@ impl Transport for SftpTransport {
 
     fn download_file(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         let path = normalize_remote(remote_path);
+        let size = self
+            .rt
+            .block_on(self.session.metadata(path.clone()))
+            .map_err(|e| format!("SFTP 获取文件信息失败：{e}"))?
+            .len();
+        if size > MAX_INLINE_DOWNLOAD_BYTES {
+            return Err(format!(
+                "SFTP 小文件接口拒绝下载超过 {} MB 的文件 {remote_path}，请改用流式下载",
+                MAX_INLINE_DOWNLOAD_BYTES / (1024 * 1024)
+            ));
+        }
         self.rt
             .block_on(self.session.read(path))
             .map_err(|e| format!("SFTP 下载失败：{e}"))
+    }
+
+    fn download_to_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: &mut dyn FnMut(f64),
+    ) -> Result<u64, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = normalize_remote(remote_path);
+        let total = self
+            .rt
+            .block_on(self.session.metadata(path.clone()))
+            .map_err(|e| format!("SFTP 获取文件信息失败：{e}"))?
+            .len()
+            .max(1);
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        let written = self.rt.block_on(async {
+            let mut remote = self
+                .session
+                .open(path)
+                .await
+                .map_err(|e| format!("SFTP 打开远端文件失败：{e}"))?;
+            let mut local = tokio::fs::File::create(local_path)
+                .await
+                .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+            let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+            let mut written = 0u64;
+            loop {
+                let n = remote
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|e| format!("SFTP 下载失败：{e}"))?;
+                if n == 0 {
+                    break;
+                }
+                local
+                    .write_all(&buffer[..n])
+                    .await
+                    .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+                written += n as u64;
+                progress((written as f64 / total as f64).min(1.0));
+            }
+            local
+                .flush()
+                .await
+                .map_err(|e| format!("写入本地文件 {} 失败：{e}", local_path.display()))?;
+            Ok::<u64, String>(written)
+        })?;
+        progress(1.0);
+        Ok(written)
     }
 
     fn upload_file(
@@ -941,12 +1161,44 @@ impl Transport for SftpTransport {
         remote_path: &str,
         progress: &mut dyn FnMut(f64),
     ) -> Result<(), String> {
-        let data = std::fs::read(local_path)
+        use tokio::io::AsyncWriteExt;
+        let mut local = std::fs::File::open(local_path)
             .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+        let total = local.metadata().map(|m| m.len()).unwrap_or(0).max(1);
         let path = normalize_remote(remote_path);
-        self.rt
-            .block_on(self.session.write(path, &data))
-            .map_err(|e| format!("SFTP 上传失败：{e}"))?;
+        self.rt.block_on(async {
+            // create = CREATE | TRUNCATE | WRITE：不必等远端文件已存在，也避免旧内容残留。
+            let mut remote = self
+                .session
+                .create(path)
+                .await
+                .map_err(|e| format!("SFTP 创建远端文件失败：{e}"))?;
+            let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+            let mut sent = 0u64;
+            loop {
+                let n = local
+                    .read(&mut buffer)
+                    .map_err(|e| format!("读取本地文件 {} 失败：{e}", local_path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                remote
+                    .write_all(&buffer[..n])
+                    .await
+                    .map_err(|e| format!("SFTP 上传失败：{e}"))?;
+                sent += n as u64;
+                progress((sent as f64 / total as f64).min(1.0));
+            }
+            remote
+                .flush()
+                .await
+                .map_err(|e| format!("SFTP 上传刷新失败：{e}"))?;
+            remote
+                .shutdown()
+                .await
+                .map_err(|e| format!("SFTP 上传关闭失败：{e}"))?;
+            Ok::<(), String>(())
+        })?;
         progress(1.0);
         Ok(())
     }
@@ -1034,5 +1286,100 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("不一致"), "错误信息应说明协议与 scheme 不一致：{error}");
+    }
+
+    #[test]
+    fn http_streaming_upload_and_download_roundtrip() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let server = std::thread::spawn(move || {
+            // PUT：按 Content-Length 读取请求体并核对内容（300KB > 16KB ureq 分块，覆盖多块流式上传）。
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("PUT "), "首请求应为 PUT：{line}");
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if header.to_ascii_lowercase().starts_with("content-length:") {
+                    content_length = header
+                        .split(':')
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                }
+            }
+            assert_eq!(content_length, expected.len());
+            let mut received = vec![0u8; content_length];
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            drop(stream);
+
+            // GET：返回同样大小的响应体，验证 download_to_file 分块落盘。
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET "), "第二请求应为 GET：{line}");
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                expected.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&expected).unwrap();
+        });
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustcrystal-stream-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let upload_src = dir.join("upload.bin");
+        std::fs::write(&upload_src, &payload).unwrap();
+
+        let mut transport =
+            HttpTransport::new(format!("http://{addr}"), String::new(), String::new(), 0).unwrap();
+        let mut upload_progress = 0.0f64;
+        transport
+            .upload_file(&upload_src, "/up.bin", &mut |p| upload_progress = p)
+            .unwrap();
+        assert_eq!(upload_progress, 1.0);
+
+        let download_dst = dir.join("download.bin");
+        let mut download_progress = 0.0f64;
+        let written = transport
+            .download_to_file("/up.bin", &download_dst, &mut |p| download_progress = p)
+            .unwrap();
+        assert_eq!(written as usize, payload.len());
+        assert_eq!(std::fs::read(&download_dst).unwrap(), payload);
+        assert_eq!(download_progress, 1.0);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

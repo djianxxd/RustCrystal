@@ -17,6 +17,7 @@ pub type NodeId = Vec<usize>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub struct UiDocument {
     pub schema: i32,
     pub tool: String,
@@ -25,17 +26,6 @@ pub struct UiDocument {
     pub scene: UiNode,
 }
 
-impl Default for UiDocument {
-    fn default() -> Self {
-        Self {
-            schema: 0,
-            tool: String::new(),
-            generated_at: String::new(),
-            client: UiClientInfo::default(),
-            scene: UiNode::default(),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

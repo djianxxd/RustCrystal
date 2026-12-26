@@ -73,7 +73,7 @@ pub fn render_document(doc: &UiDocument, options: &RenderOptions<'_>) -> Rendere
     let width = doc.scene.width.max(1);
     let height = doc.scene.height.max(1);
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[60, 60, 64, 255]);
     }
     let mut state = RenderState {
@@ -106,7 +106,7 @@ pub fn render_subtree(doc: &UiDocument, root: &[usize], options: &RenderOptions<
     let width = doc.scene.width.max(1);
     let height = doc.scene.height.max(1);
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[60, 60, 64, 255]);
     }
     let mut state = RenderState {

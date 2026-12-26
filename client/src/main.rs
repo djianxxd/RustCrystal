@@ -368,7 +368,12 @@ impl NetClient {
     }
 
     fn send(&self, message: ClientMessage) {
-        let _ = self.outbound.send(message.encode());
+        match message.try_encode() {
+            Ok(bytes) => {
+                let _ = self.outbound.send(bytes);
+            }
+            Err(error) => eprintln!("[网络] 消息编码失败，未发送：{error}"),
+        }
     }
 }
 
@@ -2543,7 +2548,7 @@ impl App {
             InputAction::NpcInput { npc_id, page_name } => {
                 self.send(ClientMessage::NpcConfirmInput { npc_id, page_name, value });
             }
-            _ if empty => return,
+            _ if empty => (),
             InputAction::AddFriend => self.send(ClientMessage::AddFriend { name: value, blocked: false }),
             InputAction::BlockFriend => self.send(ClientMessage::AddFriend { name: value, blocked: true }),
             InputAction::AddMemo(index) => self.send(ClientMessage::AddMemo { index, memo: value }),
@@ -2651,7 +2656,7 @@ impl App {
 
     /// 打开面板时按原版行为请求服务器数据。
     pub(crate) fn toggle_panel(&mut self, panel: &str) {
-        if panel == "bigmap" && !self.show_big_map && self.game.big_map <= 0 {
+        if panel == "bigmap" && !self.show_big_map && self.game.big_map == 0 {
             self.game.push_chat("当前地图没有大地图".into(), 3);
             return;
         }
@@ -2922,12 +2927,11 @@ impl App {
             if self.focus == InputFocus::Chat {
                 match code {
                     Keycode::Backspace => { self.chat_input.pop(); }
-                    Keycode::Return => {
-                        if !self.chat_input.is_empty() {
+                    Keycode::Return
+                        if !self.chat_input.is_empty() => {
                             let message = std::mem::take(&mut self.chat_input);
                             self.send(ClientMessage::Chat { message });
                         }
-                    }
                     _ => {}
                 }
                 return;
@@ -3807,15 +3811,15 @@ impl App {
     /// 取当前视野内所有需要绘制的实体快照，按行（y）排序，供对象层逐行穿插绘制。
     fn snapshot_world_entities(&mut self, now: Instant) -> Vec<WorldEntity> {
         let mut ents = Vec::new();
-        for (_, g) in self.game.ground_gold.iter() {
+        for g in self.game.ground_gold.values() {
             ents.push(WorldEntity { x: g.1, y: g.2, order: 0,
                 marker: WorldMarker::GroundGold { amount: g.0, frame: gfx::gold_item_frame(g.0) } });
         }
-        for (_, item) in self.game.ground_items.iter() {
+        for item in self.game.ground_items.values() {
             ents.push(WorldEntity { x: item.x, y: item.y, order: 1,
                 marker: WorldMarker::GroundItem { name: item.name.clone(), image: item.image } });
         }
-        for (_, npc) in self.game.npcs.iter() {
+        for npc in self.game.npcs.values() {
             ents.push(WorldEntity { x: npc.x, y: npc.y, order: 2,
                 marker: WorldMarker::Npc { name: npc.name.clone(), image: npc.image, dir: npc.direction } });
         }
@@ -4827,7 +4831,6 @@ impl App {
         let stack_size = info.as_ref().map(|i| i.stack_size).unwrap_or(1).max(1);
         let total = user_item_price(&item, info.as_ref());
         let unit_price = ((total as f64 / item.count.max(1) as f64) * dialog.rate as f64) as u64;
-        let unit_price = unit_price.max(0);
         let buy_panel = if dialog.panel_type == panel_type::BUY_SUB {
             panel_type::BUY_SUB
         } else {
@@ -5086,10 +5089,7 @@ impl App {
                 return true;
             }
         }
-        if dialog.drop_open && self.npc_drop_click_at(ix, iy, total_height, left) {
-            return true;
-        }
-        false
+        dialog.drop_open && self.npc_drop_click_at(ix, iy, total_height, left)
     }
 
     fn scroll_npc(&mut self, delta: i32) -> bool {
@@ -5345,22 +5345,20 @@ impl App {
         if self.create_open {
             let (dx, dy) = CREATE_DIALOG;
             for i in 0..5 {
-                if Rect::new(dx + 323 + i as i32 * 50, dy + 296, 44, 42).contains((ix, iy)) {
-                    if self.class_id != i as u8 {
+                if Rect::new(dx + 323 + i * 50, dy + 296, 44, 42).contains((ix, iy))
+                    && self.class_id != i as u8 {
                         self.class_id = i as u8;
                         self.reset_select_anim();
                         self.play_sound(10103);
                     }
-                }
             }
             for i in 0..2 {
-                if Rect::new(dx + 323 + i as i32 * 50, dy + 343, 44, 42).contains((ix, iy)) {
-                    if self.gender != i as u8 {
+                if Rect::new(dx + 323 + i * 50, dy + 343, 44, 42).contains((ix, iy))
+                    && self.gender != i as u8 {
                         self.gender = i as u8;
                         self.reset_select_anim();
                         self.play_sound(10103);
                     }
-                }
             }
             if Rect::new(dx + 325, dy + 268, 240, 20).contains((ix, iy)) {
                 self.focus = InputFocus::NewName;
@@ -6162,7 +6160,7 @@ fn parse_birth_date(value: &str) -> Option<i64> {
     if text.len() > 10 {
         return None;
     }
-    let parts: Vec<&str> = text.split(|c| c == '-' || c == '/').collect();
+    let parts: Vec<&str> = text.split(['-', '/']).collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return None;
     }
@@ -6376,11 +6374,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::MouseWheel { y, .. } => {
                     if app.screen == Screen::Game {
                         let delta = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 };
-                        if !app.scroll_npc(delta) {
-                            if !app.scroll_big_map(delta) {
+                        if !app.scroll_npc(delta)
+                            && !app.scroll_big_map(delta) {
                                 app.scroll_chat(delta);
                             }
-                        }
                     }
                 }
                 Event::MouseMotion { x, y, .. } => {
@@ -6992,10 +6989,10 @@ mod tests {
             action: AmountAction::BuyItem { item_index: 1, panel_type: panel_type::BUY },
         });
         app.focus = InputFocus::Amount;
-        assert!(app.escape_pressed() == false);
+        assert!(!app.escape_pressed());
         assert!(app.amount_box.is_none());
         assert!(app.game.npc_dialog.is_some(), "Esc 先关数量框，再关 NPC");
-        assert!(app.escape_pressed() == false);
+        assert!(!app.escape_pressed());
         assert!(app.game.npc_dialog.is_none());
         assert_eq!(app.inventory_origin(), (0, 0));
     }
