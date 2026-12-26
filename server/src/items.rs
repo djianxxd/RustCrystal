@@ -332,6 +332,12 @@ pub fn roll_drops(
     rarity: u8,
     messages: &mut Vec<ServerMessage>,
 ) {
+    // C# `MonsterObject.Drop`：地图带 NODROPMONSTER 时怪物死亡/清怪均不掉落。
+    if guard.maps.iter()
+        .any(|m| m.no_drop_monster && m.file.eq_ignore_ascii_case(&guard.current_map))
+    {
+        return;
+    }
     let Some(entries) = guard.entities.drops.get(monster_name).cloned() else { return };
     let luck_bonus = luck.clamp(0, 20);
     let profile = guard.monster_rarity.profile(rarity);
@@ -954,6 +960,9 @@ mod tests {
             current_poison: 0,
             last_access: 0,
             pearl_count: 0,
+            flags: Vec::new(),
+            current_quests: Vec::new(),
+            completed_quests: Vec::new(),
         }
     }
 

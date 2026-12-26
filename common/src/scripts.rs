@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// C# `Globals.FlagIndexCount`：`PlayerInfo.Flags` 的合法下标范围 0..1999。
+pub const FLAG_INDEX_COUNT: u16 = 1999;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareOp {
     Greater,
@@ -45,6 +48,26 @@ pub enum ScriptCheck {
     Map(String),
     Item { name: String, count: i64 },
     BagSpace,
+    /// `CHECK [index] 0|1`：检查 `PlayerInfo.Flags[index]`（C# `CheckType.Check`）。
+    Flag { index: u16, on: bool },
+    /// `PETCOUNT <op> <count>`：比较当前召唤兽数量（C# `CheckType.PetCount`）。
+    PetCount { op: CompareOp, value: i64 },
+    /// `PETLEVEL <op> <level>`：逐只比较宠物等级，最后一只的结果为准（C# `CheckType.PetLevel`）。
+    PetLevel { op: CompareOp, value: i64 },
+    /// `CHECKPET <怪物名>`：是否存在同名召唤兽（C# `CheckType.CheckPet`）。
+    CheckPet(String),
+    /// `CHECKMON <op> <数量> <地图名> [实例号]`：比较目标地图怪物总数（C# `CheckType.CheckMon`）。
+    MonCount { op: CompareOp, value: i64, map: String, instance: i32 },
+    /// `ISADMIN`：检查玩家是否具备 GM 权限（C# `CheckType.IsAdmin` → `PlayerObject.IsGM`）。
+    IsAdmin,
+    /// `CHECKQUEST <index> ACTIVE|COMPLETE`：C# `CheckType.CheckQuest`。
+    /// 原版仅 `ACTIVE`（忽略大小写）检查进行中任务，其余参数一律检查已完成任务；
+    /// 真实脚本中的 `1` / `0` 因此同样按已完成任务判定。
+    Quest { index: i32, active: bool },
+    /// `CONQUESTOWNER <城编号>`：玩家所在行会是否为该城城主（C# `CheckType.ConquestOwner`）。
+    ConquestOwner(i32),
+    /// `AFFORDGUARD|AFFORDGATE|AFFORDWALL <城编号> <设施编号>`：行会金库能否支付修理费。
+    AffordConquest { kind: u8, conquest: i32, index: i32 },
 }
 
 #[derive(Clone, Debug)]
@@ -67,8 +90,28 @@ pub enum ScriptAction {
     RemoveSkill { name: String },
     /// 改职业并清理新职业用不了的技能（原版 `CHANGECLASS <职业>`，`NPCSegment.cs:3926`）。
     ChangeClass { class_name: String },
+    /// `SET [index] 0|1`：设置 `PlayerInfo.Flags[index]`（C# `ActionType.Set`）。
+    SetFlag { index: u16, on: bool },
+    /// `GIVEPET <怪物名> [数量] [等级]`（C# `ActionType.GivePet`，数量≤5、等级≤7）。
+    GivePet { name: String, count: u8, level: u8 },
+    /// `CLEARPETS`（C# `ActionType.ClearPets`）。
+    ClearPets,
+    /// `REMOVEPET <怪物名>`（C# `ActionType.RemovePet`）。
+    RemovePet(String),
+    /// `PARAM1 <地图名> [实例号]`：设置段内刷怪目标地图（C# `ActionType.Param1`）。
+    SetParam1 { map: String, instance: i32 },
+    /// `PARAM2 <X>`：设置段内刷怪坐标 X（C# `ActionType.Param2`）。
+    SetParam2(i32),
+    /// `PARAM3 <Y>`：设置段内刷怪坐标 Y（C# `ActionType.Param3`）。
+    SetParam3(i32),
+    /// `MONGEN <怪物名> <数量>`：按段内 PARAM1/2/3 刷怪（C# `ActionType.Mongen`）。
+    MonGen { name: String, count: u8 },
+    /// `MONCLEAR <地图名> [实例号] [怪物名]`：清空目标地图怪物（C# `ActionType.MonClear`）。
+    MonClear { map: String, instance: i32, monster_name: String },
     /// 含 `%INPUTSTR` 的动态动作行：执行时按 NPC 输入展开后重新解析
     /// （对应 C# `NPCSegment.Act` 对 `param[j]` 的 `%INPUTSTR` 替换）。
+    /// `CONQUESTGUARD|CONQUESTGATE|CONQUESTWALL <城编号> <设施编号>`：重新雇佣/修复城防设施。
+    ConquestRepair { kind: u8, conquest: i32, index: i32 },
     Raw(String),
     Break,
 }
@@ -219,6 +262,26 @@ pub fn expand_script_action(action: &ScriptAction, input: Option<&str>) -> Optio
         ScriptAction::RemoveSkill { name } => ScriptAction::RemoveSkill { name: expand(name) },
         ScriptAction::ChangeClass { class_name } => ScriptAction::ChangeClass {
             class_name: expand(class_name),
+        },
+        ScriptAction::SetFlag { index, on } => ScriptAction::SetFlag { index: *index, on: *on },
+        ScriptAction::GivePet { name, count, level } => ScriptAction::GivePet {
+            name: expand(name), count: *count, level: *level,
+        },
+        ScriptAction::ClearPets => ScriptAction::ClearPets,
+        ScriptAction::RemovePet(name) => ScriptAction::RemovePet(expand(name)),
+        ScriptAction::SetParam1 { map, instance } => ScriptAction::SetParam1 {
+            map: expand(map), instance: *instance,
+        },
+        ScriptAction::SetParam2(v) => ScriptAction::SetParam2(*v),
+        ScriptAction::SetParam3(v) => ScriptAction::SetParam3(*v),
+        ScriptAction::MonGen { name, count } => ScriptAction::MonGen {
+            name: expand(name), count: *count,
+        },
+        ScriptAction::MonClear { map, instance, monster_name } => ScriptAction::MonClear {
+            map: expand(map), instance: *instance, monster_name: expand(monster_name),
+        },
+        ScriptAction::ConquestRepair { kind, conquest, index } => ScriptAction::ConquestRepair {
+            kind: *kind, conquest: *conquest, index: *index,
         },
         ScriptAction::Raw(raw) => ScriptAction::Raw(expand(raw)),
         ScriptAction::Break => ScriptAction::Break,
@@ -409,19 +472,24 @@ fn parse_good(line: &str, goods: &mut Vec<ShopGood>) {
     goods.push(ShopGood { name: name.to_string(), count });
 }
 
+fn parse_compare_op(text: &str) -> Option<CompareOp> {
+    match text {
+        ">=" => Some(CompareOp::GreaterEqual),
+        "<=" => Some(CompareOp::LessEqual),
+        "==" | "=" => Some(CompareOp::Equal),
+        "!=" | "<>" => Some(CompareOp::NotEqual),
+        ">" => Some(CompareOp::Greater),
+        "<" => Some(CompareOp::Less),
+        _ => None,
+    }
+}
+
 fn parse_compare(rest: &str) -> Option<(CompareOp, i64)> {
     let rest = rest.trim();
-    for (text, op) in [
-        (">=", CompareOp::GreaterEqual),
-        ("<=", CompareOp::LessEqual),
-        ("<>", CompareOp::NotEqual),
-        (">", CompareOp::Greater),
-        ("<", CompareOp::Less),
-        ("=", CompareOp::Equal),
-    ] {
+    for text in [">=", "<=", "==", "!=", "<>", ">", "<", "="] {
         if let Some(pos) = rest.find(text) {
             let value = rest[pos + text.len()..].trim().parse().ok()?;
-            return Some((op, value));
+            return Some((parse_compare_op(text)?, value));
         }
     }
     None
@@ -444,6 +512,24 @@ fn class_id_from_name(raw: &str) -> Option<u8> {
         "ARCHER" | "弓手" => Some(4),
         _ => None,
     }
+}
+
+/// C# `regexFlag.Match(parts[1])` + `uint.TryParse(parts[2])` + `Convert.ToBoolean`。
+/// `CHECK`/`SET` 均不接受变量替换（原版注释「cant use stored var」）。
+fn parse_flag_args(line: &str) -> Option<(u16, bool)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() < 3 {
+        return None;
+    }
+    let raw = words[1];
+    let start = raw.find('[')?;
+    let end = raw[start + 1..].find(']')? + start + 1;
+    let index = raw[start + 1..end].trim().parse::<u16>().ok()?;
+    if index >= FLAG_INDEX_COUNT {
+        return None;
+    }
+    let on = words[2].parse::<u32>().ok()? != 0;
+    Some((index, on))
 }
 
 fn parse_check(line: &str) -> Option<ScriptCheck> {
@@ -483,6 +569,52 @@ fn parse_check(line: &str) -> Option<ScriptCheck> {
             Some(ScriptCheck::Item { name, count })
         }
         "HASBAGSPACE" => Some(ScriptCheck::BagSpace),
+        "CHECK" => {
+            let (index, on) = parse_flag_args(line)?;
+            Some(ScriptCheck::Flag { index, on })
+        }
+        "PETCOUNT" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::PetCount { op, value })
+        }
+        "PETLEVEL" => {
+            let (op, value) = parse_compare(rest)?;
+            Some(ScriptCheck::PetLevel { op, value })
+        }
+        "CHECKPET" => Some(ScriptCheck::CheckPet(parts.next()?.to_string())),
+        "CHECKMON" => {
+            // C# `CheckType.CheckMon`：`CHECKMON <op> <数量> <地图名> [实例号=1]`。
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if words.len() < 3 { return None; }
+            let op = parse_compare_op(words[0])?;
+            let value = words[1].parse().ok()?;
+            let map = words[2].to_string();
+            let instance = words.get(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(1).max(1);
+            Some(ScriptCheck::MonCount { op, value, map, instance })
+        }
+        "ISADMIN" => Some(ScriptCheck::IsAdmin),
+        "CHECKQUEST" => {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if words.len() < 2 { return None; }
+            let index = words[0].parse::<i32>().ok()?;
+            let active = words[1].eq_ignore_ascii_case("ACTIVE");
+            Some(ScriptCheck::Quest { index, active })
+        }
+        "CONQUESTOWNER" => rest.parse::<i32>().ok().map(ScriptCheck::ConquestOwner),
+        "AFFORDGUARD" | "AFFORDGATE" | "AFFORDWALL" => {
+            let kind = match command.as_str() {
+                "AFFORDGUARD" => crate::data::CONQUEST_GUARD,
+                "AFFORDGATE" => crate::data::CONQUEST_GATE,
+                _ => crate::data::CONQUEST_WALL,
+            };
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if words.len() < 2 { return None; }
+            Some(ScriptCheck::AffordConquest {
+                kind,
+                conquest: words[0].parse().ok()?,
+                index: words[1].parse().ok()?,
+            })
+        }
         _ => None,
     }
 }
@@ -544,6 +676,49 @@ fn parse_action_inner(line: &str) -> Option<ScriptAction> {
             // C# NPCSegment.cs:776：`CHANGECLASS <职业>`。
             let class_name = parts.next()?.to_string();
             Some(ScriptAction::ChangeClass { class_name })
+        }
+        "SET" => {
+            let (index, on) = parse_flag_args(line)?;
+            Some(ScriptAction::SetFlag { index, on })
+        }
+        "GIVEPET" => {
+            let name = parts.next()?.to_string();
+            let count = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1).min(5);
+            let level = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(7);
+            Some(ScriptAction::GivePet { name, count, level })
+        }
+        "REMOVEPET" => Some(ScriptAction::RemovePet(parts.next()?.to_string())),
+        "CLEARPETS" => Some(ScriptAction::ClearPets),
+        "PARAM1" => {
+            // C# `ActionType.Param1`：param[0] 为地图名，param[1] 为地图实例号（默认 1）。
+            let map = parts.next()?.to_string();
+            let instance = parts.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(1).max(1);
+            Some(ScriptAction::SetParam1 { map, instance })
+        }
+        "PARAM2" => Some(ScriptAction::SetParam2(parts.next()?.parse().ok()?)),
+        "PARAM3" => Some(ScriptAction::SetParam3(parts.next()?.parse().ok()?)),
+        "MONGEN" => {
+            // C# `ActionType.Mongen`：`MONGEN <怪物名> [数量=1]`，数量按 byte 解析。
+            let name = parts.next()?.to_string();
+            let count = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+            Some(ScriptAction::MonGen { name, count })
+        }
+        "MONCLEAR" => {
+            // C# `ActionType.MonClear`：`MONCLEAR <地图名> [实例号=1] [怪物名]`。
+            let map = parts.next()?.to_string();
+            let instance = parts.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(1).max(1);
+            let monster_name = parts.next().unwrap_or("").to_string();
+            Some(ScriptAction::MonClear { map, instance, monster_name })
+        }
+        "CONQUESTGUARD" | "CONQUESTGATE" | "CONQUESTWALL" => {
+            let kind = match command.as_str() {
+                "CONQUESTGUARD" => crate::data::CONQUEST_GUARD,
+                "CONQUESTGATE" => crate::data::CONQUEST_GATE,
+                _ => crate::data::CONQUEST_WALL,
+            };
+            let conquest = parts.next()?.parse().ok()?;
+            let index = parts.next()?.parse().ok()?;
+            Some(ScriptAction::ConquestRepair { kind, conquest, index })
         }
         "BREAK" => Some(ScriptAction::Break),
         _ => None,
@@ -687,5 +862,164 @@ TAKEGOLD %INPUTSTR
         assert_eq!(script.used_types, vec![1, 3]);
         assert_eq!(script.goods.len(), 1);
         assert_eq!(script.goods[0].name, "木剑");
+    }
+
+    #[test]
+    fn parses_flag_check_and_set_like_csharp_npc_segment() {
+        // 直接取自真实脚本「比奇省/半兽人洞穴/神秘的石头.txt」的写法。
+        let text = r#"
+[@MAIN]
+#IF
+CHECK [536] 1
+#SAY
+神秘的石头与远古符号.
+
+[@MAIN-1]
+#IF
+CHECK [535] 1
+#ACT
+SET [536] 1
+SET [535] 0
+"#;
+        let script = parse_script("flag_test.txt", text);
+        assert!(matches!(
+            script.page("@MAIN").unwrap().segments[0].checks[0],
+            ScriptCheck::Flag { index: 536, on: true }
+        ));
+        let acts = &script.page("@MAIN-1").unwrap().segments[0].acts;
+        assert_eq!(acts.len(), 2);
+        assert!(matches!(acts[0], ScriptAction::SetFlag { index: 536, on: true }));
+        assert!(matches!(acts[1], ScriptAction::SetFlag { index: 535, on: false }));
+        assert!(matches!(
+            expand_script_action(&acts[0], Some("旅人")),
+            Some(ScriptAction::SetFlag { index: 536, on: true })
+        ));
+        // C# `Globals.FlagIndexCount = 1999`：越界与格式错误均忽略。
+        assert!(parse_check("CHECK [1999] 1").is_none());
+        assert!(parse_action("SET [1999] 1").is_none());
+        assert!(parse_check("CHECK [536]").is_none());
+        assert!(parse_action("SET 536 1").is_none());
+    }
+
+    #[test]
+    fn parses_pet_commands_like_csharp_npc_segment() {
+        let text = r#"
+[@MAIN]
+#IF
+PETCOUNT == 0
+#ACT
+GIVEPET WickedTong 5 7
+CLEARPETS
+
+[@CHECK]
+#IF
+PETLEVEL >= 3
+CHECKPET WickedTong
+#SAY
+欢迎回来
+"#;
+        let script = parse_script("pet_test.txt", text);
+        let main = script.page("@MAIN").unwrap();
+        assert!(matches!(main.segments[0].checks[0],
+            ScriptCheck::PetCount { op: CompareOp::Equal, value: 0 }));
+        assert!(matches!(main.segments[0].acts[0],
+            ScriptAction::GivePet { ref name, count: 5, level: 7 } if name == "WickedTong"));
+        assert!(matches!(main.segments[0].acts[1], ScriptAction::ClearPets));
+
+        let check = script.page("@CHECK").unwrap();
+        assert!(matches!(check.segments[0].checks[0],
+            ScriptCheck::PetLevel { op: CompareOp::GreaterEqual, value: 3 }));
+        assert!(matches!(check.segments[0].checks[1],
+            ScriptCheck::CheckPet(ref name) if name == "WickedTong"));
+
+        // C# 数量上限 5、等级上限 7；缺失段按 1 / 0；REMOVEPET 需名称。
+        assert!(matches!(parse_action("GIVEPET 红蛇1 9 9"),
+            Some(ScriptAction::GivePet { count: 5, level: 7, .. })));
+        assert!(matches!(parse_action("GIVEPET 红蛇1"),
+            Some(ScriptAction::GivePet { count: 1, level: 0, .. })));
+        assert!(matches!(parse_action("REMOVEPET WickedTong"),
+            Some(ScriptAction::RemovePet(ref name)) if name == "WickedTong"));
+        assert!(parse_action("REMOVEPET").is_none());
+    }
+
+    #[test]
+    fn parses_mongen_param_and_checkmon_like_csharp_npc_segment() {
+        // 取自真实脚本「比奇省/活动/开始.txt」的活动关卡写法。
+        let text = r#"
+[@check18]
+#IF
+CHECKMON >= 1 em001
+#ACT
+GOTO @say35
+
+[@spawn18]
+#ACT
+Param1 EM001
+Param2 13
+Param3 16
+MonGen 沃玛卫士 1
+"#;
+        let script = parse_script("mongen_test.txt", text);
+        assert!(matches!(
+            script.page("@CHECK18").unwrap().segments[0].checks[0],
+            ScriptCheck::MonCount { op: CompareOp::GreaterEqual, value: 1, ref map, instance: 1 }
+            if map.eq_ignore_ascii_case("em001")
+        ));
+        let acts = &script.page("@SPAWN18").unwrap().segments[0].acts;
+        assert_eq!(acts.len(), 4);
+        assert!(matches!(acts[0], ScriptAction::SetParam1 { ref map, instance: 1 }
+            if map.eq_ignore_ascii_case("EM001")));
+        assert!(matches!(acts[1], ScriptAction::SetParam2(13)));
+        assert!(matches!(acts[2], ScriptAction::SetParam3(16)));
+        assert!(matches!(acts[3], ScriptAction::MonGen { ref name, count: 1 } if name == "沃玛卫士"));
+
+        // MONCLEAR 的三段可选参数与 CHECKMON 的显式实例号。
+        assert!(matches!(parse_action("MONCLEAR EM002"),
+            Some(ScriptAction::MonClear { ref map, instance: 1, ref monster_name })
+            if map.eq_ignore_ascii_case("EM002") && monster_name.is_empty()));
+        assert!(matches!(parse_action("MONCLEAR EM002 2 沃玛教主"),
+            Some(ScriptAction::MonClear { ref map, instance: 2, ref monster_name })
+            if map.eq_ignore_ascii_case("EM002") && monster_name == "沃玛教主"));
+        assert!(matches!(parse_check("CHECKMON < 2 EM003 3"),
+            Some(ScriptCheck::MonCount { op: CompareOp::Less, value: 2, ref map, instance: 3 })
+            if map.eq_ignore_ascii_case("EM003")));
+        assert!(parse_check("CHECKMON >= 1").is_none());
+        assert!(parse_action("MONGEN").is_none());
+
+        // 原版管理员脚本「管理员/管理员-武器.txt」的 #IF ISADMIN。
+        assert!(matches!(parse_check("ISADMIN"), Some(ScriptCheck::IsAdmin)));
+        let admin_script = parse_script("admin_test.txt", "[@Main]\n#IF\nISADMIN\n#SAY\n管理员欢迎.\n");
+        assert!(matches!(admin_script.page("@Main").unwrap().segments[0].checks[0],
+            ScriptCheck::IsAdmin));
+
+        // 原版脚本的 CHECKQUEST：仅 ACTIVE 查进行中，COMPLETE / 1 / 0 一律查已完成。
+        assert!(matches!(parse_check("CHECKQUEST 155 1"),
+            Some(ScriptCheck::Quest { index: 155, active: false })));
+        assert!(matches!(parse_check("CHECKQUEST 105 0"),
+            Some(ScriptCheck::Quest { index: 105, active: false })));
+        assert!(matches!(parse_check("CHECKQUEST 154 COMPLETE"),
+            Some(ScriptCheck::Quest { index: 154, active: false })));
+        assert!(matches!(parse_check("CHECKQUEST 154 active"),
+            Some(ScriptCheck::Quest { index: 154, active: true })));
+        assert!(parse_check("CHECKQUEST abc COMPLETE").is_none());
+        assert!(parse_check("CHECKQUEST 154").is_none());
+
+        // 原版沙巴克管理员与 GM 脚本的攻城条件/动作。
+        assert!(matches!(parse_check("CONQUESTOWNER 1"),
+            Some(ScriptCheck::ConquestOwner(1))));
+        assert!(matches!(parse_check("AFFORDGUARD 1 1"),
+            Some(ScriptCheck::AffordConquest { kind: 0, conquest: 1, index: 1 })));
+        assert!(matches!(parse_check("AFFORDGATE 1 1"),
+            Some(ScriptCheck::AffordConquest { kind: 1, conquest: 1, index: 1 })));
+        assert!(matches!(parse_check("AFFORDWALL 1 3"),
+            Some(ScriptCheck::AffordConquest { kind: 2, conquest: 1, index: 3 })));
+        assert!(matches!(parse_action("CONQUESTGUARD 1 1"),
+            Some(ScriptAction::ConquestRepair { kind: 0, conquest: 1, index: 1 })));
+        assert!(matches!(parse_action("CONQUESTGATE 1 1"),
+            Some(ScriptAction::ConquestRepair { kind: 1, conquest: 1, index: 1 })));
+        assert!(matches!(parse_action("CONQUESTWALL 1 2"),
+            Some(ScriptAction::ConquestRepair { kind: 2, conquest: 1, index: 2 })));
+        assert!(parse_check("AFFORDGUARD 1").is_none());
+        assert!(parse_action("CONQUESTWALL 1").is_none());
     }
 }

@@ -365,6 +365,47 @@ pub struct Character {
     pub last_access: i64,
     /// C# `CharacterInfo.PearlCount`：珍珠商店货币余额（默认 0，兼容旧档第 31 列缺失）。
     pub pearl_count: i32,
+    /// C# `PlayerInfo.Flags`：NPC 脚本 `SET [index] 0|1` / `CHECK [index] 0|1` 的标志位。
+    /// 只保存为 true 的下标（升序、去重，范围 0..1999），兼容旧档第 32 列缺失。
+    pub flags: Vec<u16>,
+    /// C# `PlayerObject.CurrentQuests`：进行中的任务编号，兼容旧档第 33 列缺失。
+    pub current_quests: Vec<i32>,
+    /// C# `PlayerObject.CompletedQuests`：已完成的任务编号（升序去重），兼容旧档第 34 列缺失。
+    pub completed_quests: Vec<i32>,
+}
+
+impl Character {
+    /// C# `NPCSegment.Act ActionType.Set`：`player.Info.Flags[flagIndex] = flagIsOn`。
+    pub fn set_flag(&mut self, index: u16, on: bool) -> bool {
+        if index >= rustcrystal_common::scripts::FLAG_INDEX_COUNT {
+            return false;
+        }
+        if on {
+            match self.flags.binary_search(&index) {
+                Ok(_) => {}
+                Err(pos) => self.flags.insert(pos, index),
+            }
+        } else if let Ok(pos) = self.flags.binary_search(&index) {
+            self.flags.remove(pos);
+        }
+        true
+    }
+
+    /// C# `@SETQUEST <index> <state>`：先从进行中移除；state 0=取消完成、1=标记完成。
+    pub fn set_quest_state(&mut self, index: i32, state: i32) -> bool {
+        if index < 1 { return false; }
+        self.current_quests.retain(|v| *v != index);
+        match state {
+            0 => self.completed_quests.retain(|v| *v != index),
+            1 => {
+                if let Err(pos) = self.completed_quests.binary_search(&index) {
+                    self.completed_quests.insert(pos, index);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
 }
 
 /// 一次经验结算的结果（对应 C# `PlayerObject.GainExperience` 的升级循环）。
@@ -466,6 +507,65 @@ pub struct GuildRecord {
     pub members: Vec<GuildMemberRecord>,
 }
 
+/// 城防设施运行态（C# `ConquestGuildArcherInfo` / `ConquestGuildWallInfo` / `ConquestGuildGateInfo`）。
+#[derive(Clone, Debug)]
+pub struct ConquestFacilityState {
+    pub info: rustcrystal_common::data::ConquestFacilityInfo,
+    /// 弓箭手是否存活（`ArcherMonster != null && !Dead`）。
+    pub alive: bool,
+    /// 城门/城墙当前 HP（弓箭手不使用）。
+    pub hp: i32,
+    pub max_hp: i32,
+}
+
+/// 单座城的运行态，来自真实 `Envir/ConquestInfoList.txt`。
+#[derive(Clone, Debug)]
+pub struct ConquestState {
+    pub info: rustcrystal_common::data::ConquestInfo,
+    /// 城主在 `RuntimeState.guilds` 中的下标（对应 C# `ConquestGuildInfo.Owner`）。
+    pub owner_guild: Option<usize>,
+    pub gold_storage: u32,
+    pub npc_rate: u32,
+    /// 攻城方行会在 `RuntimeState.guilds` 中的下标（`-1` 表示无）。
+    pub attacker_guild: Option<usize>,
+    pub facilities: Vec<ConquestFacilityState>,
+}
+
+impl ConquestState {
+    pub fn facility(&self, kind: u8, index: i32) -> Option<&ConquestFacilityState> {
+        self.facilities.iter()
+            .find(|f| f.info.kind == kind && f.info.index == index)
+    }
+
+    pub fn facility_mut(&mut self, kind: u8, index: i32) -> Option<&mut ConquestFacilityState> {
+        self.facilities.iter_mut()
+            .find(|f| f.info.kind == kind && f.info.index == index)
+    }
+
+    /// C# `ConquestGuild*Info.GetRepairCost`：弓箭手死亡收全额；城门/城墙按
+    /// `RepairCost / (MaxHP / (MaxHP - HP))`（整除）计价，完好时为 0。
+    pub fn repair_cost(&self, kind: u8, index: i32) -> i32 {
+        let Some(f) = self.facility(kind, index) else { return 0 };
+        if kind == rustcrystal_common::data::CONQUEST_GUARD {
+            return if f.alive { 0 } else { f.info.repair_cost };
+        }
+        if f.max_hp <= 0 || f.hp >= f.max_hp { return 0; }
+        let divisor = f.max_hp / (f.max_hp - f.hp).max(1);
+        if divisor <= 0 { 0 } else { f.info.repair_cost / divisor }
+    }
+
+    /// 将设施恢复至完好状态（弓箭手重新雇佣、城门/城墙满 HP）。
+    pub fn repair(&mut self, kind: u8, index: i32) -> bool {
+        let Some(f) = self.facility_mut(kind, index) else { return false };
+        if kind == rustcrystal_common::data::CONQUEST_GUARD {
+            f.alive = true;
+        } else {
+            f.hp = f.max_hp;
+        }
+        true
+    }
+}
+
 /// 账号仓储基础格数（C# `Globals.StorageGridSize` / `AccountInfo.Storage`）。
 pub const STORAGE_SLOTS: usize = 80;
 
@@ -490,6 +590,8 @@ pub struct Account {
     pub storage: Vec<Option<CharacterItem>>,
     /// C# `AccountInfo.HasExpandedStorage`。
     pub has_expanded_storage: bool,
+    /// C# `AccountInfo.AdminAccount`：管理员账号登录后即具备 GM 权限（`ISADMIN`）。
+    pub admin_account: bool,
 }
 
 impl Default for Account {
@@ -501,6 +603,7 @@ impl Default for Account {
             mails: Vec::new(),
             storage: empty_storage(),
             has_expanded_storage: false,
+            admin_account: false,
         }
     }
 }
@@ -627,6 +730,10 @@ pub struct Session {
     pub next_trade_at: Option<Instant>,
     /// 玩家已使用神秘水，允许卸下/替换诅咒装备一次（C# `PlayerObject.UnlockCurse`）。
     pub unlock_curse: bool,
+    /// 当前会话是否具备 GM 权限（C# `HumanObject.IsGM`；账号管理员或 `@LOGIN` + GMPassword）。
+    pub is_gm: bool,
+    /// 是否已发 `@LOGIN`、正在等待下一条聊天输入 GM 密码（C# `PlayerObject.GMLogin`）。
+    pub gm_login: bool,
     pub tx: SessionOutbox,
 }
 
@@ -1212,12 +1319,17 @@ pub struct RuntimeState {
     /// 每张地图的持久世界。`world` 是当前活动地图的镜像，其余地图保存在这里。
     pub worlds: HashMap<String, GameWorld>,
     pub grids: HashMap<String, Arc<MapGrid>>,
+    /// 全局单调世界对象 ID（NPC / 怪物 / 地面物品 / 宠物），切图时同步各图 `world.next_object_id`，
+    /// 避免脚本跨地图刷怪时不同地图生成相同的 `object_id`（C# `Envir.ObjectID` 全服唯一）。
+    pub next_world_object_id: u32,
     pub entities: Arc<GameEntities>,
     pub world: GameWorld,
     /// 在线队伍：每项为队员 session id 列表，首项为队长（对应 C# `GroupMembers`）。
     pub groups: Vec<Vec<u64>>,
     /// 内存行会表（简化版行会系统，重启后重置）。
     pub guilds: Vec<GuildRecord>,
+    /// 攻城状态（来自真实 `Envir/ConquestInfoList.txt`，重启后重置为初始完好状态）。
+    pub conquests: Vec<ConquestState>,
     pub rng: u64,
     pub next_item_unique_id: u64,
     pub next_mail_id: u64,
@@ -1247,6 +1359,8 @@ pub struct RuntimeState {
     pub time_ms: u64,
     /// PK / 死亡掉落 / 红名监狱配置（C# `Setup.ini`）。
     pub pk_config: PkConfig,
+    /// GM 聊天认证密码（`Configs/Setup.ini [General] GMPassword`；留空表示禁用 `@LOGIN`）。
+    pub gm_password: String,
     /// 服务端提示文案（`Localization/<Language>.json` 的 `Text`，对应 C# `GameLanguage.ServerTextMap`）。
     pub localization: HashMap<String, String>,
     /// 延时魔法结算队列（C# 各角色 `ActionList` 中的 `DelayedType.Magic`）。
@@ -1287,6 +1401,8 @@ impl RuntimeState {
             &root.join("Configs").join("Setup.ini"),
         ).unwrap_or_default();
         let persistence = PersistWorker::spawn(accounts_path.clone(), respawn_saves_path.clone());
+        let entities = Arc::new(load_game_entities(root).unwrap_or_default());
+        let conquests = load_conquests(root, &entities);
         Self {
             accounts,
             sessions: HashMap::new(),
@@ -1302,10 +1418,12 @@ impl RuntimeState {
             grid: None,
             worlds: HashMap::new(),
             grids: HashMap::new(),
-            entities: Arc::new(load_game_entities(root).unwrap_or_default()),
+            next_world_object_id: crate::world::WORLD_OBJECT_BASE,
+            entities,
             world: GameWorld::default(),
             groups: Vec::new(),
             guilds: Vec::new(),
+            conquests,
             npc_buyback: HashMap::new(),
             npc_used_goods: HashMap::new(),
             next_goods_process_ms: 0,
@@ -1322,6 +1440,8 @@ impl RuntimeState {
             maps: Vec::new(),
             time_ms: 0,
             pk_config: PkConfig::load(root),
+            gm_password: item_settings.get("General", "GMPassword")
+                .unwrap_or_default().trim().to_string(),
             localization: rustcrystal_common::data::load_localization(root),
             pending_magic: Vec::new(),
             retry_casts: Vec::new(),
@@ -1409,6 +1529,10 @@ impl RuntimeState {
             load_map_grid(&self.maps_dir, map).ok().map(Arc::new)
         });
         self.grid = grid;
+        // 跨地图对象 ID 全服单调：目标地图的分配起点必须不低于已发出的任何 ID。
+        let next_id = self.next_world_object_id.max(self.world.next_object_id);
+        self.world.next_object_id = next_id;
+        self.next_world_object_id = next_id;
     }
 
     /// 取得指定地图的 grid，不存在时从 Maps 目录读取并缓存。
@@ -1926,8 +2050,30 @@ fn decode_item(raw: &str) -> Option<CharacterItem> {
     })
 }
 
+/// 加载真实 `Envir/ConquestInfoList.txt` 并初始化城防设施（初始均完好）。
+fn load_conquests(root: &Path, entities: &rustcrystal_common::data::GameEntities) -> Vec<ConquestState> {
+    let Ok(infos) = rustcrystal_common::data::parse_conquest_info_list(
+        &root.join("Envir").join("ConquestInfoList.txt")
+    ) else { return Vec::new() };
+    infos.into_iter().map(|info| {
+        let facilities = info.facilities.iter().map(|f| {
+            let max_hp = entities.monsters.get(&f.mob_index)
+                .map(|m| m.max_hp).unwrap_or(1).max(1);
+            ConquestFacilityState { info: f.clone(), alive: true, hp: max_hp, max_hp }
+        }).collect();
+        ConquestState {
+            info,
+            owner_guild: None,
+            gold_storage: 0,
+            npc_rate: 10,
+            attacker_guild: None,
+            facilities,
+        }
+    }).collect()
+}
+
 /// 角色字段用逗号分隔，因此物品/技能列表里的字段改用冒号、条目用竖线。
-fn load_accounts(path: &Path) -> HashMap<String, Account> {
+pub(crate) fn load_accounts(path: &Path) -> HashMap<String, Account> {
     let mut result = HashMap::new();
     let Ok(text) = fs::read_to_string(path) else { return result };
     for line in text.lines() {
@@ -1944,6 +2090,7 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
             account.storage = decode_storage(raw);
         }
         account.has_expanded_storage = fields.get(6).map(|v| *v == "1").unwrap_or(false);
+        account.admin_account = fields.get(7).map(|v| *v == "1").unwrap_or(false);
         if let Some(raw) = fields.get(4) {
             account.mails = raw.split(';').filter(|s| !s.is_empty())
                 .filter_map(decode_mail).collect();
@@ -2047,6 +2194,27 @@ fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     reincarnation_expire_time_ms: 0,
                     current_poison: 0,
                     pearl_count: parts.get(30).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    flags: parts.get(31).map(|raw| {
+                        let mut flags: Vec<u16> = raw.split('_')
+                            .filter_map(|v| v.parse::<u16>().ok())
+                            .filter(|v| *v < rustcrystal_common::scripts::FLAG_INDEX_COUNT)
+                            .collect();
+                        flags.sort_unstable();
+                        flags.dedup();
+                        flags
+                    }).unwrap_or_default(),
+                    current_quests: parts.get(32).map(|raw| {
+                        raw.split('_').filter_map(|v| v.parse::<i32>().ok())
+                            .filter(|v| *v >= 1).collect()
+                    }).unwrap_or_default(),
+                    completed_quests: parts.get(33).map(|raw| {
+                        let mut quests: Vec<i32> = raw.split('_')
+                            .filter_map(|v| v.parse::<i32>().ok())
+                            .filter(|v| *v >= 1).collect();
+                        quests.sort_unstable();
+                        quests.dedup();
+                        quests
+                    }).unwrap_or_default(),
                 });
             }
         }
@@ -2168,7 +2336,7 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
             let mag = c.magics.iter()
                 .map(|m| format!("{}:{}:{}:{}:{}", m.spell, m.level, m.experience, m.key, m.cast_time_ms))
                 .collect::<Vec<_>>().join("|");
-            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 c.index, c.name,
                 c.gender, c.class_id, c.level, c.x, c.y, c.direction, c.map, c.hp, c.mp, c.exp,
                 inv, equ, mag, c.gold,
@@ -2176,7 +2344,10 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
                 if c.allow_marriage { 1 } else { 0 },
                 if c.allow_mentor { 1 } else { 0 }, c.pk_points,
                 c.a_mode, c.p_mode, if c.dead { 1 } else { 0 },
-                c.bind_map, c.bind_x, c.bind_y, c.last_access, c.pearl_count)
+                c.bind_map, c.bind_x, c.bind_y, c.last_access, c.pearl_count,
+                c.flags.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_"),
+                c.current_quests.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_"),
+                c.completed_quests.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_"))
         }).collect::<Vec<_>>().join(";");
         let friends = account.friends.iter().map(|f| {
             format!("{}|{}|{}|{}", f.index, if f.blocked { 1 } else { 0 },
@@ -2184,9 +2355,10 @@ fn serialize_accounts(accounts: &HashMap<String, Account>) -> String {
         }).collect::<Vec<_>>().join(";");
         let mails = account.mails.iter().map(encode_mail).collect::<Vec<_>>().join(";");
         let storage = encode_storage(&account.storage);
-        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}\t{}\t{}",
+        lines.push(format!("{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}",
             name, account.password_hash, chars, friends, mails, storage,
-            if account.has_expanded_storage { 1 } else { 0 }));
+            if account.has_expanded_storage { 1 } else { 0 },
+            if account.admin_account { 1 } else { 0 }));
     }
     lines.join("\n")
 }
@@ -2368,6 +2540,96 @@ mod tests {
         assert_eq!(account.storage[12].as_ref().map(|it| it.unique_id), Some(4_242));
         assert!(account.has_expanded_storage);
         assert_eq!(load_max_item_id(&reloaded), 4_242);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn npc_flag_bits_archive_is_backward_compatible() {
+        let mut character = Character {
+            index: 1, name: "标志测试".into(), ..Default::default()
+        };
+        assert!(character.set_flag(536, true));
+        assert!(character.set_flag(535, true));
+        assert!(character.set_flag(536, true), "重复置 1 应幂等");
+        assert_eq!(character.flags, vec![535, 536]);
+        assert!(character.set_flag(535, false));
+        assert_eq!(character.flags, vec![536]);
+        assert!(!character.set_flag(1999, true), "C# FlagIndexCount=1999，下标 1999 越界");
+        assert!(!character.set_flag(65535, true));
+
+        let mut accounts = HashMap::new();
+        accounts.insert("flag_user".into(), Account {
+            password_hash: 0x1234,
+            characters: vec![character],
+            ..Default::default()
+        });
+        let name = format!("rustcrystal-flags-archive-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        save_accounts(&path, &accounts).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let cols: Vec<&str> = text.lines().next().unwrap()
+            .split('\t').nth(2).unwrap().split(',').collect();
+        assert_eq!(cols.get(31), Some(&"536"), "标志位应追加为角色第 32 列");
+        let reloaded = load_accounts(&path);
+        assert_eq!(reloaded.get("flag_user").unwrap().characters[0].flags, vec![536]);
+
+        // 旧档第 32 列缺失时默认无标志。
+        let legacy_character = text.lines().next().unwrap()
+            .split('\t').nth(2).unwrap()
+            .split(';').next().unwrap()
+            .split(',').take(31).collect::<Vec<_>>().join(",");
+        fs::write(&path, format!("legacy_user\t0000000000001234\t{legacy_character}\t\t\t")).unwrap();
+        let legacy = load_accounts(&path);
+        assert!(legacy.get("legacy_user").unwrap().characters[0].flags.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn admin_account_archive_is_backward_compatible() {
+        let name = format!("rustcrystal-admin-archive-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "legacy_user\t0000000000001234\t\t\t").unwrap();
+        let mut accounts = load_accounts(&path);
+        assert!(!accounts.get("legacy_user").unwrap().admin_account);
+        accounts.get_mut("legacy_user").unwrap().admin_account = true;
+        save_accounts(&path, &accounts).unwrap();
+        assert!(load_accounts(&path).get("legacy_user").unwrap().admin_account);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quest_archive_is_backward_compatible_and_set_quest_state_matches_gm_command() {
+        let mut character = Character { index: 1, name: "任务测试".into(), ..Default::default() };
+        assert!(character.current_quests.is_empty() && character.completed_quests.is_empty());
+        assert!(!character.set_quest_state(0, 1));
+        assert!(character.set_quest_state(155, 1));
+        assert!(character.set_quest_state(155, 1));
+        assert_eq!(character.completed_quests, vec![155]);
+        assert!(character.set_quest_state(105, 1));
+        assert_eq!(character.completed_quests, vec![105, 155]);
+        assert!(character.set_quest_state(155, 0));
+        assert_eq!(character.completed_quests, vec![105]);
+        let mut accounts = HashMap::new();
+        accounts.insert("quest_user".into(), Account {
+            password_hash: 0x1234,
+            characters: vec![character],
+            ..Default::default()
+        });
+        let name = format!("rustcrystal-quest-archive-{}.txt", std::process::id());
+        let path = PathBuf::from("target").join(&name);
+        let _ = fs::remove_file(&path);
+        save_accounts(&path, &accounts).unwrap();
+        let reloaded = load_accounts(&path);
+        assert_eq!(reloaded.get("quest_user").unwrap().characters[0].completed_quests, vec![105]);
+        // 旧档第 33/34 列缺失时默认为空。
+        let legacy_character = fs::read_to_string(&path).unwrap().lines().next().unwrap()
+            .split('\t').nth(2).unwrap().split(';').next().unwrap()
+            .split(',').take(31).collect::<Vec<_>>().join(",");
+        fs::write(&path, format!("legacy_user\t0000000000001234\t{legacy_character}\t\t\t")).unwrap();
+        let legacy = load_accounts(&path);
+        assert!(legacy.get("legacy_user").unwrap().characters[0].completed_quests.is_empty());
         let _ = fs::remove_file(&path);
     }
 }

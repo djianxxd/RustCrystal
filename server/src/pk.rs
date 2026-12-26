@@ -783,6 +783,9 @@ mod tests {
             current_poison: 0,
             last_access: 0,
             pearl_count: 0,
+            flags: Vec::new(),
+            current_quests: Vec::new(),
+            completed_quests: Vec::new(),
         };
         assert_eq!(name_colour(&state, &c), name_colour::WHITE);
         c.pk_points = 100;
@@ -846,6 +849,9 @@ mod tests {
                 current_poison: 0,
                 last_access: 0,
                 pearl_count: 0,
+                flags: Vec::new(),
+            current_quests: Vec::new(),
+            completed_quests: Vec::new(),
             }],
             ..Default::default()
         });
@@ -857,7 +863,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: std::collections::HashSet::new(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
             tx: crate::state::SessionOutbox::for_test(std::sync::mpsc::sync_channel(256).0),
         });
         let mut direct = Vec::new();
@@ -907,6 +913,9 @@ mod tests {
             current_poison: 0,
             last_access: 0,
             pearl_count: 0,
+            flags: Vec::new(),
+            current_quests: Vec::new(),
+            completed_quests: Vec::new(),
         };
         state.accounts.insert("a".into(), crate::state::Account {
             password_hash: 0, characters: vec![mk(1, "甲", attack_mode::ALL, false)],
@@ -926,7 +935,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
             tx: crate::state::SessionOutbox::for_test(tx1),
         });
         state.sessions.insert(20, crate::state::Session {
@@ -937,7 +946,7 @@ mod tests {
             world_map_setup_sent: false, next_teleport_at: None, next_attack_at: None,
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
-            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
             tx: crate::state::SessionOutbox::for_test(tx2),
         });
         assert!(is_attack_target(&state, 10, 20), "All 模式可攻击野外玩家");

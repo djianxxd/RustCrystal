@@ -582,6 +582,91 @@ pub fn chat_command(
     message: &str,
 ) -> bool {
     let command = message.trim();
+    // C# `PlayerObject.Chat` 的 `@LOGIN` + GMPassword 聊天认证（密码留空时禁用）。
+    if command.eq_ignore_ascii_case("@login") {
+        let mut guard = state.lock().unwrap();
+        let Some(session) = guard.sessions.get_mut(&session_id) else { return true };
+        if session.stage != Stage::Game { return true; }
+        session.gm_login = true;
+        let text = guard.text("EnterGmPassword");
+        system(&guard, session_id, &text);
+        return true;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        let waiting = guard.sessions.get(&session_id)
+            .map(|s| s.gm_login).unwrap_or(false);
+        if waiting {
+            let password = guard.gm_password.clone();
+            let ok = !password.is_empty() && command == password;
+            if let Some(session) = guard.sessions.get_mut(&session_id) {
+                session.gm_login = false;
+                if ok { session.is_gm = true; }
+            }
+            let text = if ok {
+                guard.text("YouHaveBeenMadeGM")
+            } else {
+                guard.text("LoginPasswordInvalid")
+            };
+            system(&guard, session_id, &text);
+            let name = session_name(&guard, session_id).unwrap_or_default();
+            if ok {
+                push_log(logs, format!("[GM] {name} 通过 GM 密码认证"));
+            } else {
+                push_log(logs, guard.text("AttemptedGmLogin").replace("{0}", &name));
+            }
+            return true;
+        }
+    }
+    // C# `PlayerObject.Chat` 的 GM 命令 `@SETQUEST <questID> <questState> [playerName]`。
+    // questState 0=取消完成 / 1=标记完成；原版仅 GM（或 TestServer）可用。
+    if command.split_whitespace().next()
+        .map(|w| w.eq_ignore_ascii_case("@setquest")).unwrap_or(false)
+    {
+        let parts: Vec<&str> = command.split_whitespace().collect();
+        if parts.len() < 3 { return true; }
+        let Ok(quest_id) = parts[1].parse::<i32>() else { return true };
+        let Ok(quest_state) = parts[2].parse::<i32>() else { return true };
+        let mut guard = state.lock().unwrap();
+        let is_gm = guard.sessions.get(&session_id)
+            .map(|s| s.stage == Stage::Game && s.is_gm).unwrap_or(false);
+        if !is_gm || quest_id < 1 { return true; }
+        let target = if parts.len() > 3 {
+            session_by_name(&guard, parts[3])
+        } else {
+            Some(session_id)
+        };
+        let Some(target) = target else {
+            let name = parts[3];
+            let raw = guard.text("PlayerIsNotOnline");
+            let text = if raw == "PlayerIsNotOnline" {
+                format!("玩家 {name} 不在线。")
+            } else {
+                raw.replace("{0}", name)
+            };
+            system(&guard, session_id, text);
+            return true;
+        };
+        let updated = {
+            let (account, index) = guard.sessions.get(&target)
+                .map(|s| (s.account.clone(), s.char_index))
+                .unwrap_or((None, None));
+            let target_name = account.as_ref().and_then(|a| guard.accounts.get(a))
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+                .map(|c| c.name.clone());
+            let ok = account.as_ref().and_then(|a| guard.accounts.get_mut(a))
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                .map(|c| c.set_quest_state(quest_id, quest_state))
+                .unwrap_or(false);
+            target_name.map(|name| (name, ok))
+        };
+        if let Some((target_name, true)) = updated {
+            guard.save();
+            push_log(logs, format!("[GM] {} 设置 {} 的任务 {quest_id} 状态为 {quest_state}",
+                session_name(&guard, session_id).unwrap_or_default(), target_name));
+        }
+        return true;
+    }
     if command.eq_ignore_ascii_case("@allowtrade") {
         let mut guard = state.lock().unwrap();
         let Some(allow) = guard.sessions.get(&session_id).map(|s| !s.allow_trade) else {

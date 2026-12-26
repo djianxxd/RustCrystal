@@ -84,6 +84,8 @@ pub struct MapInfoEntry {
     pub no_fight: bool,
     /// C# `MapInfo.NoDropPlayer`：玩家死亡不掉落物品。
     pub no_drop_player: bool,
+    /// C# `MapInfo.NoDropMonster`：怪物死亡/清怪不掉落物品。
+    pub no_drop_monster: bool,
     /// C# `MapInfo.NoPets`：禁止召唤宠物/宠物冻结。
     pub no_pets: bool,
     /// C# `MapInfo.NoReincarnation`：禁止施放复生。
@@ -304,6 +306,7 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 no_pets: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOPETS")),
                 no_reincarnation: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOREINCARNATION")),
                 no_drop_player: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPPLAYER")),
+                no_drop_monster: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPMONSTER")),
                 spawns: Vec::new(),
             };
             if let Some(point) = param(rest, "STARTZONE").and_then(|v| parse_point_pair(&v)) {
@@ -2088,6 +2091,93 @@ pub mod stat {
     pub const ENERGY_SHIELD_HP_GAIN: u8 = 126;
 }
 
+pub const CONQUEST_GUARD: u8 = 0;
+pub const CONQUEST_GATE: u8 = 1;
+pub const CONQUEST_WALL: u8 = 2;
+
+/// `Envir/ConquestInfoList.txt` 中的单座城设施（GUARD/GATE/WALL 细节行）。
+#[derive(Clone, Debug)]
+pub struct ConquestFacilityInfo {
+    pub kind: u8,
+    pub index: i32,
+    pub x: i32,
+    pub y: i32,
+    pub mob_index: i32,
+    pub name: String,
+    pub repair_cost: i32,
+}
+
+/// `Envir/ConquestInfoList.txt` 中的单座城配置（对应 C# `ConquestInfo`）。
+#[derive(Clone, Debug, Default)]
+pub struct ConquestInfo {
+    pub index: i32,
+    pub name: String,
+    pub map: i32,
+    pub palace: i32,
+    pub start_hour: i32,
+    pub war_length: i32,
+    pub facilities: Vec<ConquestFacilityInfo>,
+}
+
+/// 解析 C# 的 `Envir/ConquestInfoList.txt`（忽略 `//` 与 `;` 注释）。
+/// 头部行为 `[Conquest N] KEY(VALUE) ...`，细节行为 `GUARD|GATE|WALL(编号|X|Y|怪物|名字|修理费)`。
+pub fn parse_conquest_info_list(path: &Path) -> Result<Vec<ConquestInfo>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with("//") || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.find(']').map(|end| &s[..end])) {
+            let mut parts = rest.split_whitespace();
+            if !parts.next().map(|w| w.eq_ignore_ascii_case("Conquest")).unwrap_or(false) {
+                continue;
+            }
+            let Some(index) = parts.next().and_then(|v| v.parse::<i32>().ok()) else { continue };
+            let mut info = ConquestInfo { index, ..Default::default() };
+            let attrs = line[line.find(']').map(|e| e + 1).unwrap_or(line.len())..].trim();
+            for token in attrs.split_whitespace() {
+                let Some((key, val)) = token.split_once('(')
+                    .and_then(|(k, v)| v.strip_suffix(')').map(|v| (k, v))) else { continue };
+                match key.to_ascii_uppercase().as_str() {
+                    "NAME" => info.name = val.to_string(),
+                    "MAP" => info.map = val.parse().unwrap_or(0),
+                    "PALACE" => info.palace = val.parse().unwrap_or(0),
+                    "STARTHOUR" => info.start_hour = val.parse().unwrap_or(0),
+                    "WARLENGTH" => info.war_length = val.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            out.push(info);
+            continue;
+        }
+        let Some((tag, body)) = line.split_once('(') else { continue };
+        let Some(body) = body.strip_suffix(')') else { continue };
+        let kind = match tag.to_ascii_uppercase().as_str() {
+            "GUARD" => CONQUEST_GUARD,
+            "GATE" => CONQUEST_GATE,
+            "WALL" => CONQUEST_WALL,
+            _ => continue,
+        };
+        let fields: Vec<&str> = body.split('|').collect();
+        if fields.len() < 6 { continue; }
+        if let Some(info) = out.last_mut() {
+            info.facilities.push(ConquestFacilityInfo {
+                kind,
+                index: fields[0].parse().unwrap_or(0),
+                x: fields[1].parse().unwrap_or(0),
+                y: fields[2].parse().unwrap_or(0),
+                mob_index: fields[3].parse().unwrap_or(0),
+                name: fields[4].to_string(),
+                repair_cost: fields[5].parse().unwrap_or(0),
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2450,5 +2540,28 @@ mod tests {
         assert_eq!(stat::CRITICAL_DAMAGE, 36);
         assert_eq!(stat::HP_RATE_PERCENT, 46);
         assert_eq!(stat::ENERGY_SHIELD_HP_GAIN, 126);
+    }
+
+    #[test]
+    fn conquest_info_list_matches_real_sabuk_config() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let conquests = parse_conquest_info_list(
+            &root.join("Envir").join("ConquestInfoList.txt")
+        ).unwrap();
+        assert_eq!(conquests.len(), 1);
+        let sabuk = &conquests[0];
+        assert_eq!(sabuk.index, 1);
+        assert_eq!(sabuk.name, "沙巴克");
+        assert_eq!((sabuk.map, sabuk.palace, sabuk.start_hour, sabuk.war_length),
+                   (172, 245, 18, 30));
+        assert_eq!(sabuk.facilities.len(), 16);
+        assert_eq!(sabuk.facilities.iter().filter(|f| f.kind == CONQUEST_GUARD).count(), 12);
+        assert_eq!(sabuk.facilities.iter().filter(|f| f.kind == CONQUEST_GATE).count(), 1);
+        assert_eq!(sabuk.facilities.iter().filter(|f| f.kind == CONQUEST_WALL).count(), 3);
+        let gate = sabuk.facilities.iter().find(|f| f.kind == CONQUEST_GATE).unwrap();
+        assert_eq!((gate.index, gate.mob_index, gate.repair_cost), (1, 568, 1000));
+        assert_eq!(sabuk.facilities.iter()
+            .find(|f| f.kind == CONQUEST_WALL && f.index == 1).unwrap().name, "南墙壁");
     }
 }

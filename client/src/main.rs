@@ -26,6 +26,8 @@ use sdl3::pixels::Color;
 use sdl3::rect::Rect;
 use sdl3::render::Canvas;
 use sdl3::video::Window;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -114,6 +116,8 @@ const CORPSE_EXTRA_MS: u64 = 1500;
 
 /// 交易栏格子数（C# `TradeDialog.Grid` / `User.Trade` 均为 10 格）。
 const TRADE_SLOTS: usize = 10;
+/// 背包定长槽位（快捷栏 0..6 + 背包 6..86，空格占位不压缩下标）。
+const BAG_SLOTS: usize = 86;
 
 // C# `PlayerObject` 的 `MirAction.Spell` 帧表（`FrameSet.Player` 296 起 6 帧 × 100ms），
 // 施法特效时长 `Frame.Count * FrameInterval` 即 600ms。
@@ -571,6 +575,10 @@ struct AmountBoxState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AmountAction {
     BuyItem { item_index: u64, panel_type: u8 },
+    /// Shift+左键拆分堆叠（`C.SplitItem`；原版 `MirItemCell` SplitAmount）。
+    SplitItem { grid: u8, unique_id: u64, max: u32 },
+    /// 选中堆叠物品后点击地图丢弃（`C.DropItem`；原版 `GameScene` DropAmount）。
+    DropItem { unique_id: u64, max: u32 },
 }
 
 impl AmountBoxState {
@@ -713,6 +721,8 @@ pub(crate) enum ConfirmAction {
     CollectParcel(u64),
     /// 收到交易邀请（`S.TradeRequest`）：Yes 回 `C.TradeReply{AcceptInvite=true}`。
     TradeInvite,
+    /// 选中单件物品后点击地图丢弃确认（`C.DropItem`；原版 `DropConfirmBox`）。
+    DropSingle { unique_id: u64 },
     /// 删除角色第一步确认（携带角色索引和名字，Yes 后继续输入角色名）。
     DeleteCharacter { index: i32, name: String },
     /// 单按钮 OK 的提示消息框（原版 MirMessageBox.Show，默认 MirMessageBoxButtons.OK）。
@@ -914,6 +924,11 @@ struct App {
     /// 0 怪物 / 1 物品 / 2 刷怪点。
     game_data_tab: u8,
     game_data_page: usize,
+    /// Shift 修饰键状态（原版 `CMain.Shift`：Shift+左键拆分堆叠）。
+    shift_down: bool,
+    /// 测试用出站包观测队列（生产构建不记录，避免额外拷贝）。
+    #[cfg(test)]
+    test_sent: RefCell<Vec<ClientMessage>>,
 }
 
 impl App {
@@ -985,10 +1000,15 @@ impl App {
             mail_cost: 0, mail_compose_to: String::new(),
             mail_compose_text: String::new(), show_mail_compose: false, mail_read: None,
             show_game_data: false, game_data_tab: 0, game_data_page: 0,
+            shift_down: false,
+            #[cfg(test)]
+            test_sent: RefCell::new(Vec::new()),
         }
     }
 
     fn send(&self, message: ClientMessage) {
+        #[cfg(test)]
+        self.test_sent.borrow_mut().push(message.clone());
         if let Some(net) = &self.net { net.send(message); }
     }
 
@@ -1132,6 +1152,99 @@ impl App {
         let pos = self.game.inventory.iter().position(|v| v.unique_id == unique_id)?;
         let item = std::mem::take(&mut self.game.inventory[pos]);
         Some(item)
+    }
+
+    /// 保持 86 槽定长数组：空格用 `UserItemView::default()` 占位（与服务端/C# 一致）。
+    fn ensure_inventory_slots(&mut self) {
+        self.game.inventory.resize_with(BAG_SLOTS, UserItemView::default);
+        if self.game.inventory.len() > BAG_SLOTS {
+            self.game.inventory.truncate(BAG_SLOTS);
+        }
+    }
+
+    /// `S.SplitItem` 新堆叠落格顺序（C# `GameScene.SplitItem` / 服务端 `place_split_item`）。
+    fn place_split_stack(&mut self, item: UserItemView) {
+        if item.unique_id == 0 { return; }
+        self.ensure_inventory_slots();
+        let info = self.game.item_data.get(&item.item_index).cloned();
+        let kind = info.as_ref().map(|i| i.kind).unwrap_or(0);
+        let effect = info.as_ref().map(|i| i.effect).unwrap_or(0);
+        let is_potion = kind == 13 || kind == 17 || (kind == 21 && effect == 1);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if is_potion {
+            ranges.push((0, 4));
+        } else if kind == 8 {
+            ranges.push((4, 6));
+        }
+        ranges.push((6, BAG_SLOTS));
+        ranges.push((0, BAG_SLOTS));
+        for (start, end) in ranges {
+            for i in start..end {
+                if self.game.inventory[i].unique_id == 0 {
+                    self.game.inventory[i] = item.clone();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `S.MergeItem` 客户端镜像（C# `GameScene.MergeItem`）：按堆叠上限把源并入目标。
+    fn apply_merge_item(&mut self, grid_from: u8, grid_to: u8, id_from: u64, id_to: u64) {
+        let inv = protocol::ids::grid_type::INVENTORY;
+        let trade = protocol::ids::grid_type::TRADE;
+        if (grid_from != inv && grid_from != trade) || (grid_to != inv && grid_to != trade) {
+            return;
+        }
+        self.ensure_inventory_slots();
+        let from_pos = if grid_from == inv {
+            self.game.inventory.iter().position(|v| v.unique_id == id_from)
+        } else {
+            self.game.trade_items.iter().position(|v| v.as_ref().map(|i| i.unique_id) == Some(id_from))
+        };
+        let to_pos = if grid_to == inv {
+            self.game.inventory.iter().position(|v| v.unique_id == id_to)
+        } else {
+            self.game.trade_items.iter().position(|v| v.as_ref().map(|i| i.unique_id) == Some(id_to))
+        };
+        let (Some(from_pos), Some(to_pos)) = (from_pos, to_pos) else { return };
+        if grid_from == grid_to && from_pos == to_pos { return; }
+        let from_item = if grid_from == inv {
+            self.game.inventory[from_pos].clone()
+        } else {
+            self.game.trade_items[from_pos].clone().unwrap_or_default()
+        };
+        let to_item = if grid_to == inv {
+            self.game.inventory[to_pos].clone()
+        } else {
+            self.game.trade_items[to_pos].clone().unwrap_or_default()
+        };
+        let stack_size = self.game.item_data.get(&to_item.item_index)
+            .map(|i| i.stack_size.max(1)).unwrap_or(1);
+        if stack_size <= 1 || to_item.count >= stack_size || from_item.unique_id == 0 || to_item.unique_id == 0 {
+            return;
+        }
+        let space = stack_size - to_item.count;
+        let (remain_from, new_to) = if from_item.count <= space {
+            (None, to_item.count + from_item.count)
+        } else {
+            (Some(from_item.count - space), stack_size)
+        };
+        let next_from = remain_from.map(|count| {
+            let mut item = from_item.clone();
+            item.count = count;
+            item
+        });
+        if grid_from == inv {
+            self.game.inventory[from_pos] = next_from.unwrap_or_default();
+        } else {
+            self.game.trade_items[from_pos] = next_from;
+        }
+        if grid_to == inv {
+            self.game.inventory[to_pos].count = new_to;
+        } else if let Some(slot) = self.game.trade_items[to_pos].as_mut() {
+            slot.count = new_to;
+        }
+        self.game.selected_item = None;
     }
 
     fn npc_sub_goods_open(&self) -> bool {
@@ -1917,6 +2030,73 @@ impl App {
                     }
                 }
             }
+            ServerMessage::MoveItem { grid, from, to, success } => {
+                self.game.selected_item = None;
+                if success {
+                    let (from, to) = (from as usize, to as usize);
+                    if grid == protocol::ids::grid_type::INVENTORY {
+                        self.ensure_inventory_slots();
+                        if from < BAG_SLOTS && to < BAG_SLOTS {
+                            self.game.inventory.swap(from, to);
+                        }
+                    } else if grid == protocol::ids::grid_type::TRADE {
+                        if self.game.trade_items.len() < TRADE_SLOTS {
+                            self.game.trade_items.resize(TRADE_SLOTS, None);
+                        }
+                        if from < TRADE_SLOTS && to < TRADE_SLOTS {
+                            self.game.trade_items.swap(from, to);
+                        }
+                    }
+                }
+            }
+            ServerMessage::MergeItem { grid_from, grid_to, id_from, id_to, success } => {
+                if success {
+                    self.apply_merge_item(grid_from, grid_to, id_from, id_to);
+                } else {
+                    self.game.selected_item = None;
+                }
+            }
+            ServerMessage::SplitItem1 { grid, unique_id, count, success } => {
+                if success && grid == protocol::ids::grid_type::INVENTORY {
+                    if let Some(slot) = self.game.inventory.iter_mut()
+                        .find(|v| v.unique_id == unique_id)
+                    {
+                        if slot.count > count {
+                            slot.count -= count;
+                        } else {
+                            *slot = UserItemView::default();
+                        }
+                    }
+                }
+                self.game.selected_item = None;
+            }
+            ServerMessage::SplitItem { item, grid } => {
+                if grid == protocol::ids::grid_type::INVENTORY {
+                    if let Some(item) = item {
+                        self.place_split_stack(item);
+                    }
+                }
+                self.game.selected_item = None;
+            }
+            ServerMessage::InventoryRefresh { items } => {
+                self.game.inventory = items.into_iter()
+                    .map(|v| v.unwrap_or_default())
+                    .collect();
+                self.ensure_inventory_slots();
+                if let Some(uid) = self.game.selected_item {
+                    if !self.game.inventory.iter().any(|v| v.unique_id == uid) {
+                        self.game.selected_item = None;
+                    }
+                }
+            }
+            ServerMessage::UseItem { unique_id, success, .. } => {
+                if success {
+                    self.play_sound(10118); // ClickItem
+                    if self.game.selected_item == Some(unique_id) {
+                        self.game.selected_item = None;
+                    }
+                }
+            }
             ServerMessage::RefreshItem { .. } => {}
             ServerMessage::NewMagic(magic) => {
                 if !self.game.magics.iter().any(|m| m.spell == magic.spell) {
@@ -2332,6 +2512,22 @@ impl App {
                     panel_type,
                 });
             }
+            AmountAction::SplitItem { grid, unique_id, max } => {
+                // 原版 MirAmountBox：拆分数量必须 >=1 且 < 原数量。
+                if amount >= 1 && amount < max {
+                    self.send(ClientMessage::SplitItem {
+                        grid, unique_id, count: amount.min(u16::MAX as u32) as u16,
+                    });
+                }
+            }
+            AmountAction::DropItem { unique_id, max } => {
+                if amount >= 1 {
+                    self.send(ClientMessage::DropItem {
+                        unique_id, count: amount.min(max).min(u16::MAX as u32) as u16,
+                    });
+                    self.game.selected_item = None;
+                }
+            }
         }
     }
 
@@ -2435,6 +2631,12 @@ impl App {
             }
             ConfirmAction::TradeInvite => {
                 self.send(ClientMessage::TradeReply { accept: yes });
+            }
+            ConfirmAction::DropSingle { unique_id } => {
+                if yes {
+                    self.send(ClientMessage::DropItem { unique_id, count: 1 });
+                    self.game.selected_item = None;
+                }
             }
             ConfirmAction::DeleteCharacter { index, name } => {
                 if yes {
@@ -6111,6 +6313,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for event in event_pump.poll_iter() {
             match event {
                 Event::Quit { .. } => break 'running,
+                Event::KeyDown { keycode: Some(Keycode::LShift | Keycode::RShift), .. } => {
+                    app.shift_down = true;
+                }
+                Event::KeyUp { keycode: Some(Keycode::LShift | Keycode::RShift), .. } => {
+                    app.shift_down = false;
+                }
                 Event::KeyDown { keycode: Some(Keycode::Escape), .. } => {
                     if app.escape_pressed() { break 'running; }
                 }
@@ -7797,5 +8005,159 @@ mod tests {
         assert!(!app.escape_pressed());
         assert!(!app.game.storage_open);
         assert_eq!(app.game.storage_selected, None);
+    }
+
+    #[test]
+    fn client_inventory_cell_actions_and_acks_mirror_server_slots() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.show_bag = true;
+        app.game.inventory = vec![UserItemView::default(); BAG_SLOTS];
+        app.game.item_data.insert(101, ItemDataView {
+            id: 101, name: "金创药".into(), kind: 13, stack_size: 10,
+            ..Default::default()
+        });
+        let item = |uid: u64, idx: i32, count: u16, name: &str| UserItemView {
+            unique_id: uid, item_index: idx, name: name.into(), count,
+            image: 1, ..Default::default()
+        };
+        app.game.inventory[6] = item(101, 221, 1, "木剑");
+        app.game.inventory[7] = item(102, 222, 1, "布衣");
+        app.game.inventory[8] = item(103, 101, 8, "金创药");
+        app.game.inventory[9] = item(104, 101, 3, "金创药");
+        let (bx, by) = app.inventory_origin();
+        let click = |app: &mut App, slot: usize, button: u8, shift: bool| {
+            let (cx, cy) = crate::ui::inventory_cell_pos((slot % 8) as i32, (slot / 8) as i32);
+            app.shift_down = shift;
+            app.game_click_btn((bx + cx + 5) as f32, (by + cy + 5) as f32, button, false);
+        };
+
+        // 1) 左键选中源格再点目标格 → C.MoveItem；回包交换两格（含空格占位）。
+        app.test_sent.borrow_mut().clear();
+        // 第一页第 i 格对应背包槽 6+i（0..6 为快捷栏）。
+        click(&mut app, 0, 0, false);
+        assert_eq!(app.game.selected_item, Some(101));
+        click(&mut app, 1, 0, false);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::MoveItem { grid: 1, from: 6, to: 7 })));
+        app.handle_event(Ok(ServerMessage::MoveItem { grid: 1, from: 6, to: 7, success: true }));
+        assert_eq!(app.game.inventory[6].unique_id, 102);
+        assert_eq!(app.game.inventory[7].unique_id, 101);
+
+        // 2) Shift+左键堆叠 → MirAmountBox 拆分数量 → C.SplitItem / S.SplitItem1 + S.SplitItem。
+        app.test_sent.borrow_mut().clear();
+        click(&mut app, 2, 0, true);
+        assert!(matches!(app.amount_box.as_ref().map(|b| &b.action),
+            Some(AmountAction::SplitItem { grid: 1, unique_id: 103, max: 8 })
+        ), "拆分最大数量应为原数量-1");
+        assert_eq!(app.amount_box.as_ref().map(|b| b.max), Some(7));
+        app.amount_box.as_mut().unwrap().value = "5".into();
+        app.confirm_amount_box();
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::SplitItem { grid: 1, unique_id: 103, count: 5 })));
+        app.handle_event(Ok(ServerMessage::SplitItem1 { grid: 1, unique_id: 103, count: 5, success: true }));
+        assert_eq!(app.game.inventory[8].count, 3);
+        app.handle_event(Ok(ServerMessage::SplitItem {
+            item: Some(item(105, 101, 5, "金创药")), grid: 1,
+        }));
+        assert_eq!(app.game.inventory[0].unique_id, 105, "药品拆分应优先落入快捷栏首个空格");
+        assert_eq!(app.game.inventory[0].count, 5);
+
+        // 3) 同模板未满堆叠 → C.MergeItem；回包按上限把源并入目标。
+        app.test_sent.borrow_mut().clear();
+        click(&mut app, 2, 0, false);
+        click(&mut app, 3, 0, false);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::MergeItem { grid_from: 1, grid_to: 1, id_from: 103, id_to: 104 })));
+        app.handle_event(Ok(ServerMessage::MergeItem {
+            grid_from: 1, grid_to: 1, id_from: 103, id_to: 104, success: true,
+        }));
+        assert_eq!(app.game.inventory[8].unique_id, 0);
+        assert_eq!(app.game.inventory[9].count, 6);
+
+        // 4) 整理按钮 → C.SortInventory + C.RefreshInventory；S.InventoryRefresh 全量镜像 86 槽。
+        app.test_sent.borrow_mut().clear();
+        app.game_click_btn((bx + 241 + 5) as f32, (by + 6 + 5) as f32, 0, false);
+        {
+            let sent = app.test_sent.borrow();
+            assert!(sent.iter().any(|m| matches!(m, ClientMessage::SortInventory)));
+            assert!(sent.iter().any(|m| matches!(m, ClientMessage::RefreshInventory)));
+        }
+        let refreshed: Vec<Option<UserItemView>> = (0..BAG_SLOTS)
+            .map(|i| (i == 6).then(|| item(999, 221, 1, "木剑"))).collect();
+        app.handle_event(Ok(ServerMessage::InventoryRefresh { items: refreshed }));
+        assert_eq!(app.game.inventory.len(), BAG_SLOTS);
+        assert_eq!(app.game.inventory[6].unique_id, 999);
+
+        // 5) 选中单件物品后点地图 → DropConfirmBox → C.DropItem(count=1)。
+        click(&mut app, 0, 0, false);
+        assert_eq!(app.game.selected_item, Some(999));
+        app.game_click_btn(400.0, 300.0, 0, false);
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::DropSingle { unique_id: 999 })));
+        app.test_sent.borrow_mut().clear();
+        app.confirm_message_box(true);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::DropItem { unique_id: 999, count: 1 })));
+        assert_eq!(app.game.selected_item, None);
+
+        // 6) S.UseItem 成功回包清理选中态（数量扣减由 S.DeleteItem 负责，不重复扣）。
+        app.game.selected_item = Some(999);
+        app.handle_event(Ok(ServerMessage::UseItem { unique_id: 999, success: true, grid: 1 }));
+        assert_eq!(app.game.selected_item, None);
+    }
+
+    #[test]
+    fn client_trade_cell_actions_and_acks_mirror_trade_slots() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.begin_trade("对手".into());
+        app.game.item_data.insert(101, ItemDataView {
+            id: 101, name: "金创药".into(), kind: 13, stack_size: 10,
+            ..Default::default()
+        });
+        app.game.trade_items = vec![None; TRADE_SLOTS];
+        app.game.trade_items[0] = Some(UserItemView {
+            unique_id: 201, item_index: 222, name: "布衣".into(), count: 1,
+            ..Default::default()
+        });
+        app.game.trade_items[1] = Some(UserItemView {
+            unique_id: 202, item_index: 221, name: "木剑".into(), count: 1,
+            ..Default::default()
+        });
+        let (dx, dy) = crate::ui::trade_origin();
+        let click_slot = |app: &mut App, slot: usize| {
+            let (cx, cy) = crate::ui::trade_cell_pos(slot);
+            app.game_click_btn((dx + cx + 5) as f32, (dy + cy + 5) as f32, 0, false);
+        };
+
+        // 交易栏内左键换位。
+        app.test_sent.borrow_mut().clear();
+        click_slot(&mut app, 0);
+        assert_eq!(app.game.selected_item, Some(201));
+        click_slot(&mut app, 1);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::MoveItem { grid: 3, from: 0, to: 1 })));
+        app.handle_event(Ok(ServerMessage::MoveItem { grid: 3, from: 0, to: 1, success: true }));
+        assert_eq!(app.game.trade_item(0).map(|i| i.unique_id), Some(202));
+        assert_eq!(app.game.trade_item(1).map(|i| i.unique_id), Some(201));
+
+        // 交易栏内堆叠合并。
+        app.game.trade_items[0] = Some(UserItemView {
+            unique_id: 203, item_index: 101, count: 4, ..Default::default()
+        });
+        app.game.trade_items[2] = Some(UserItemView {
+            unique_id: 204, item_index: 101, count: 3, ..Default::default()
+        });
+        app.test_sent.borrow_mut().clear();
+        click_slot(&mut app, 0);
+        click_slot(&mut app, 2);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::MergeItem { grid_from: 3, grid_to: 3, id_from: 203, id_to: 204 })));
+        app.handle_event(Ok(ServerMessage::MergeItem {
+            grid_from: 3, grid_to: 3, id_from: 203, id_to: 204, success: true,
+        }));
+        assert!(app.game.trade_item(0).is_none());
+        assert_eq!(app.game.trade_item(2).map(|i| i.count), Some(7));
     }
 }

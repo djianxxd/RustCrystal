@@ -3981,3 +3981,1124 @@
             .storage[12].as_ref().map(|it| it.unique_id), Some(777));
         let _ = std::fs::remove_file(&accounts);
     }
+
+    #[test]
+    fn npc_flag_check_and_set_use_real_script_and_persist() {
+        use rustcrystal_common::scripts;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-flags-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 把真实脚本「比奇省/半兽人洞穴/神秘的石头.txt」原封不动挂到起始地图 NPC 5，
+            // 验证 CHECK [536]/[535] 与 SET [536] 的真实分支流转。
+            let script_name = guard.entities.scripts.keys()
+                .find(|name| name.contains("比奇省/半兽人洞穴/神秘的石头"))
+                .cloned()
+                .expect("真实脚本库应包含比奇省半兽人洞穴的神秘的石头.txt");
+            assert!(scripts::lookup(&guard.entities.scripts, &script_name).is_some());
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script_name;
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "flaguser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "标志测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+
+        let npc_id = {
+            let guard = state.lock().unwrap();
+            guard.world.npcs.iter().find(|(_, npc)| npc.info_id == 5)
+                .map(|(id, _)| *id).expect("起始地图应有 NPC")
+        };
+
+        // 1) 标志为空：@MAIN 的 CHECK [536] 1 失败 → GOTO @MAIN-1 → CHECK [535] 1 失败 → #ELSESAY。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@MAIN".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("这块石头散发出一股神秘的气息")),
+                "未满足前置标志时应走 #ELSESAY：{response:?}");
+
+        // 2) 模拟前序任务已完成（535=1），再次进入真实脚本：@MAIN-1 应执行 SET [536] 1。
+        {
+            let mut guard = state.lock().unwrap();
+            let character = guard.accounts.get_mut("flaguser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            assert!(character.set_flag(535, true));
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@MAIN".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            let character = guard.accounts.get("flaguser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert_eq!(character.flags, vec![535, 536], "真实脚本 SET [536] 1 应写入标志位");
+        }
+
+        // 3) CHECK [536] 1 通过：@MAIN 显示远古地牢入口链接。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@MAIN".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("神秘的石头与远古符号")),
+                "SET 后 CHECK [536] 1 应通过：{response:?}");
+        assert!(response.iter().any(|l| l.contains("@omacavea")),
+                "通过分支应给出远古地牢按钮：{response:?}");
+
+        // 4) 重启后标志位随账号存档持久化。
+        runtime.stop();
+        let reloaded = RuntimeState::new(&root, accounts.clone(), true);
+        assert_eq!(reloaded.accounts.get("flaguser").unwrap().characters[0].flags, vec![535, 536]);
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_pet_commands_use_real_script_and_monster_table() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-pet-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 真实脚本「行会领地/庄园0/GTPetNPC.txt」：PETCOUNT / CHECKPET / PETLEVEL /
+            // GIVEPET / CLEARPETS / REMOVEPET 均有真实使用。
+            let script_name = guard.entities.scripts.keys()
+                .find(|name| name.contains("行会领地/庄园0/gtpetnpc"))
+                .cloned()
+                .expect("真实脚本库应包含 GTPetNPC.txt");
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script_name;
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "petuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "宠物测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let session_id = state.lock().unwrap().sessions.values()
+            .find(|s| s.account.as_deref() == Some("petuser"))
+            .map(|s| s.id).expect("应有 petuser 会话");
+        {
+            let mut guard = state.lock().unwrap();
+            let character = guard.accounts.get_mut("petuser").unwrap()
+                .characters.iter_mut().find(|c| c.index == index).unwrap();
+            character.level = 30;
+            character.class_id = 1; // Wizard，@MAIN 的 CHECKCLASS Wizard 分支
+            character.gold = 500_000;
+        }
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+
+        // 1) @BuyP：PETCOUNT == 0 通过 → GOTO @BuyP1。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuyP".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("@pet1")),
+                "PETCOUNT == 0 应进入宠物列表页：{response:?}");
+
+        // 2) @pet1：TAKEGOLD 25000 + GIVEPET 红蛇1 5（真实怪物表，等级 0）。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@pet1".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            let pets: Vec<_> = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(session_id))
+                .collect();
+            assert_eq!(pets.len(), 5, "GIVEPET 红蛇1 5 应生成 5 只宠物");
+            assert!(pets.iter().all(|m| m.name == "红蛇1" && m.pet_level == 0));
+            let character = guard.accounts.get("petuser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert_eq!(character.gold, 475_000);
+        }
+
+        // 3) PETCOUNT == 0 失败；@Storepet1 的 PETLEVEL == 7 失败。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuyP".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("有宠物处于出战状态")),
+                "PETCOUNT == 0 不满足时应拒绝：{response:?}");
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Storepet1".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("尚未满足寄存宠物的条件")),
+                "0 级宠物不应通过 CHECKPET + PETLEVEL == 7：{response:?}");
+
+        // 4) 清掉 0 级宠物后走 @petsev1 生成 5 只 7 级红蛇1。
+        let old_ids: Vec<u32> = {
+            let guard = state.lock().unwrap();
+            guard.world.monsters.iter()
+                .filter(|(_, m)| m.is_pet && m.owner_session == Some(session_id))
+                .map(|(id, _)| *id).collect()
+        };
+        for id in old_ids {
+            crate::world::remove_monster(&mut state.lock().unwrap(), id);
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@petsev1".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            let pets: Vec<_> = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(session_id))
+                .collect();
+            assert_eq!(pets.len(), 5);
+            assert!(pets.iter().all(|m| m.name == "红蛇1" && m.pet_level == 7));
+        }
+
+        // 5) @Storepet1：CHECKPET + PETLEVEL == 7 + PETCOUNT == 5 全部通过 → CLEARPETS。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Storepet1".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(session_id))
+                .count(), 0, "CLEARPETS 应清除主人全部宠物");
+        }
+
+        // 6) 清除后 @BuyP 的 PETCOUNT == 0 再次通过，可重新购买宠物。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@BuyP".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("@pet1")),
+                "CLEARPETS 后应能再次进入宠物列表页：{response:?}");
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_mongen_checkmon_and_monclear_use_real_activity_script() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-mongen-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            // 真实脚本「比奇省/活动/开始.txt」：Param1 EM001 / Param2 13 / Param3 16 /
+            // MonGen 沃玛卫士 1，随后 CHECKMON >= 1 em001 判断本关是否清完。
+            let script_name = guard.entities.scripts.keys()
+                .find(|name| name.as_str() == "比奇省/活动/开始")
+                .cloned()
+                .expect("真实脚本库应包含活动/开始.txt");
+            let mut script = guard.entities.scripts.get(&script_name).unwrap().clone();
+            // 追加一页调用原版 MONCLEAR 语义（真实脚本中用于 EM001~003 关卡重置）。
+            let mut segment = rustcrystal_common::scripts::NpcSegment::default();
+            segment.acts.push(rustcrystal_common::scripts::ScriptAction::MonClear {
+                map: "EM001".into(), instance: 1, monster_name: String::new(),
+            });
+            script.pages.insert("@CLEARTEST".into(), rustcrystal_common::scripts::NpcPage {
+                key: "@CLEARTEST".into(),
+                segments: vec![segment],
+                ..Default::default()
+            });
+            Arc::make_mut(&mut guard.entities).scripts.insert(script_name.clone(), script);
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script_name;
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0" || m.file == "EM001").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "mongenuser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "刷怪测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+        let (home_count, em_before) = {
+            let guard = state.lock().unwrap();
+            (guard.world.monsters.len(),
+             guard.worlds.get("EM001").map(|w| w.monsters.len()).unwrap_or(0))
+        };
+
+        // 1) @start18：在 EM001 的 (13,16) 刷出 1 只「沃玛卫士」，并设置标志 517=0/518=1。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@start18".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        let spawned_id = {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.current_map, "0", "脚本刷完怪应切回玩家所在活动地图");
+            assert_eq!(guard.world.monsters.len(), home_count,
+                "跨图刷怪不应改变原图怪物数；响应 {response:?}，worlds {:?}", guard.worlds.keys().collect::<Vec<_>>());
+            let em = guard.worlds.get("EM001").unwrap_or_else(|| panic!(
+                "EM001 世界应被创建并持久化；响应 {response:?}，worlds {:?}",
+                guard.worlds.keys().collect::<Vec<_>>()
+            ));
+            assert_eq!(em.monsters.len(), em_before + 1, "EM001 应恰好新增 1 只脚本怪");
+            let spawned: Vec<_> = em.monsters.values()
+                .filter(|m| m.name == "沃玛卫士").collect();
+            assert_eq!(spawned.len(), 1, "MonGen 沃玛卫士 1 应生成同名怪");
+            assert!(spawned[0].spawn_slot.is_none(), "脚本刷怪不归属 RESPAWN 刷怪点");
+            assert!((spawned[0].x - 13).abs() <= 2 && (spawned[0].y - 16).abs() <= 2,
+                    "刷怪点应落在 Param2/Param3 附近：( {}, {} )", spawned[0].x, spawned[0].y);
+            assert!(guard.world.next_object_id > spawned[0].object_id,
+                    "全局 object_id 应单调同步，避免跨图 ID 冲突");
+            let character = guard.accounts.get("mongenuser").unwrap()
+                .characters.iter().find(|c| c.index == index).unwrap();
+            assert!(character.flags.contains(&518) && !character.flags.contains(&517));
+            spawned[0].object_id
+        };
+
+        // 2) @check18：CHECKMON >= 1 em001 为真 → 提示尚未消灭怪物。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@check18".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你还未消灭所有怪物")),
+                "EM001 有怪时 CHECKMON >= 1 应成立：{response:?}");
+
+        // 3) MONCLEAR EM001：清空目标图怪物后再 CHECKMON 应失败。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@CLEARTEST".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.worlds.get("EM001").unwrap().monsters.contains_key(&spawned_id),
+                    "MONCLEAR 应移除脚本刷出的怪");
+            assert_eq!(guard.current_map, "0");
+        }
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@check18".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你已经通过了此关")),
+                "MONCLEAR 后 CHECKMON >= 1 em001 应失败：{response:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.worlds.get("EM001").unwrap().ground_items.is_empty(),
+                    "EM001 带 NODROPMONSTER，MONCLEAR 不应产生地面掉落");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_mongen_cross_map_uses_target_grid_and_survives_map_entry() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-mongen-cross-grid.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            let script_name = guard.entities.scripts.keys()
+                .find(|name| name.as_str() == "比奇省/活动/开始")
+                .cloned()
+                .expect("真实脚本库应包含活动/开始.txt");
+            let mut script = guard.entities.scripts.get(&script_name).unwrap().clone();
+            use rustcrystal_common::scripts::{CompareOp, NpcPage, NpcSegment, ScriptAction, ScriptCheck};
+            // 跨图换到 EM001，验证脚本刷出的怪在玩家进图后保留并可见。
+            let mut move_seg = NpcSegment::default();
+            move_seg.acts.push(ScriptAction::Move { map: "EM001".into(), x: 13, y: 16 });
+            script.pages.insert("@GOTOEM".into(), NpcPage {
+                key: "@GOTOEM".into(), segments: vec![move_seg], ..Default::default()
+            });
+            // 已定义但尚未构建的目标地图（EM002）MonsterCount 应为 0；未知地图应失败。
+            let mut empty_seg = NpcSegment::default();
+            empty_seg.checks.push(ScriptCheck::MonCount {
+                op: CompareOp::Equal, value: 0, map: "EM002".into(), instance: 1,
+            });
+            empty_seg.say.push("EM002为空".into());
+            script.pages.insert("@CHECKEMPTY2".into(), NpcPage {
+                key: "@CHECKEMPTY2".into(), segments: vec![empty_seg], ..Default::default()
+            });
+            let mut unknown_seg = NpcSegment::default();
+            unknown_seg.checks.push(ScriptCheck::MonCount {
+                op: CompareOp::Equal, value: 0, map: "NO_SUCH_MAP".into(), instance: 1,
+            });
+            unknown_seg.say.push("未知地图为空".into());
+            script.pages.insert("@CHECKUNKNOWN".into(), NpcPage {
+                key: "@CHECKUNKNOWN".into(), segments: vec![unknown_seg], ..Default::default()
+            });
+            Arc::make_mut(&mut guard.entities).scripts.insert(script_name.clone(), script);
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script_name;
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter()
+            .filter(|m| m.file == "0" || m.file == "EM001" || m.file == "EM002")
+            .collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "mongengriduser".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "跨图刷怪".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.worlds.contains_key("EM001"), "初次跨图刷怪前 EM001 尚未构建");
+            assert!(!guard.grids.contains_key("EM001"), "初次跨图刷怪前 EM001 网格尚未加载");
+        }
+
+        // 1) 首次从比奇省向 EM001 刷怪：必须用 EM001 自己的 MapGrid 初始化并落点，
+        //    且 ObjectMonster 包只定向广播给 EM001 玩家（此时玩家仍在 0 图）。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@start18".into() });
+        let mut seen_monsters = Vec::new();
+        let response = loop {
+            let message = peer.recv();
+            if let ServerMessage::ObjectMonster(view) = &message {
+                seen_monsters.push(view.object_id);
+            }
+            if let ServerMessage::NpcResponse { lines } = message {
+                break lines;
+            }
+        };
+        let _ = response; // @start18 只执行 ACT，不输出对话文本。
+        let (spawned_id, spawned_pos) = {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.current_map, "0");
+            let target_grid = guard.grids.get("EM001")
+                .expect("跨图刷怪应加载 EM001 自身网格");
+            assert!(!std::sync::Arc::ptr_eq(target_grid, guard.grids.get("0").unwrap()),
+                    "EM001 不得复用比奇省网格");
+            let em = guard.worlds.get("EM001").expect("EM001 应被初始化并持久化");
+            assert!(em.built, "EM001 应完成正式世界初始化");
+            let mob = em.monsters.values().find(|m| m.name == "沃玛卫士")
+                .expect("EM001 应有脚本刷出的沃玛卫士");
+            assert!(target_grid.is_walkable(mob.x, mob.y),
+                    "脚本刷怪落点 ({},{}) 必须在 EM001 网格上可走", mob.x, mob.y);
+            assert!(!seen_monsters.contains(&mob.object_id),
+                    "目标图刷出的怪不应广播给仍在 0 图的玩家");
+            (mob.object_id, (mob.x, mob.y))
+        };
+
+        // 2) CHECKMON >= 1 em001 成立（首次跨图刷怪后应能查询到目标图怪物）。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@check18".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你还未消灭所有怪物")),
+                "CHECKMON >= 1 em001 应成立：{response:?}");
+
+        // 3) 未构建的 EM002 怪数为 0（CHECKMON == 0 成立），未知地图 CHECKMON 失败。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@CHECKEMPTY2".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("EM002为空")),
+                "未构建的已定义地图 CHECKMON == 0 应成立：{response:?}");
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@CHECKUNKNOWN".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(!response.iter().any(|l| l.contains("未知地图为空")),
+                "未知地图 CHECKMON 应失败：{response:?}");
+
+        // 4) 玩家进入 EM001：世界不应被重新构建覆盖，且脚本怪通过视野同步下发给玩家。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@GOTOEM".into() });
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::MapChanged { .. })),
+            ServerMessage::MapChanged { .. }
+        ));
+        let visible = peer.recv_where(|m| matches!(m, ServerMessage::ObjectMonster(v)
+            if v.object_id == spawned_id));
+        match visible {
+            ServerMessage::ObjectMonster(view) => {
+                assert_eq!((view.x, view.y), spawned_pos);
+            }
+            other => panic!("期望进入 EM001 后收到脚本刷出的怪物，收到 {other:?}"),
+        }
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })),
+            ServerMessage::NpcResponse { .. }
+        ));
+        crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.current_map, "EM001");
+            assert!(guard.world.monsters.contains_key(&spawned_id),
+                    "玩家进图与 world tick 后脚本刷出的怪应继续存在");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_is_admin_uses_real_gm_script_and_login_password() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-isadmin-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        // 预置 AdminAccount=1 的存档（第 8 列），验证存档持久化与登录即 GM。
+        let admin_hash = crate::state::hash_password("123456");
+        std::fs::write(&accounts, format!(
+            "admin_gm_user\t{admin_hash:016x}\t\t\t\t\t0\t1\n"
+        )).unwrap();
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.gm_password, "C#Mir 4.0", "应读取真实 Setup.ini 的 GMPassword");
+            assert!(guard.accounts.get("admin_gm_user").unwrap().admin_account);
+            let script = guard.entities.npcs.values()
+                .map(|n| n.script.clone())
+                .find(|s| s.to_ascii_lowercase().contains("管理员-武器"))
+                .expect("真实 NPC 表应有使用管理员-武器.txt 的 NPC");
+            assert!(rustcrystal_common::scripts::lookup(&guard.entities.scripts, &script).is_some(),
+                    "真实脚本库应包含管理员-武器.txt");
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script;
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        // 普通账号：ISADMIN 失败 → 走 #ELSEACT，再通过 @LOGIN + 真实 GMPassword 获得权限。
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "isadmin_user".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "权限测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(!response.iter().any(|l| l.contains("你好，")),
+                "非 GM 不应通过 ISADMIN：{response:?}");
+        assert!(!state.lock().unwrap().sessions.values()
+            .find(|s| s.account.as_deref() == Some("isadmin_user"))
+            .unwrap().is_gm);
+
+        peer.send(ClientMessage::Chat { message: "@LOGIN".into() });
+        let hint = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        match hint {
+            ServerMessage::Chat { message, .. } => {
+                assert!(message.contains("请输入管理员"), "应提示输入 GM 密码：{message}");
+            }
+            other => panic!("期望 GM 密码提示，收到 {other:?}"),
+        }
+        peer.send(ClientMessage::Chat { message: "wrong_password".into() });
+        let hint = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        match hint {
+            ServerMessage::Chat { message, .. } => {
+                assert!(message.contains("登录密码错误"), "应提示 GM 密码错误：{message}");
+            }
+            other => panic!("期望 GM 密码错误提示，收到 {other:?}"),
+        }
+        assert!(!state.lock().unwrap().sessions.values()
+            .find(|s| s.account.as_deref() == Some("isadmin_user"))
+            .unwrap().is_gm, "错误 GM 密码不应授予权限");
+        // 原版 GMLogin 在校验后即清空，需重新 @LOGIN 再输正确密码。
+        peer.send(ClientMessage::Chat { message: "@LOGIN".into() });
+        assert!(matches!(
+            peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })),
+            ServerMessage::Chat { .. }
+        ));
+        peer.send(ClientMessage::Chat { message: "C#Mir 4.0".into() });
+        let hint = peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. }));
+        match hint {
+            ServerMessage::Chat { message, .. } => {
+                assert!(message.contains("管理员"), "正确密码应提示已成为 GM：{message}");
+            }
+            other => panic!("期望 GM 认证成功提示，收到 {other:?}"),
+        }
+        assert!(state.lock().unwrap().sessions.values()
+            .find(|s| s.account.as_deref() == Some("isadmin_user"))
+            .unwrap().is_gm);
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你好，")),
+                "GM 通过 @LOGIN 后 ISADMIN 应成立：{response:?}");
+
+        // AdminAccount=1 的账号登录即 GM，无需 @LOGIN。
+        let mut admin_peer = Peer::connect(port);
+        let nonce = match admin_peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        admin_peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(admin_peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        admin_peer.send(ClientMessage::Login {
+            account: "admin_gm_user".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(admin_peer.recv(), ServerMessage::LoginSuccess { .. }));
+        assert!(state.lock().unwrap().sessions.values()
+            .find(|s| s.account.as_deref() == Some("admin_gm_user"))
+            .unwrap().is_gm);
+        admin_peer.send(ClientMessage::NewCharacter {
+            name: "管理员号".into(), gender: 0, class_id: 0,
+        });
+        let admin_index = match admin_peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        admin_peer.send(ClientMessage::StartGame { index: admin_index });
+        assert!(matches!(admin_peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        admin_peer.discard_world_monsters();
+        assert!(matches!(
+            admin_peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        admin_peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match admin_peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你好，")),
+                "AdminAccount 账号登录即应通过 ISADMIN：{response:?}");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_checkquest_uses_real_script_and_gm_setquest() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-checkquest-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        // 预置 AdminAccount=1 的存档（第 8 列），登录即 GM，可直接用原版 @SETQUEST。
+        let admin_hash = crate::state::hash_password("123456");
+        std::fs::write(&accounts, format!(
+            "quest_gm_user\t{admin_hash:016x}\t\t\t\t\t0\t1\n"
+        )).unwrap();
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            let script = guard.entities.scripts.keys()
+                .find(|s| s.to_ascii_lowercase().ends_with("14qas-d604"))
+                .cloned()
+                .expect("真实脚本库应包含 14Qas-D604.txt");
+            assert!(rustcrystal_common::scripts::lookup(&guard.entities.scripts, &script).is_some(),
+                    "真实脚本库应包含 14Qas-D604.txt");
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = script;
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "quest_gm_user".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "任务测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+
+        // 真实脚本「盟重省/14Qas-D604.txt」[@MAIN] 的 CHECKQUEST 105 0：
+        // 原版仅 ACTIVE 查进行中，此处 0 同样按已完成任务判定。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("这是失落之魂的残骸")),
+                "未完成任务 105 应走 #ELSESAY：{response:?}");
+
+        // 原版 GM 命令 @SETQUEST 105 1 → 完成列表持久化，CHECKQUEST 105 0 成立。
+        peer.send(ClientMessage::Chat { message: "@SETQUEST 105 1".into() });
+        {
+            let guard = state.lock().unwrap();
+            let ch = guard.accounts.get("quest_gm_user").unwrap().characters[0].clone();
+            assert_eq!(ch.completed_quests, vec![105]);
+        }
+        state.lock().unwrap().flush_persistence();
+        assert_eq!(crate::state::load_accounts(&accounts)
+            .get("quest_gm_user").unwrap().characters[0].completed_quests, vec![105],
+            "@SETQUEST 应写入账号存档");
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("这是一具残骸")),
+                "@SETQUEST 105 1 后 CHECKQUEST 105 0 应成立：{response:?}");
+
+        // @SETQUEST 105 0 取消完成状态，脚本回到 #ELSESAY。
+        peer.send(ClientMessage::Chat { message: "@SETQUEST 105 0".into() });
+        assert!(state.lock().unwrap().accounts.get("quest_gm_user").unwrap().characters[0]
+            .completed_quests.is_empty());
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("这是失落之魂的残骸")),
+                "@SETQUEST 105 0 后 CHECKQUEST 105 0 应失败：{response:?}");
+
+        // 非 GM 不能使用 @SETQUEST（原版 `!IsGM && !Settings.TestServer` 直接 return）。
+        let mut normal_peer = Peer::connect(port);
+        let nonce = match normal_peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        normal_peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(normal_peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        normal_peer.send(ClientMessage::Login {
+            account: "quest_normal".into(), password: "123456".into(), nonce,
+        });
+        let normal_login = normal_peer.recv();
+        assert!(matches!(normal_login, ServerMessage::LoginSuccess { .. }),
+                "普通账号登录失败：{normal_login:?}");
+        normal_peer.send(ClientMessage::NewCharacter {
+            name: "普通玩家".into(), gender: 0, class_id: 0,
+        });
+        let normal_index = match normal_peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        normal_peer.send(ClientMessage::StartGame { index: normal_index });
+        assert!(matches!(normal_peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        normal_peer.discard_world_monsters();
+        assert!(matches!(
+            normal_peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        normal_peer.send(ClientMessage::Chat { message: "@SETQUEST 105 1".into() });
+        assert!(state.lock().unwrap().accounts.get("quest_normal").unwrap().characters[0]
+            .completed_quests.is_empty(), "非 GM 的 @SETQUEST 不应改变任务状态");
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn npc_conquest_guard_and_wall_use_real_sabuk_script_and_config() {
+        use rustcrystal_common::data::{CONQUEST_GATE, CONQUEST_GUARD, CONQUEST_WALL};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join("rustcrystal-test-conquest-accounts.txt");
+        let _ = std::fs::remove_file(&accounts);
+        let gm_hash = crate::state::hash_password("123456");
+        std::fs::write(&accounts, format!(
+            "cq_gm_user\t{gm_hash:016x}\t\t\t\t\t0\t1\n"
+        )).unwrap();
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.conquests.len(), 1, "应加载真实 ConquestInfoList.txt");
+            assert_eq!(guard.conquests[0].info.name, "沙巴克");
+            guard.conquests[0].owner_guild = Some(0);
+            guard.conquests[0].gold_storage = 1234;
+            guard.conquests[0].npc_rate = 15;
+            guard.guilds.push(crate::state::GuildRecord {
+                name: "沙巴克行会".into(),
+                gold: 5000,
+                members: vec![crate::state::GuildMemberRecord {
+                    name: "城主测试".into(), id: 1, rank: 0, ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let sabuk = guard.entities.scripts.keys()
+                .find(|s| s.to_ascii_lowercase().ends_with("沙巴克管理员"))
+                .cloned().expect("真实脚本库应包含沙巴克管理员.txt");
+            assert!(rustcrystal_common::scripts::lookup(&guard.entities.scripts, &sabuk).is_some());
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = sabuk;
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+        }
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs, maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        // 行会成员（城主）：进入真实「沙巴克管理员.txt」入口页，验证城主与宏。
+        let mut peer = Peer::connect(port);
+        let nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        peer.send(ClientMessage::Login {
+            account: "cq_user".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(peer.recv(), ServerMessage::LoginSuccess { .. }));
+        peer.send(ClientMessage::NewCharacter {
+            name: "城主测试".into(), gender: 0, class_id: 0,
+        });
+        let index = match peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::StartGame { index });
+        assert!(matches!(peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        peer.discard_world_monsters();
+        assert!(matches!(
+            peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        let npc_id = state.lock().unwrap().world.npcs.iter()
+            .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@main".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        let joined = response.join("\n");
+        assert!(joined.contains("欢迎沙巴克行会"), "CONQUESTOWNER 1 应成立：{joined}");
+        assert!(joined.contains("1234"), "<$CONQUESTGOLD(1)> 应展开城主资金：{joined}");
+        assert!(joined.contains("15%"), "<$CONQUESTRATE(1)> 应展开税率：{joined}");
+        assert!(joined.contains("暂无战争安排"), "<$CONQUESTSCHEDULE(1)> 应展开：{joined}");
+
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@repaircastle".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.join("\n").contains("南墙壁 - [ 无需维修 ]"),
+                "完好城墙的宏应显示无需维修：{response:?}");
+
+        // 制造城墙半血与弓箭手阵亡，检查真实修理费计价与宏。
+        let (wall_cost, guard_cost) = {
+            let mut guard = state.lock().unwrap();
+            let c = &mut guard.conquests[0];
+            let max_hp = c.facility(CONQUEST_WALL, 1).unwrap().max_hp;
+            c.facility_mut(CONQUEST_WALL, 1).unwrap().hp = max_hp / 2;
+            c.facility_mut(CONQUEST_GUARD, 1).unwrap().alive = false;
+            (c.repair_cost(CONQUEST_WALL, 1), c.repair_cost(CONQUEST_GUARD, 1))
+        };
+        assert!(wall_cost > 0 && guard_cost > 0, "受损设施应产生修理费");
+        let suffix = |cost: i32| state.lock().unwrap().text("GoldCost")
+            .replace("{0}", &crate::npc::format_thousands(cost));
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@repaircastle".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.join("\n").contains(&format!("南墙壁{}", suffix(wall_cost))),
+                "受损城墙宏应显示真实修理费：{response:?}");
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@reliveachers".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.join("\n").contains(&format!("Guard{}", suffix(guard_cost))),
+                "阵亡弓箭手宏应显示全额外修理费：{response:?}");
+
+        // AFFORDWALL + CONQUESTWALL：扣行会金库并恢复完好。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@wl".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你已修好左墙")),
+                "AFFORDWALL 成立应执行修复：{response:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.guilds[0].gold, 5000 - wall_cost as u32);
+            assert_eq!(guard.conquests[0].repair_cost(CONQUEST_WALL, 1), 0);
+        }
+        // AFFORDGUARD + CONQUESTGUARD：扣行会金库并重新雇佣弓箭手。
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@ach1".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你已重新雇回弓箭手一号")),
+                "AFFORDGUARD 成立应重新雇佣：{response:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.guilds[0].gold, 5000 - wall_cost as u32 - guard_cost as u32);
+            assert!(guard.conquests[0].facility(CONQUEST_GUARD, 1).unwrap().alive);
+        }
+        // AFFORDGATE + CONQUESTGATE：真实「@mg」页修复正门。
+        let gate_cost = {
+            let mut guard = state.lock().unwrap();
+            let c = &mut guard.conquests[0];
+            let max_hp = c.facility(CONQUEST_GATE, 1).unwrap().max_hp;
+            c.facility_mut(CONQUEST_GATE, 1).unwrap().hp = max_hp / 2;
+            c.repair_cost(CONQUEST_GATE, 1)
+        };
+        assert!(gate_cost > 0);
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@mg".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你已修好正门")),
+                "AFFORDGATE 成立应修复正门：{response:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.guilds[0].gold,
+                       5000 - wall_cost as u32 - guard_cost as u32 - gate_cost as u32);
+            assert_eq!(guard.conquests[0].repair_cost(CONQUEST_GATE, 1), 0);
+        }
+        // 已完好的设施 GetRepairCost() == 0，AFFORDWALL 应失败且不再扣费。
+        let gold_after = state.lock().unwrap().guilds[0].gold;
+        peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@wl".into() });
+        let response = match peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("你没有足够的资金修理左墙")),
+                "无需维修时 AFFORDWALL 应失败：{response:?}");
+        assert_eq!(state.lock().unwrap().guilds[0].gold, gold_after);
+
+        // GM（无行会）：CONQUESTOWNER 失败；但 GM 脚本的 CONQUESTWALL 动作免费修复。
+        let mut gm_peer = Peer::connect(port);
+        let nonce = match gm_peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        gm_peer.send(ClientMessage::ClientVersion { hash: vec![0x52; 16] });
+        assert!(matches!(gm_peer.recv(), ServerMessage::ClientVersion { result: 1 }));
+        gm_peer.send(ClientMessage::Login {
+            account: "cq_gm_user".into(), password: "123456".into(), nonce,
+        });
+        assert!(matches!(gm_peer.recv(), ServerMessage::LoginSuccess { .. }));
+        gm_peer.send(ClientMessage::NewCharacter {
+            name: "GM测试".into(), gender: 0, class_id: 0,
+        });
+        let gm_index = match gm_peer.recv() {
+            ServerMessage::NewCharacterSuccess { info } => info.index,
+            other => panic!("期望 NewCharacterSuccess，收到 {other:?}"),
+        };
+        gm_peer.send(ClientMessage::StartGame { index: gm_index });
+        assert!(matches!(gm_peer.recv(), ServerMessage::StartGame { result: 4, .. }));
+        gm_peer.discard_world_monsters();
+        assert!(matches!(
+            gm_peer.recv_until(|m| matches!(m, ServerMessage::UpdateIntelligentCreatureList { .. })),
+            ServerMessage::UpdateIntelligentCreatureList { .. }
+        ));
+        gm_peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@main".into() });
+        let response = match gm_peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("等你拥有沙巴克城墙再来")),
+                "非城主 GM 不应通过 CONQUESTOWNER：{response:?}");
+
+        {
+            let mut guard = state.lock().unwrap();
+            let c = &mut guard.conquests[0];
+            let max_hp = c.facility(CONQUEST_WALL, 2).unwrap().max_hp;
+            c.facility_mut(CONQUEST_WALL, 2).unwrap().hp = max_hp / 2;
+            let gm_script = guard.entities.scripts.keys()
+                .find(|s| s.to_ascii_lowercase().ends_with("gm-manager1"))
+                .cloned().expect("真实脚本库应包含 GM-Manager1.txt");
+            Arc::make_mut(&mut guard.entities).npcs.get_mut(&5).unwrap().script = gm_script;
+        }
+        gm_peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@RepairAllWalls".into() });
+        let response = match gm_peer.recv_until(|m| matches!(m, ServerMessage::NpcResponse { .. })) {
+            ServerMessage::NpcResponse { lines } => lines,
+            other => panic!("期望 NpcResponse，收到 {other:?}"),
+        };
+        assert!(response.iter().any(|l| l.contains("所有城墙已修复")),
+                "GM 免费修复应执行完整脚本：{response:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.conquests[0].repair_cost(CONQUEST_WALL, 2), 0,
+                       "GM 修复后中墙应完好");
+            assert_eq!(guard.guilds[0].gold, gold_after,
+                       "GM 修复不应扣行会金库");
+        }
+
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }

@@ -270,6 +270,8 @@ fn serve_client(
             trade_locked: false,
             next_trade_at: None,
             unlock_curse: false,
+            is_gm: false,
+            gm_login: false,
             tx: tx.clone(),
         });
         (id, ServerMessage::Connected { nonce: secret }.encode())
@@ -505,11 +507,16 @@ fn handle(
                     if !password_ok {
                         (Vec::new(), true)
                     } else {
-                        let chars: Vec<_> = guard.accounts.get(&account)
-                            .unwrap().characters.iter().map(|c| c.to_select_info()).collect();
+                        let (chars, admin) = {
+                            let acc = guard.accounts.get(&account).unwrap();
+                            (acc.characters.iter().map(|c| c.to_select_info()).collect(),
+                             acc.admin_account)
+                        };
                         if let Some(session) = guard.sessions.get_mut(&session_id) {
                             session.account = Some(account.clone());
                             session.stage = Stage::Select;
+                            // C# `PlayerObject` 构造：Account.AdminAccount 为真时自动 IsGM = true。
+                            session.is_gm = admin;
                         }
                         (chars, false)
                     }
@@ -601,6 +608,9 @@ fn handle(
                         current_poison: 0,
                         last_access: 0,
                         pearl_count: 0,
+                        flags: Vec::new(),
+                        current_quests: Vec::new(),
+                        completed_quests: Vec::new(),
                     };
                     let derived = guard.derived_stats(&character);
                     character.hp = derived.max_hp;

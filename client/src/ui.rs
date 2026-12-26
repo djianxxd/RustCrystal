@@ -1679,12 +1679,20 @@ impl App {
     /// 返回 `true` 表示本次按下被界面或世界交互实体消费（松开前不触发按住移动）。
     pub(crate) fn game_click_btn(&mut self, x: f32, y: f32, button: u8, double: bool) -> bool {
         let (ix, iy) = (x as i32, y as i32);
-        if self.game.npc_dialog.is_some() || self.game.storage_open || self.mouse_over_ui(ix, iy) {
+        let modal_open = self.confirm_box.is_some()
+            || self.input_box.is_some()
+            || self.amount_box.is_some();
+        if modal_open || self.game.npc_dialog.is_some()
+            || self.game.storage_open || self.mouse_over_ui(ix, iy)
+        {
             self.game_click_btn_inner(x, y, button, double);
             return true;
         }
         if button == 2 {
             self.game.selected_item = None;
+        } else if button == 0 && self.game.selected_item.is_some() {
+            self.drop_selected_item();
+            return true;
         }
         self.world_click(ix, iy)
     }
@@ -1729,6 +1737,78 @@ impl App {
             return true;
         }
         true
+    }
+
+    /// 原版 `MirItemCell.MoveItem` + `CMain.Shift` 拆分：
+    /// 左键先选中源格，再点目标格 → 同模板可堆叠发 `C.MergeItem`、否则发 `C.MoveItem`；
+    /// Shift+左键堆叠打开 `MirAmountBox` 拆分；右键/双击使用或穿戴。
+    fn handle_inventory_cell(&mut self, slot: usize, left: bool, right: bool, double: bool) {
+        let inv = protocol::ids::grid_type::INVENTORY;
+        let item = self.inventory_item(slot).cloned();
+        if right || double {
+            if let Some(item) = item {
+                self.use_or_equip_item(&item);
+            }
+            return;
+        }
+        if !left { return; }
+        if self.shift_down {
+            if let Some(item) = item.filter(|i| i.count > 1) {
+                self.open_amount_box("拆分数量：", item.image, (item.count - 1) as u32, 1,
+                    AmountAction::SplitItem {
+                        grid: inv, unique_id: item.unique_id, max: item.count as u32,
+                    });
+            } else {
+                self.game.selected_item = None;
+            }
+            return;
+        }
+        if let Some(selected_uid) = self.game.selected_item {
+            if item.as_ref().map(|i| i.unique_id) == Some(selected_uid) {
+                self.game.selected_item = None;
+                return;
+            }
+            if let Some(from) = self.game.inventory.iter()
+                .position(|v| v.unique_id == selected_uid)
+            {
+                let src = self.game.inventory[from].clone();
+                let stack_size = self.game.item_data.get(&src.item_index)
+                    .map(|i| i.stack_size.max(1)).unwrap_or(1);
+                if let Some(dst) = &item {
+                    if dst.item_index == src.item_index && dst.count < stack_size {
+                        self.send(ClientMessage::MergeItem {
+                            grid_from: inv, grid_to: inv,
+                            id_from: selected_uid, id_to: dst.unique_id,
+                        });
+                        self.game.selected_item = None;
+                        return;
+                    }
+                }
+                self.send(ClientMessage::MoveItem {
+                    grid: inv, from: from as i32, to: slot as i32,
+                });
+                self.game.selected_item = None;
+                return;
+            }
+        }
+        self.game.selected_item = item.map(|i| i.unique_id);
+    }
+
+    /// 原版 `GameScene.OnMouseDown`：已选中背包物品时左键点地图 → 弹出丢弃确认/数量框。
+    fn drop_selected_item(&mut self) {
+        let Some(uid) = self.game.selected_item else { return };
+        let Some(item) = self.game.inventory.iter().find(|v| v.unique_id == uid).cloned() else {
+            self.game.selected_item = None;
+            return;
+        };
+        if item.count <= 1 {
+            let name = if item.name.is_empty() { "物品".to_string() } else { item.name.clone() };
+            self.open_confirm(&format!("确定要丢弃 {name} 吗？"),
+                ConfirmAction::DropSingle { unique_id: uid });
+        } else {
+            self.open_amount_box("丢弃数量：", item.image, item.count as u32, 1,
+                AmountAction::DropItem { unique_id: uid, max: item.count as u32 });
+        }
     }
 
     fn game_click_btn_inner(&mut self, x: f32, y: f32, button: u8, double: bool) {
@@ -1934,8 +2014,36 @@ impl App {
                         return;
                     }
                     if !left { return; }
+                    // 原版 `MirItemCell`（`To Trade`）：交易栏内左键换位/合并；
                     // 背包中已选中物品：放入本格（被占用则找首个空格）。
                     if let Some(uid) = self.game.selected_item {
+                        if let Some(from) = self.game.trade_items.iter()
+                            .position(|v| v.as_ref().map(|i| i.unique_id) == Some(uid))
+                        {
+                            if item.as_ref().map(|i| i.unique_id) == Some(uid) {
+                                self.game.selected_item = None;
+                                return;
+                            }
+                            let trade = protocol::ids::grid_type::TRADE;
+                            let src = self.game.trade_items[from].clone().unwrap_or_default();
+                            let stack_size = self.game.item_data.get(&src.item_index)
+                                .map(|i| i.stack_size.max(1)).unwrap_or(1);
+                            let merge = item.as_ref().map(|dst| {
+                                dst.item_index == src.item_index && dst.count < stack_size
+                            }).unwrap_or(false);
+                            if merge {
+                                self.send(ClientMessage::MergeItem {
+                                    grid_from: trade, grid_to: trade,
+                                    id_from: uid, id_to: item.as_ref().unwrap().unique_id,
+                                });
+                            } else {
+                                self.send(ClientMessage::MoveItem {
+                                    grid: trade, from: from as i32, to: slot as i32,
+                                });
+                            }
+                            self.game.selected_item = None;
+                            return;
+                        }
                         if let Some(from) = self.game.inventory.iter().position(|v| v.unique_id == uid) {
                             let target = if item.is_none() {
                                 Some(slot)
@@ -2037,7 +2145,9 @@ impl App {
                     return;
                 }
                 if in_rect(ix, iy, bx + 241, by + 6, 24, 24) {
-                    self.push_hint("整理背包暂未开放");
+                    // 原版 InventoryDialog.cs:119：先排序，再全量刷新同步客户端槽位。
+                    self.send(ClientMessage::SortInventory);
+                    self.send(ClientMessage::RefreshInventory);
                     return;
                 }
                 if in_rect(ix, iy, bx + 291, by + 212, 13, 15) {
@@ -2067,7 +2177,9 @@ impl App {
                         if let Some(item) = item {
                             if self.game.npc_dialog.as_ref().map(|d| d.drop_open).unwrap_or(false) {
                                 self.npc_drop_pick(item.unique_id);
-                            } else if right && self.game.trade_active && !double {
+                                return;
+                            }
+                            if right && self.game.trade_active && !double {
                                 if let Some(to) = self.game.first_free_trade_slot() {
                                     if let Some(from) = self.game.inventory.iter()
                                         .position(|v| v.unique_id == item.unique_id)
@@ -2079,18 +2191,10 @@ impl App {
                                 } else {
                                     self.push_hint("交易栏已满");
                                 }
-                            } else if right || double {
-                                self.use_or_equip_item(&item);
-                            } else if left {
-                                self.game.selected_item = if self.game.selected_item == Some(item.unique_id) {
-                                    None
-                                } else {
-                                    Some(item.unique_id)
-                                };
+                                return;
                             }
-                        } else if left {
-                            self.game.selected_item = None;
                         }
+                        self.handle_inventory_cell(slot, left, right, double);
                         return;
                     }
                 }
@@ -2124,20 +2228,13 @@ impl App {
                 for i in 0..6usize {
                     let (cx, cy) = self.belt_cell_origin(i);
                     if in_rect(ix, iy, cx, cy, 32, 32) {
-                        let item = self.inventory_item(i).cloned();
-                        if let Some(item) = item {
+                        if let Some(item) = self.inventory_item(i).cloned() {
                             if self.game.npc_dialog.as_ref().map(|d| d.drop_open).unwrap_or(false) {
                                 self.npc_drop_pick(item.unique_id);
-                            } else if right || double {
-                                self.use_or_equip_item(&item);
-                            } else if left {
-                                self.game.selected_item = if self.game.selected_item == Some(item.unique_id) {
-                                    None
-                                } else {
-                                    Some(item.unique_id)
-                                };
+                                return;
                             }
                         }
+                        self.handle_inventory_cell(i, left, right, double);
                         return;
                     }
                 }

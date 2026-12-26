@@ -7,7 +7,7 @@ use crate::state::{
     bag_add_item, bag_free_slots, bag_items, bag_position_by_uid, bag_take,
     Character, CharacterMagic, RuntimeState, Stage,
 };
-use rustcrystal_common::data::{bind_mode, MapInfoEntry};
+use rustcrystal_common::data::{bind_mode, MapGrid, MapInfoEntry, SpawnInfo};
 use rustcrystal_common::protocol::{
     ids::panel_type, CharacterStatsView, ItemInfoView, ServerMessage, UserItemView,
 };
@@ -29,6 +29,154 @@ struct PlayerSnapshot {
     free_slots: usize,
     /// 背包内各物品模板的合计数量（CHECKITEM 用）。
     items: HashMap<i32, i64>,
+    /// 已置位的 NPC 标志位下标（CHECK [index] 用，对应 C# `PlayerInfo.Flags`）。
+    flags: Vec<u16>,
+    /// 当前召唤兽的（名称，PetLevel），对应 C# `PlayerObject.Pets`。
+    pets: Vec<(String, u8)>,
+    /// 当前会话是否具备 GM 权限（C# `PlayerObject.IsGM`，供 `ISADMIN` 判定）。
+    is_gm: bool,
+    /// 进行中 / 已完成的任务编号（C# `PlayerObject.CurrentQuests` / `CompletedQuests`）。
+    current_quests: Vec<i32>,
+    completed_quests: Vec<i32>,
+    /// 所属行会在 `RuntimeState.guilds` 中的下标与金库金币（城防修理用）。
+    guild_index: Option<usize>,
+    guild_gold: u32,
+}
+
+/// 一次 NPC 脚本执行期间的刷怪参数上下文（C# `NPCSegment.Param1/Param1Instance/Param2/Param3`）。
+/// 与 `NPCSegment` 实例一样只在本次调用内存活，不跨会话共享。
+#[derive(Clone, Default)]
+struct ScriptParams {
+    map: Option<String>,
+    instance: i32,
+    x: i32,
+    y: i32,
+}
+
+/// C# `Envir.GetMapByNameAndInstance`：按文件名（忽略大小写）匹配 MapInfo 中的地图，
+/// 取 1-based `instance` 对应的那张；找不到返回 None（对应原版 `map == null`）。
+fn resolve_map_file(guard: &RuntimeState, name: &str, instance: i32) -> Option<String> {
+    let base = name.trim().trim_end_matches(".map");
+    if base.is_empty() { return None; }
+    let instance = (instance.max(1) - 1) as usize;
+    guard.maps.iter()
+        .filter(|m| m.file.eq_ignore_ascii_case(base))
+        .nth(instance)
+        .map(|m| m.file.clone())
+        .or_else(|| (guard.maps.is_empty() && instance == 0).then(|| base.to_string()))
+}
+
+/// C# `CheckType.CheckMon`：读取目标地图的 `Map.MonsterCount`，不修改活动世界。
+/// MapInfo 已定义但尚未有玩家进入的地图，原版在启动时已 `CreateMap`，怪数为 0。
+fn world_monster_count(guard: &RuntimeState, name: &str, instance: i32) -> Option<usize> {
+    let target = resolve_map_file(guard, name, instance)?;
+    let count = if target.eq_ignore_ascii_case(&guard.current_map) {
+        guard.world.monsters.len()
+    } else {
+        guard.worlds.get(&target).map(|w| w.monsters.len()).unwrap_or(0)
+    };
+    Some(count)
+}
+
+/// 在目标地图上下文内执行闭包，结束后切回原活动地图（对应 C# 按地图名取 `Map` 后操作）。
+/// `activate_world` 会按目标地图加载其自有 grid；若地图文件缺失，按原版返回 null 中止动作。
+fn with_target_world<R>(
+    guard: &mut RuntimeState,
+    name: &str,
+    instance: i32,
+    f: impl FnOnce(&mut RuntimeState, &str) -> Option<R>,
+) -> Option<R> {
+    let target = resolve_map_file(guard, name, instance)?;
+    let origin = guard.current_map.clone();
+    guard.activate_world(&target);
+    let Some(grid) = guard.grid.clone() else {
+        guard.activate_world(&origin);
+        return None;
+    };
+    // 缓存目标图网格，后续进图/再次跨图刷怪直接复用，避免重复读盘。
+    guard.grids.entry(target.clone()).or_insert_with(|| grid.clone());
+    // 目标图若尚未构建，先按 MapInfo 完成正式初始化（固有 RESPAWN/NPC），
+    // 否则玩家后续进入时会触发 ensure_world 覆盖脚本刷出的怪。
+    if !guard.world.built {
+        if let Some(info) = guard.maps.iter()
+            .find(|m| m.file.eq_ignore_ascii_case(&target))
+            .cloned()
+        {
+            crate::world::ensure_world(guard, &info, &grid);
+        }
+    }
+    let result = f(guard, &target);
+    guard.activate_world(&origin);
+    result
+}
+
+/// 原版 `MonsterObject.Spawn(map, Point)` 的就近可走空格落点（先原点，再 1~2 格半径）。
+fn nearest_walkable_free(grid: &MapGrid, guard: &RuntimeState, x: i32, y: i32) -> Option<(i32, i32)> {
+    for radius in 0i32..=2 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs().max(dy.abs()) != radius { continue; }
+                let (px, py) = (x + dx, y + dy);
+                if !grid.is_walkable(px, py) { continue; }
+                let occupied = guard.world.monsters.values().any(|m| m.x == px && m.y == py)
+                    || guard.world.npcs.values().any(|n| n.x == px && n.y == py);
+                if !occupied { return Some((px, py)); }
+            }
+        }
+    }
+    None
+}
+
+/// C# `ActionType.Mongen`：在目标地图的 `(x, y)` 处刷出指定数量怪物，方向 0。
+/// 刷出的怪 `spawn_slot = None`，不参与 RESPAWN 补刷计数。
+fn script_spawn_at(guard: &mut RuntimeState, map: &str, monster_name: &str, count: u8, x: i32, y: i32) {
+    if x == 0 || y == 0 { return; }
+    let Some(info) = guard.entities.monsters.values()
+        .find(|m| m.name.eq_ignore_ascii_case(monster_name.trim()))
+        .cloned() else { return };
+    let Some(grid) = guard.grid.clone() else { return };
+    let now = std::time::Instant::now();
+    let mut packets = Vec::new();
+    for _ in 0..count {
+        let Some((px, py)) = nearest_walkable_free(&grid, guard, x, y) else { break };
+        let object_id = guard.world.next_object_id;
+        guard.world.next_object_id = guard.world.next_object_id.saturating_add(1);
+        guard.next_world_object_id = guard.next_world_object_id.max(guard.world.next_object_id);
+        let mut monster = crate::world::build_monster(
+            &info,
+            &SpawnInfo { x: px, y: py, monster_id: info.id, ..Default::default() },
+            None, object_id, px, py, 0, Vec::new(), 0,
+            &guard.monster_rarity, now,
+        );
+        // 原版 `ActionTime = Envir.Time + 1000`：刷出后 1 秒开始行动。
+        monster.wake_at = now + std::time::Duration::from_millis(1000);
+        monster.enter_seq = guard.alloc_enter_seq();
+        packets.push(crate::world::monster_packet(&monster));
+        guard.world.monsters.insert(object_id, monster);
+    }
+    crate::world::broadcast_locked_to(guard, packets, map, None);
+}
+
+/// C# `ActionType.MonClear`：清空目标地图上的怪物，可选按怪物名过滤；
+/// 对每只怪执行原版 `ob.Die()` 的掉落结算（NODROPMONSTER 地图由 `roll_drops` 短路）。
+fn script_mon_clear(guard: &mut RuntimeState, map: &str, monster_name: &str) {
+    let ids: Vec<u32> = guard.world.monsters.values()
+        .filter(|m| monster_name.is_empty() || m.name.eq_ignore_ascii_case(monster_name.trim()))
+        .map(|m| m.object_id)
+        .collect();
+    let mut packets = Vec::new();
+    for id in ids {
+        if let Some(monster) = crate::world::remove_monster(guard, id) {
+            packets.push(ServerMessage::ObjectDied {
+                object_id: id, x: monster.x, y: monster.y,
+                direction: monster.direction, kind: 0,
+            });
+            packets.push(ServerMessage::ObjectRemove { object_id: id });
+            crate::items::roll_drops(guard, &monster.name, monster.x, monster.y,
+                0, monster.level, monster.rarity, &mut packets);
+        }
+    }
+    crate::world::broadcast_locked_to(guard, packets, map, None);
 }
 
 /// 玩家点击 NPC 或对话按钮时的入口。
@@ -91,14 +239,12 @@ pub fn call(
                 session.npc_input_str = None;
             }
         } else {
-            let player = match player_snapshot(&guard, session_id) {
-                Some(player) => player,
-                None => return,
-            };
             let input_str = guard.sessions.get(&session_id)
                 .and_then(|s| s.npc_input_str.clone());
             let mut lines = Vec::new();
+            let mut last_level = 1u16;
             let mut current = key_normal.clone();
+            let mut params = ScriptParams::default();
             for _ in 0..8 {
                 let Some(page) = script.page(&current) else {
                     lines.push(format!("[脚本页面 {current} 不存在]"));
@@ -106,18 +252,21 @@ pub fn call(
                 };
                 let mut goto = None;
                 for segment in &page.segments {
+                    // C# 每段 Check/Act 都实时读 PlayerObject；SET 后同页后续段应立刻看到新标志。
+                    let Some(player) = player_snapshot(&guard, session_id) else { return };
+                    last_level = player.level as u16;
                     if !checks_pass(&segment.checks, &player, &guard) {
                         lines.extend(segment.else_say.iter().cloned());
                         apply_actions(
                             &mut guard, state, session_id, npc_object_id, &npc.name, &script,
-                            &segment.else_acts, input_str.as_deref(),
+                            &segment.else_acts, input_str.as_deref(), &mut params,
                             &mut to_session, &mut teleport, &mut goto, &mut lines,
                         );
                     } else {
                         lines.extend(segment.say.iter().cloned());
                         apply_actions(
                             &mut guard, state, session_id, npc_object_id, &npc.name, &script,
-                            &segment.acts, input_str.as_deref(),
+                            &segment.acts, input_str.as_deref(), &mut params,
                             &mut to_session, &mut teleport, &mut goto, &mut lines,
                         );
                     }
@@ -139,9 +288,10 @@ pub fn call(
             let player_name = player_name(&guard, session_id);
             for line in lines.iter_mut() {
                 *line = line.replace("<$USERNAME>", &player_name)
-                    .replace("<$LEVEL>", &player.level.to_string())
+                    .replace("<$LEVEL>", &last_level.to_string())
                     .replace("<$NPCNAME>", &npc.name)
                     .replace("%INPUTSTR", input_str.as_deref().unwrap_or(""));
+                *line = expand_conquest_macros(line, &guard);
             }
 
             if let Some(stats) = stats_for_session(&guard, session_id) {
@@ -409,7 +559,121 @@ fn player_snapshot(guard: &RuntimeState, session_id: u64) -> Option<PlayerSnapsh
         map: character.map.clone(),
         free_slots: bag_free_slots(&character.inventory),
         items,
+        flags: character.flags.clone(),
+        pets: guard.world.monsters.values()
+            .filter(|m| m.is_pet && m.owner_session == Some(session_id))
+            .map(|m| (m.name.clone(), m.pet_level))
+            .collect(),
+        is_gm: guard.sessions.get(&session_id).map(|s| s.is_gm).unwrap_or(false),
+        current_quests: character.current_quests.clone(),
+        completed_quests: character.completed_quests.clone(),
+        guild_index: player_guild_index(guard, session_id),
+        guild_gold: player_guild_index(guard, session_id)
+            .and_then(|gi| guard.guilds.get(gi)).map(|g| g.gold).unwrap_or(0),
     })
+}
+
+/// 按角色名在内存行会表中查所属行会下标（C# `PlayerObject.MyGuild`）。
+fn player_guild_index(guard: &RuntimeState, session_id: u64) -> Option<usize> {
+    let (account, index) = {
+        let session = guard.sessions.get(&session_id)?;
+        (session.account.clone(), session.char_index)
+    };
+    let name = guard.accounts.get(account.as_ref()?)?
+        .characters.iter().find(|c| Some(c.index) == index)?.name.as_str();
+    guard.guilds.iter().position(|g| g.members.iter()
+        .any(|m| m.name.eq_ignore_ascii_case(name)))
+}
+
+/// 展开 C# `NPCSegment.Parse` 中的 `<$CONQUESTXXX(...)>` 宏（沙巴克管理员页）。
+fn expand_conquest_macros(line: &str, guard: &RuntimeState) -> String {
+    const PREFIX: &str = "<$CONQUEST";
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let Some(end) = after.find(")>") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &after[..end];
+        let (name, args) = inner.split_once('(').unwrap_or((inner, ""));
+        let args: Vec<&str> = args.split(',').map(str::trim).collect();
+        out.push_str(&conquest_macro_value(guard, name, &args));
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn conquest_macro_value(guard: &RuntimeState, name: &str, args: &[&str]) -> String {
+    use rustcrystal_common::data::{CONQUEST_GATE, CONQUEST_GUARD, CONQUEST_WALL};
+    let name = name.to_ascii_uppercase();
+    let Some(conquest) = args.first().and_then(|v| v.parse::<i32>().ok())
+        .and_then(|id| guard.conquests.iter().find(|c| c.info.index == id))
+    else {
+        return match name.as_str() {
+            "OWNER" => guard.text("NoOwner"),
+            "SCHEDULE" => guard.text("ConquestNotFound"),
+            _ => String::new(),
+        };
+    };
+    match name.as_str() {
+        "GUARD" | "GATE" | "WALL" => {
+            let kind = match name.as_str() {
+                "GUARD" => CONQUEST_GUARD,
+                "GATE" => CONQUEST_GATE,
+                _ => CONQUEST_WALL,
+            };
+            let Some(index) = args.get(1).and_then(|v| v.parse::<i32>().ok()) else {
+                return guard.text("NotFound");
+            };
+            let Some(facility) = conquest.facility(kind, index) else {
+                return guard.text("NotFound");
+            };
+            let label = if facility.info.name.is_empty() {
+                guard.text(match kind {
+                    CONQUEST_GUARD => "ConquestGuard",
+                    CONQUEST_GATE => "ConquestGate",
+                    _ => "ConquestWall",
+                })
+            } else {
+                facility.info.name.clone()
+            };
+            let cost = conquest.repair_cost(kind, index);
+            if cost == 0 {
+                let text = guard.text(if kind == CONQUEST_GUARD {
+                    "StillAlive"
+                } else {
+                    "NoRepairRequired"
+                });
+                format!("{label}{text}")
+            } else {
+                let text = guard.text("GoldCost")
+                    .replace("{0}", &format_thousands(cost));
+                format!("{label}{text}")
+            }
+        }
+        "OWNER" => conquest.owner_guild.and_then(|gi| guard.guilds.get(gi))
+            .map(|g| g.name.clone()).unwrap_or_else(|| guard.text("NoOwner")),
+        "GOLD" => conquest.gold_storage.to_string(),
+        "RATE" => format!("{}%", conquest.npc_rate),
+        "SCHEDULE" => conquest.attacker_guild.and_then(|gi| guard.guilds.get(gi))
+            .map(|g| g.name.clone()).unwrap_or_else(|| guard.text("NoWarScheduled")),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn format_thousands(n: i32) -> String {
+    let raw = n.to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 { out.push(','); }
+        out.push(ch);
+    }
+    out
 }
 
 fn player_name(guard: &RuntimeState, session_id: u64) -> String {
@@ -461,6 +725,43 @@ fn checks_pass(checks: &[ScriptCheck], player: &PlayerSnapshot, guard: &RuntimeS
             have >= *count
         }
         ScriptCheck::BagSpace => player.free_slots > 0,
+        ScriptCheck::Flag { index, on } => player.flags.contains(index) == *on,
+        ScriptCheck::PetCount { op, value } => op.matches(player.pets.len() as i64, *value),
+        ScriptCheck::PetLevel { op, value } => {
+            // C# `CheckType.PetLevel`：逐只覆盖 failed，无宠物时保持初值 false。
+            let mut failed = false;
+            for (_, level) in &player.pets {
+                failed = !op.matches(*level as i64, *value);
+            }
+            !failed
+        }
+        ScriptCheck::CheckPet(name) => player.pets.iter()
+            .any(|(pet_name, _)| pet_name.eq_ignore_ascii_case(name.trim())),
+        ScriptCheck::MonCount { op, value, map, instance } =>
+            world_monster_count(guard, map, *instance)
+                .map(|count| op.matches(count as i64, *value))
+                .unwrap_or(false),
+        ScriptCheck::IsAdmin => player.is_gm,
+        ScriptCheck::Quest { index, active } => if *active {
+            player.current_quests.contains(index)
+        } else {
+            player.completed_quests.contains(index)
+        },
+        ScriptCheck::ConquestOwner(id) => player.guild_index
+            .and_then(|gi| guard.conquests.iter().find(|c| c.info.index == *id)
+                .map(|c| c.owner_guild == Some(gi)))
+            .unwrap_or(false),
+        ScriptCheck::AffordConquest { kind, conquest, index } => {
+            // C# `CheckType.AffordGuard/Gate/Wall`：只看行会金库与修理费，GM 不豁免条件。
+            if player.guild_index.is_none() { return false; }
+            guard.conquests.iter()
+                .find(|c| c.info.index == *conquest)
+                .map(|c| {
+                    let cost = c.repair_cost(*kind, *index);
+                    cost > 0 && (player.guild_gold as i64) >= cost as i64
+                })
+                .unwrap_or(false)
+        }
     })
 }
 
@@ -495,6 +796,7 @@ fn apply_actions(
     script: &NpcScript,
     actions: &[ScriptAction],
     input_str: Option<&str>,
+    params: &mut ScriptParams,
     to_session: &mut Vec<ServerMessage>,
     teleport: &mut Option<(String, i32, i32)>,
     goto: &mut Option<String>,
@@ -644,6 +946,44 @@ fn apply_actions(
                     to_session.push(ServerMessage::RemoveMagic { place_id: i as i32 });
                 }
             }
+            ScriptAction::SetFlag { index, on } => {
+                if let Some(character) = character_mut(guard, session_id) {
+                    if character.set_flag(*index, *on) {
+                        guard.save();
+                    }
+                }
+            }
+            ScriptAction::GivePet { name, count, level } => {
+                for _ in 0..(*count).max(0) {
+                    // C# `NPCSegment.Act ActionType.GivePet`：`monInfo == null` 时 return。
+                    if !crate::magic::spawn_npc_pet(guard, session_id, name, *level, to_session) {
+                        return;
+                    }
+                }
+            }
+            ScriptAction::ClearPets | ScriptAction::RemovePet(_) => {
+                let by_name = match &action {
+                    ScriptAction::RemovePet(name) => Some(name.trim().to_ascii_lowercase()),
+                    _ => None,
+                };
+                let ids: Vec<u32> = guard.world.monsters.iter()
+                    .filter(|(_, m)| {
+                        m.is_pet && m.owner_session == Some(session_id)
+                            && by_name.as_ref().map(|n| m.name.eq_ignore_ascii_case(n))
+                                .unwrap_or(true)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in ids {
+                    if let Some(monster) = crate::world::remove_monster(guard, id) {
+                        to_session.push(ServerMessage::ObjectDied {
+                            object_id: id, x: monster.x, y: monster.y,
+                            direction: monster.direction, kind: 0,
+                        });
+                        to_session.push(ServerMessage::ObjectRemove { object_id: id });
+                    }
+                }
+            }
             ScriptAction::ChangeClass { class_name } => {
                 // C# NPCSegment.cs:3926：接受 Warrior/Wizard/Taoist/Assassin/Archer（含数字 0..4），
                 // 改职业后删掉新职业用不了的技能并逐个补发 S.RemoveMagic，再重算属性、压低超限 HP/MP。
@@ -673,6 +1013,47 @@ fn apply_actions(
                     .map(|c| c.clone())
                     .unwrap_or(snapshot);
                 to_session.push(ServerMessage::CharacterStats(items::stats_message(guard, &stats_source)));
+            }
+            ScriptAction::SetParam1 { map, instance } => {
+                params.map = Some(map.clone());
+                params.instance = *instance;
+            }
+            ScriptAction::SetParam2(x) => params.x = *x,
+            ScriptAction::SetParam3(y) => params.y = *y,
+            ScriptAction::MonGen { name, count } => {
+                // C# `ActionType.Mongen`：PARAM1 为空或 PARAM2/3 为 0 时直接中止本段。
+                let Some(map) = params.map.clone() else { break };
+                if params.x == 0 || params.y == 0 { break; }
+                let (x, y, instance) = (params.x, params.y, params.instance);
+                with_target_world(guard, &map, instance, |guard, target| {
+                    script_spawn_at(guard, target, name, *count, x, y);
+                    Some(())
+                });
+            }
+            ScriptAction::MonClear { map, instance, monster_name } => {
+                with_target_world(guard, map, *instance, |guard, target| {
+                    script_mon_clear(guard, target, monster_name);
+                    Some(())
+                });
+            }
+            ScriptAction::ConquestRepair { kind, conquest, index } => {
+                // C# `ActionType.ConquestGuard/Gate/Wall`：GM 免费修复，其余扣行会金库。
+                let is_gm = guard.sessions.get(&session_id)
+                    .map(|s| s.is_gm).unwrap_or(false);
+                let Some(ci) = guard.conquests.iter().position(|c| c.info.index == *conquest)
+                else { break };
+                if guard.conquests[ci].facility(*kind, *index).is_none() { break; }
+                let cost = guard.conquests[ci].repair_cost(*kind, *index);
+                if !is_gm {
+                    let Some(gi) = player_guild_index(guard, session_id) else { break };
+                    if (guard.guilds[gi].gold as i64) < cost as i64 { break; }
+                    if cost > 0 {
+                        guard.guilds[gi].gold -= cost as u32;
+                        // 原版还会下发 `S.GuildStorageGoldChange(Type=2)`；客户端尚未实现该包。
+                    }
+                }
+                guard.conquests[ci].repair(*kind, *index);
+                guard.save();
             }
             // 展开后的 Raw 已重新解析为具体动作；此处仅作穷尽匹配。
             ScriptAction::Raw(_) => {}
@@ -1197,6 +1578,9 @@ mod tests {
                 current_poison: 0,
                 last_access: 0,
                 pearl_count: 0,
+                flags: Vec::new(),
+                current_quests: Vec::new(),
+                completed_quests: Vec::new(),
             }],
             ..Default::default()
         });
@@ -1210,6 +1594,7 @@ mod tests {
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
             unlock_curse: false,
+            is_gm: false, gm_login: false,
             tx: crate::state::SessionOutbox::for_test(std::sync::mpsc::sync_channel(256).0),
         });
         Arc::new(Mutex::new(state))
@@ -1222,8 +1607,9 @@ mod tests {
         let mut teleport = None;
         let mut goto = None;
         let mut lines = Vec::new();
+        let mut params = ScriptParams::default();
         apply_actions(
-            &mut guard, state, 1, 0, "测试NPC", &script, actions, None,
+            &mut guard, state, 1, 0, "测试NPC", &script, actions, None, &mut params,
             &mut to_session, &mut teleport, &mut goto, &mut lines,
         );
         to_session

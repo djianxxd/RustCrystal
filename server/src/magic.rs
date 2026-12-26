@@ -3673,7 +3673,7 @@ fn add_buff_target(
 }
 
 /// 道士召唤兽构造（C# `MonsterObject.GetMonster(info)` + `RefreshAll` 的 PetLevel 加成）。
-fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direction: u8) -> Monster {
+pub(crate) fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direction: u8) -> Monster {
     let pet_level = level;
     let max_pet_level = if info.name == SKELETON_NAME { 4 + level } else { 1 + level * 2 };
     let max_hp = (info.max_hp + pet_level as i32 * 20).max(1);
@@ -3739,6 +3739,46 @@ fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direction: u8) -
         heal_time_ms: 0,
         operate_time_ms: 0,
     }
+}
+
+/// C# `NPCSegment.Act ActionType.GivePet`：按真实怪物表生成宠物并放入主人所在地图。
+/// 返回是否找到对应怪物并成功生成；生成的 `ObjectMonster` 包追加到 `to_session`。
+pub(crate) fn spawn_npc_pet(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    name: &str,
+    level: u8,
+    to_session: &mut Vec<ServerMessage>,
+) -> bool {
+    let Some(info) = guard.entities.monsters.values()
+        .find(|info| info.name.eq_ignore_ascii_case(name.trim()))
+        .cloned()
+    else { return false };
+
+    let (ox, oy, direction) = {
+        let session = guard.sessions.get(&session_id);
+        let account = session.and_then(|s| s.account.as_ref());
+        let index = session.and_then(|s| s.char_index);
+        let Some(character) = account.and_then(|a| guard.accounts.get(a))
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+        else { return false };
+        (character.x, character.y, character.direction)
+    };
+    let (sx, sy) = point_move(ox, oy, direction);
+    let (sx, sy) = if cell_valid(guard, sx, sy) { (sx, sy) } else { (ox, oy) };
+
+    let mut pet = build_pet(&info, session_id, level, direction);
+    pet.x = sx;
+    pet.y = sy;
+    pet.wake_at = Instant::now() + std::time::Duration::from_millis(1000);
+    pet.enter_seq = guard.alloc_enter_seq();
+    pet.operate_time_ms = 0;
+    let object_id = guard.world.next_object_id;
+    guard.world.next_object_id += 1;
+    pet.object_id = object_id;
+    to_session.push(world::monster_packet(&pet));
+    guard.world.monsters.insert(object_id, pet);
+    true
 }
 
 /// 一次道士施法的上下文（快照 + 技能信息 + 派生属性 + 请求）。

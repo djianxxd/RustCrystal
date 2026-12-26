@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WORLD_OBJECT_BASE: u32 = 100_000_000;
+pub(crate) const WORLD_OBJECT_BASE: u32 = 100_000_000;
 const MONSTER_ATTACK_COOLDOWN: Duration = Duration::from_millis(1300);
 /// 新刷出的怪物出生保护（C# `MonsterObject.Spawned`：`ActionTime = Envir.Time + 2000`）。
 const SPAWN_ACTION_DELAY: Duration = Duration::from_millis(2000);
@@ -131,7 +131,7 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
     let mut world = GameWorld {
         map_file: map.file.clone(),
         built: true,
-        next_object_id: WORLD_OBJECT_BASE,
+        next_object_id: guard.next_world_object_id.max(WORLD_OBJECT_BASE),
         ..Default::default()
     };
 
@@ -216,15 +216,15 @@ pub fn ensure_world(guard: &mut RuntimeState, map: &MapInfoEntry, grid: &MapGrid
         });
     }
 
+    guard.next_world_object_id = guard.next_world_object_id.max(world.next_object_id);
     guard.world = world;
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn build_monster(
+pub(crate) fn build_monster(
     info: &MonsterInfo,
     spawn: &SpawnInfo,
-    slot: usize,
+    slot: Option<usize>,
     object_id: u32,
     x: i32,
     y: i32,
@@ -272,7 +272,7 @@ fn build_monster(
         hp: max_hp,
         max_hp,
         spawn: spawn.clone(),
-        spawn_slot: Some(slot),
+        spawn_slot: slot,
         route,
         route_point: 0,
         route_waiting: false,
@@ -334,7 +334,7 @@ fn spawn_at_slot(
         // C# `MonsterObject` 构造时朝向随机 0..7；`MapRespawn.Spawn` 逐只掷稀有度。
         let direction = (next_rand(rng) % 8) as u8;
         let rarity = rarity_cfg.roll_with(next_rand(rng) % 10_000);
-        let mut monster = build_monster(&info, &spawn, slot, object_id, x, y, direction,
+        let mut monster = build_monster(&info, &spawn, Some(slot), object_id, x, y, direction,
             route.clone(), rarity, rarity_cfg, now);
         monster.enter_seq = *next_enter_seq;
         *next_enter_seq = next_enter_seq.saturating_add(1);
@@ -684,10 +684,21 @@ pub fn broadcast_events(
     messages: Vec<ServerMessage>,
     except: Option<u64>,
 ) {
+    let map = guard.current_map.clone();
+    broadcast_events_to(guard, messages, &map, except);
+}
+
+/// 与 [`broadcast_events`] 相同的视野感知广播，但显式指定目标地图。
+/// 供 NPC 脚本跨地图刷怪/清怪使用，不依赖 `guard.current_map` 是否恰好切到目标图。
+pub fn broadcast_events_to(
+    guard: &mut RuntimeState,
+    messages: Vec<ServerMessage>,
+    map: &str,
+    except: Option<u64>,
+) {
     if messages.is_empty() {
         return;
     }
-    let map = guard.current_map.clone();
     for message in messages {
         if let Some((object_id, x, y)) = entity_add_target(&message) {
             let payload = message.encode();
@@ -718,7 +729,7 @@ pub fn broadcast_events(
                 .map(|s| s.id)
                 .collect();
             for id in ids {
-                let on_map = guard.character_map(id).as_deref() == Some(map.as_str());
+                let on_map = guard.character_map(id).as_deref() == Some(map);
                 let Some(session) = guard.sessions.get_mut(&id) else { continue };
                 let had = session.visible.remove(&object_id);
                 if had || on_map {
@@ -772,7 +783,7 @@ pub fn broadcast_events(
         let payload = message.encode();
         let ids: Vec<u64> = guard.sessions.values()
             .filter(|s| s.stage == Stage::Game && s.world_ready && Some(s.id) != except
-                && guard.character_map(s.id).as_deref() == Some(map.as_str()))
+                && guard.character_map(s.id).as_deref() == Some(map))
             .map(|s| s.id)
             .collect();
         for id in ids {
@@ -790,6 +801,16 @@ pub fn broadcast_locked(
     except: Option<u64>,
 ) {
     broadcast_events(guard, messages, except);
+}
+
+/// 已持有 state 锁时向指定地图的视野内玩家发包（见 [`broadcast_events_to`]）。
+pub fn broadcast_locked_to(
+    guard: &mut RuntimeState,
+    messages: Vec<ServerMessage>,
+    map: &str,
+    except: Option<u64>,
+) {
+    broadcast_events_to(guard, messages, map, except);
 }
 
 /// 玩家所在角色坐标（地图, x, y）；未进游戏或角色不存在时返回 None。
