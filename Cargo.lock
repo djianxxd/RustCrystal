@@ -3814,6 +3814,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcrystal-guiedit"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "chrono",
+ "eframe",
+ "flate2",
+ "image",
+ "memmap2",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "walkdir",
+]
+
+[[package]]
 name = "rustcrystal-microgateway"
 version = "0.1.0"
 dependencies = [

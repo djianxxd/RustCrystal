@@ -1,8 +1,8 @@
 # RustCrystal
 
-用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
+用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关与原生界面编辑器 GuiEdit。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。`cargo build --workspace` 通过，`cargo test --workspace -- --test-threads=1` 共 280 项测试全部通过（client 83、common 50、server 105、tools 13、microgateway 29）。服务端端到端测试请串行运行，默认并行会因多个真实世界实例争抢 CPU 导致 PK 等时序用例长时间等待。
+> 当前状态：可运行纵切版本。原有各 crate 共 280 项测试已通过（client 83、common 50、server 105、tools 13、microgateway 29）；新增 `guiedit` 24 项测试全部通过（含真实 `LoginScene` 渲染与 headless 桌面循环）。服务端端到端测试请串行运行，默认并行会因多个真实世界实例争抢 CPU 导致 PK 等时序用例长时间等待。
 
 ## 目录结构
 
@@ -23,10 +23,14 @@ rustcrystal/
 │   ├── tests/http_gateway.rs
 │   ├── MicroGateway.ini  # 默认配置模板
 │   └── README.md         # 协议、索引格式与兼容性说明
+├── guiedit/              # Crystal GuiEdit 的原生 Rust 重写（兼容 UiDump / Data\UI 布局）
+│   ├── src/{model,edit,names,library,render,text,publish,sync,builder,cli,app}.rs
+│   └── README.md         # 功能、性能设计、CLI 与快捷键
 ├── dist/                 # 分离后的发布目录（由脚本生成）
 │   ├── client/           # exe + SDL3.dll + Data/Fonts/Map/Sound
 │   ├── server/           # exe
-│   └── microgateway/     # 微端网关 exe、默认 ini 与说明
+│   ├── microgateway/     # 微端网关 exe、默认 ini 与说明
+│   └── guiedit/          # 原生界面编辑器 guiedit.exe 与说明
 ├── DOC/                  # 项目文档（架构、协议、玩法、开发说明）
 └── data/                 # 运行时生成的账号库（accounts.txt）
 ```
@@ -110,6 +114,21 @@ cargo run -p rustcrystal-microgateway -- --build-index --root F:\code\Mir2\Cryst
 ```
 
 支持 `/api/file`（Range/gzip）、`/api/libheader`、`/api/libimage`、`POST /api/libimages`、`/api/health`、访问码、CORS、并发限流、人工延迟、每日日志与高密度紧凑 egui 管理界面（默认 820×480，设置区可折叠）。发布脚本会把 `microgateway.exe` 放到 `dist/microgateway`；该目录未复制 12 GB 资源，部署时编辑 `MicroGateway.ini` 的 `ResourceRoot` 或传入 `--root`。完整协议、索引字段与差异说明见 [microgateway/README.md](microgateway/README.md)。
+
+### 启动 GuiEdit（Crystal 界面编辑器的 Rust 重写）
+
+`F:\code\Mir2\Crystal\GuiEdit` 已在本工作区重写为独立 crate `guiedit`（发布名 `rustcrystal-guiedit`，可执行文件 `guiedit.exe`），直接读写 Crystal 的 `UiDump\*.json` / `Data\UI\*.json` 布局与 `.Lib` v2/v3 图库，不需要 .NET 运行时：
+
+```powershell
+# 图形界面（自动猜测 Build\Client\Debug，也可显式传客户端目录）
+cargo run -p rustcrystal-guiedit -- F:\code\Mir2\Crystal\Build\Client\Debug
+
+# 免界面预览 / 自检 / 同步 / 发布生成
+cargo run -p rustcrystal-guiedit -- --shot --client F:\code\Mir2\Crystal\Build\Client\Debug --scene F:\code\Mir2\Crystal\Build\Client\Debug\UiDump\LoginScene@1024x768.json --out preview.png
+cargo run -p rustcrystal-guiedit -- --selftest --scene F:\code\Mir2\Crystal\Build\Client\Debug\UiDump\LoginScene@1024x768.json --log selftest.log
+```
+
+支持中文控件树、按面板过滤、隐藏其他、画布拖动/方向键微调/Shift 吸附、属性表改坐标/宽高/帧号/可见性、异步换图对话框、撤销、保存（自动 `.orig.json` 基线）、发布、多分辨率幂等同步、导出布局与按需编译客户端。启动性能上采用 JSON 先行 + 后台 `mmap` 解码 `.Lib` + 共享纹理 LRU + 虚拟化控件树 + 视口裁剪，release 开启 thin LTO。发布脚本会把 `guiedit.exe`（无黑框 GUI）与 `guiedit-cli.exe`（脚本/CI）放到 `dist/guiedit`。完整说明见 [guiedit/README.md](guiedit/README.md)。
 
 ## 已实现功能
 
