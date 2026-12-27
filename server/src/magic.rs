@@ -64,6 +64,7 @@ pub mod spell {
     pub const FLAME_FIELD: u8 = 49;
     pub const BLIZZARD: u8 = 50;
     pub const METEOR_STRIKE: u8 = 52;
+    pub const STORM_ESCAPE: u8 = 55;
     pub const HEALING: u8 = 61;
     pub const POISONING: u8 = 63;
     pub const SOUL_FIREBALL: u8 = 64;
@@ -2550,8 +2551,9 @@ fn attempt_cast(
                 },
             });
         }
-        spell::THUNDER_STORM | spell::FLAME_FIELD => {
-            // C# `ThunderStorm(magic)` / `FlameField`：以施法位置为中心 5×5（`Map.cs:1365-1407`）。
+        spell::THUNDER_STORM | spell::FLAME_FIELD | spell::STORM_ESCAPE => {
+            // C# `ThunderStorm(magic)` / `FlameField` / `StormEscape`：以施法位置为中心 5×5
+            // （`Map.cs:1365-1407`）。StormEscape 不把伤害 `/10`，但额外排入 +750ms 传送动作。
             let damage = cast_damage_mc(guard, &info, level, &stats);
             guard.pending_magic.push(PendingMagic {
                 due_ms: now + 500,
@@ -2570,6 +2572,20 @@ fn attempt_cast(
                     thunder_storm: req.spell == spell::THUNDER_STORM,
                 },
             });
+            if req.spell == spell::STORM_ESCAPE {
+                // C# `HumanObject.cs:3632-3638`：`ActionList.Add(DelayedAction(..., +750, magic, location))`。
+                guard.pending_magic.push(PendingMagic {
+                    due_ms: now + 750,
+                    map: snap.map.clone(),
+                    caster_session: session_id,
+                    caster_account: snap.account.clone(),
+                    caster_index: snap.char_index,
+                    caster_object_id: snap.object_id,
+                    spell: req.spell,
+                    level,
+                    kind: PendingMagicKind::StormEscape { x: req.x, y: req.y },
+                });
+            }
         }
         spell::ENERGY_REPULSOR | spell::POISONING | spell::SUMMON_SKELETON
         | spell::SUMMON_SHINSU | spell::SUMMON_HOLY_DEVA | spell::HIDING | spell::MASS_HIDING
@@ -3104,8 +3120,11 @@ fn complete_magic(
         PendingMagicKind::AreaDamage { x, y, radius, damage, thunder_storm } => {
             // C# FireBang/IceStorm（`Map.cs:1013-1058`）与 ThunderStorm/FlameField（`Map.cs:1365-1407`）：
             // 逐格跳过 `!cell.Valid`；FireBang/IceStorm 仅 `Attacked > 0` 训练，
-            // ThunderStorm 非不死系 `/10` 且命中任意可攻击目标即 `train = true`。
+            // ThunderStorm/FlameField/StormEscape 命中任意可攻击目标即 `train = true`
+            // （StormEscape 还需在 +750ms 传送成功后再单独训练一次）。
             let mut train = false;
+            let train_on_any_target = *thunder_storm
+                || matches!(pending.spell, spell::FLAME_FIELD | spell::STORM_ESCAPE);
             let radius = *radius;
             for dy in -radius..=radius {
                 for dx in -radius..=radius {
@@ -3125,7 +3144,7 @@ fn complete_magic(
                         let dealt = apply_magic_damage_target(
                             guard, pending, target, cx, cy, value, direct, broadcast, logs,
                         );
-                        if *thunder_storm || dealt > 0 {
+                        if train_on_any_target || dealt > 0 {
                             train = true;
                         }
                     }
@@ -3223,6 +3242,7 @@ fn complete_magic(
         | PendingMagicKind::MagicShield { .. }
         | PendingMagicKind::MagicBooster { .. }
         | PendingMagicKind::Teleport
+        | PendingMagicKind::StormEscape { .. }
         | PendingMagicKind::IceThrust { .. }
         | PendingMagicKind::Blizzard { .. }
         | PendingMagicKind::MeteorStrike { .. } => {
@@ -3327,6 +3347,43 @@ fn complete_wizard_magic(
                 60_000, stats, Vec::new(), direct, broadcast,
             );
             grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::StormEscape { x, y } => {
+            // C# `HumanObject.cs:6134-6146`：当前地图 `NoTeleport` → 本地化提示并 return；
+            // `!CurrentMap.ValidPoint(location) || Random.Next(4) >= magic.Level+1` 则失败返回；
+            // 通过后 `Teleport(CurrentMap, location, false)`，广播 StormEscape 特效，
+            // 加 30 秒 TemporalFlux（传送蓝耗 +30%）并 `LevelMagic`。
+            let current_map = pending.map.clone();
+            let no_teleport = guard.maps.iter()
+                .find(|m| m.file == current_map)
+                .map(|m| m.no_teleport)
+                .unwrap_or(false);
+            if no_teleport {
+                direct.push((pending.caster_session, ServerMessage::Chat {
+                    message: guard.text("YouCannotTeleportOnMap"),
+                    chat_type: 1,
+                }));
+                return;
+            }
+            if !cell_valid(guard, *x, *y) {
+                return;
+            }
+            if next_int(guard, 4) >= pending.level as i32 + 1 {
+                return;
+            }
+            guard.pending_teleports.push(PendingTeleport {
+                session_id: pending.caster_session,
+                account: pending.caster_account.clone(),
+                char_index: pending.caster_index,
+                object_id: pending.caster_object_id,
+                spell: pending.spell,
+                map: current_map,
+                x: *x,
+                y: *y,
+            });
+            logs.push(format!(
+                "[技能] 风暴逃脱选点 ({x},{y})，等待世界 tick 结束换点",
+            ));
         }
         PendingMagicKind::Teleport => {
             // C# `HumanObject.cs:6150-6163`：当前地图 `NoTeleport` 时提示并返回；

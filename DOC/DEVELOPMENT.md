@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 366 项测试全部通过（client 101、common 55、server 142、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 367 项测试全部通过（client 101、common 55、server 143、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -371,3 +371,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
   - 新增 `apply_frost_control` 抽出冰刺术/寒冰掌共用的命中后控制：等级门槛 `Level + (玩家2/怪物10) >= target.Level`；SLOW 概率 `Random.Next(玩家100/怪物20) <= magic.Level`（玩家 4 回合、怪物 `5+Next(5)`），FROZEN 概率 `Random.Next(玩家100/怪物40) <= magic.Level`（玩家 2 回合、怪物 `5+Next(Freezing)`），`TickSpeed=1000`、`OperateTime=0`；冰刺术原有重复逻辑改为复用该函数。
 - `server/src/magic_tests.rs`：新增 `frost_crunch_uses_fireball_delay_and_applies_slow_or_frozen_only_on_damage`（火球飞行延迟 700ms、单体伤害、高 MAC 未破防不附毒、多次施放最终出现 SLOW/FROZEN）。全量 `cargo test --workspace -- --test-threads=1` 366 项通过（client 101、common 55、server 142、tools 14、microgateway 30、guiedit 24）。
 - 未覆盖/风险：寒冰掌对玩家目标的控制只复用同一 helper，测试仍以怪物目标为主；`apply_frost_control` 的毒抗/替换逻辑沿用既有 `apply_poison_*`，未单独逐字段验证。
+
+## 风暴逃脱(55)（2026-12-27）
+- `server/src/magic.rs`：`spell::STORM_ESCAPE=55`、`PendingMagicKind::StormEscape { x, y }`；`attempt_cast` 把 StormEscape 与 ThunderStorm/FlameField 同组：+500ms `AreaDamage`（中心施法位置、radius=2、`thunder_storm=false` 全额伤害），另 +750ms `StormEscape{x: req.x, y: req.y}`。
+- `AreaDamage` 训练条件按 C# `Map.cs:1365-1407` 修正为 `ThunderStorm/FlameField/StormEscape` 命中任意可攻击目标即 `train=true`（FireBang/IceStorm 仍仅 `Attacked>0` 才训练）；`StormEscape` 伤害不 `/10`，但命中目标训练一次，+750ms 传送成功后再训练一次。
+- `complete_wizard_magic::StormEscape`：当前地图 `NoTeleport` → 本地化提示并 return；`!cell_valid(x,y)` 或 `Random.Next(4) >= Level+1` → 静默返回；通过后写入 `pending_teleports`，保持与 Teleport 相同的“世界 tick 结束后换图”队列语义。
+- `server/src/world.rs`：`process_pending_teleports` 在 `spell == STORM_ESCAPE` 时，换图成功后先广播 `ServerMessage::ObjectEffect { ObjectID, Effect = SpellEffect::StormEscape(23) }`，再加 `TemporalFlux`（30 秒、`TeleportManaPenaltyPercent=30`）并 `grant_level`（C# `HumanObject.cs:6142-6145`）。
+- `server/src/magic_tests.rs`：新增 `storm_escape_deals_full_5x5_then_escapes_with_effect_and_temporal_flux`（+500/+750 两个动作、全额/非 /10、目标训练、延迟换点、3 级必过概率、`ObjectEffect(23)`、30 秒 Buff/派生蓝耗、`NoTeleport` 提示且不移动不加 Buff）。全量 `cargo test --workspace -- --test-threads=1` 367 项通过（client 101、common 55、server 143、tools 14、microgateway 30、guiedit 24）。
+- 未覆盖/风险：`Blink(151)` 仍未接入同一队列；`StormEscape` 失败随机分支未用固定 RNG 断言；`NoTeleport` 判定与 Teleport 一样使用 `pending.map`（200ms/750ms 内被其他效果换图的极窄差异）。

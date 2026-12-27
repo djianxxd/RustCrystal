@@ -273,6 +273,9 @@ pub enum PendingMagicKind {
     /// Teleport：延时 200ms 由 `MagicTeleport` 在绑定地图随机落点
     /// （C# `HumanObject.cs:3587-3590,6150-6163`、`PlayerObject.MagicTeleport`）。
     Teleport,
+    /// StormEscape：+750ms 在当前地图指定落点随机逃脱
+    /// （C# `HumanObject.cs:3632-3638,6134-6146`）。
+    StormEscape { x: i32, y: i32 },
     /// IceThrust：+1500ms 后在正前 3×3 区域结算近/远两档伤害并概率附 SLOW/FROZEN
     /// （C# `HumanObject.cs:4382-4394`、`Map.cs:1561-1636`）。
     IceThrust { x: i32, y: i32, direction: u8, near: i32, far: i32 },

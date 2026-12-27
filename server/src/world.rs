@@ -1688,6 +1688,17 @@ pub fn process_pending_teleports(state: &SharedState) -> Vec<String> {
             continue;
         }
         let mut guard = state.lock_recover();
+        if teleport.spell == crate::magic::spell::STORM_ESCAPE {
+            // C# `HumanObject.cs:6142`：`CurrentMap.Broadcast(new S.ObjectEffect
+            // { ObjectID = ObjectID, Effect = SpellEffect.StormEscape }, CurrentLocation)`。
+            broadcast_locked(&mut guard, vec![ServerMessage::ObjectEffect {
+                object_id: teleport.object_id,
+                effect: crate::magic::spell_effect::STORM_ESCAPE,
+                effect_type: 0,
+                delay_time: 0,
+                time: 0,
+            }], None);
+        }
         let caster_name = guard.accounts.get(&teleport.account)
             .and_then(|a| a.characters.iter().find(|c| c.index == teleport.char_index))
             .map(|c| c.name.clone())

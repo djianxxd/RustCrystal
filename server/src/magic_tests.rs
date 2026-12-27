@@ -4631,3 +4631,140 @@
         assert!(saw_slow, "寒冰掌命中后应按概率施加 SLOW");
         assert!(saw_frozen, "寒冰掌命中后应按概率施加 FROZEN");
     }
+
+    /// 风暴逃脱(55)：C# `HumanObject.cs:3632-3638` 先排入 `ThunderStorm(magic)`（+500ms，5×5 全额），
+    /// 再排 +750ms 逃脱动作；`HumanObject.cs:6134-6146` 校验当前地图 `NoTeleport`、目标点可走、
+    /// `Random.Next(4) < Level+1`，成功后换点、广播 `SpellEffect.StormEscape`、加 30 秒
+    /// `TemporalFlux`（传送蓝耗 +30%）并 `LevelMagic`。
+    #[test]
+    fn storm_escape_deals_full_5x5_then_escapes_with_effect_and_temporal_flux() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.maps.push(rustcrystal_common::data::MapInfoEntry {
+                index: 991,
+                file: "storm_test".into(),
+                title: "风暴测试".into(),
+                start: Some((10, 20)),
+                ..Default::default()
+            });
+            guard.grids.insert("storm_test".into(), test_grid(40, 40, &[]));
+            guard.activate_world("storm_test");
+            guard.world.monsters.clear();
+            let mut c = base_character(1, "风暴", 1, 40, 10, 20);
+            c.map = "storm_test".into();
+            c.bind_map = "storm_test".into();
+            c.bind_x = 20;
+            c.bind_y = 20;
+            c.mp = 10_000_000;
+            c.magics.push(learned(55, 3));
+            rx = add_character(&mut guard, "storm", c, 1, 7);
+            guard.world.monsters.insert(900, test_monster(900, 11, 20, 10_000_000, 0));
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 55, direction: 2, target_id: 0, x: 15, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 55, cast: true, .. })),
+            "应回 S.Magic(55, cast=true): {msgs:?}");
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 2, "应排入范围伤害与逃脱两个动作");
+            let area = guard.pending_magic.iter().find(|p| p.due_ms == 5_500)
+                .expect("+500ms 范围伤害");
+            match area.kind {
+                PendingMagicKind::AreaDamage { x, y, radius, damage: d, thunder_storm } => {
+                    assert_eq!((x, y, radius), (10, 20, 2), "以施法位置为中心 5×5");
+                    assert!(!thunder_storm, "StormEscape 不把非不死系伤害 /10");
+                    damage = d;
+                }
+                ref other => panic!("应为 AreaDamage: {other:?}"),
+            }
+            let escape = guard.pending_magic.iter().find(|p| p.due_ms == 5_750)
+                .expect("+750ms 逃脱动作");
+            assert!(matches!(escape.kind, PendingMagicKind::StormEscape { x: 15, y: 20 }));
+        }
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&900).unwrap().hp, 10_000_000 - damage,
+                "5×5 内目标应受全额伤害");
+            assert!(guard.pending_teleports.is_empty(), "+750ms 前不应排队换点");
+        }
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_750)
+        };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_teleports.len(), 1, "3 级必过 Random.Next(4) < 4");
+            let pending = &guard.pending_teleports[0];
+            assert_eq!(pending.spell, 55);
+            assert_eq!(pending.map, "storm_test");
+            assert_eq!((pending.x, pending.y), (15, 20));
+            let ch = &guard.accounts.get("storm").unwrap().characters[0];
+            assert_eq!((ch.x, ch.y), (10, 20), "world tick 结束前不换点");
+            assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
+                "换点前不应加 TemporalFlux");
+        }
+
+        let _ = drain(&rx);
+        let _ = crate::world::process_pending_teleports(&state);
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::ObjectEffect { object_id: 7, effect, .. }
+                if *effect == spell_effect::STORM_ESCAPE)),
+            "换点成功应广播 ObjectEffect(StormEscape): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("storm").unwrap().characters[0];
+            assert_eq!((ch.x, ch.y), (15, 20), "应到达 C.Magic.Location");
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::TEMPORAL_FLUX)
+                .expect("成功应加 TemporalFlux");
+            assert_eq!(buff.expire_time_ms, 30_000);
+            assert_eq!(buff.stats, vec![(stat::TELEPORT_MANA_PENALTY_PERCENT, 30)]);
+            assert_eq!(guard.derived_stats(ch).teleport_mana_penalty_percent, 30);
+        }
+
+        // NoTeleport 地图：+750ms 只回本地化提示，不换点不加 Buff。
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.maps.iter_mut().find(|m| m.file == "storm_test").unwrap().no_teleport = true;
+            let ch = &mut guard.accounts.get_mut("storm").unwrap().characters[0];
+            ch.buffs.retain(|b| b.buff_type != buff_type::TEMPORAL_FLUX);
+            ch.action_time_ms = 0;
+            ch.spell_time_ms = 0;
+            guard.time_ms = 9_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 55, direction: 2, target_id: 0, x: 16, y: 20, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 9_500)
+        };
+        let (direct, _) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 9_750)
+        };
+        let expected_message = state.lock().unwrap().text("YouCannotTeleportOnMap");
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::Chat { message, .. } if *message == expected_message)),
+            "NoTeleport 应提示本地化文案: {direct:?}");
+        let guard = state.lock().unwrap();
+        assert!(guard.pending_teleports.is_empty(), "NoTeleport 不应排队换点");
+        let ch = &guard.accounts.get("storm").unwrap().characters[0];
+        assert_eq!((ch.x, ch.y), (15, 20), "NoTeleport 不应移动");
+        assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
+            "NoTeleport 失败不应加 TemporalFlux");
+    }
