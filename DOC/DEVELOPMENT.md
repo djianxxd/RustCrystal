@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 364 项测试全部通过（client 101、common 55、server 140、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 365 项测试全部通过（client 101、common 55、server 141、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -352,4 +352,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
     - `MagicBooster`：`LevelMagic`（无条件）并加 60 秒 Buff；stats `MinMC/MaxMC = bonus`、`ManaPenaltyPercent = 6+Level`；`MagicBooster` 的 BuffInfo 为 `ResetDuration + Visible`，重施只刷新时长、不替换首次 stats（与 C# `MapObject.AddBuff` 一致）。
     - `IceThrust`：按 `Map.cs:1561-1636` 从 `location`（施法前一格）取 `PreviousDir/Dir/NextDir` 三列，每列沿 Dir 推 3 格；第 1/2 排近伤害、第 3 排远伤害；命中且 `Level + (玩家2/怪物10) >= target.Level` 时按 `Random.Next(玩家100/怪物20) <= Level` 附 SLOW、按 `Random.Next(玩家100/怪物40) <= Level` 附 FROZEN（玩家 4/2，怪物 `5+Random.Next(5)` / `5+Random.Next(Freezing)`，`TickSpeed=1000`），并 `reset_operate_time`；至少命中一个目标才 `LevelMagic`。
 - `server/src/magic_tests.rs`：新增 `magic_booster_adds_visible_mc_buff_and_mana_penalty_and_resets_duration`（+500ms、S.AddBuff 本人与广播、60 秒、Min/MaxMC +18、8% 蓝耗对火球生效、3 级重施仅刷新时长保留原 stats）；`ice_thrust_hits_front_3x3_near_far_and_applies_slow_or_frozen`（3×3 形状、近/远伤害、范围外不命中、多次施放最终出现 SLOW 与 FROZEN）。全量 `cargo test --workspace -- --test-threads=1` 364 项通过（client 101、common 55、server 140、tools 14、microgateway 30、guiedit 24）。
-- 未覆盖/风险：瞬移(37)/魔法盾之外的 `TeleportManaPenaltyPercent` 生产者（TemporalFlux 等）尚未接入；冰刺术玩家目标只验证毒状态，未单独测试玩家眩晕后操作锁；`MagicBooster` 重施按原版 `ResetDuration` 保留首次属性（不是 Bug）。
+- 未覆盖/风险：其余 `TeleportManaPenaltyPercent` 生产者（如 `Blink`/`StormEscape` 的 TemporalFlux 路径）尚未统一接入；冰刺术玩家目标只验证毒状态，未单独测试玩家眩晕后操作锁；`MagicBooster` 重施按原版 `ResetDuration` 保留首次属性（不是 Bug）。
+
+## 瞬息移动(37) 与延后换图队列（2026-12-27）
+- `common/src/data.rs`：`MapInfoEntry.no_teleport` 解析 `NOTELEPORT`（C# `MapInfoText.cs:390`）；真实 MapInfo 解析测试断言 `0137 竞技之地` 带该标记。
+- `server/src/state.rs`：`PendingMagicKind::Teleport`；`PendingTeleport` 结构（会话/账号/角色/对象/技能/目标地图/坐标）与 `RuntimeState.pending_teleports`。
+- `server/src/magic.rs`：
+  - `attempt_cast`：`TELEPORT(37)` +200ms 入队（C# `HumanObject.cs:3587-3590`）。
+  - `complete_wizard_magic`：当前地图 `NoTeleport` → `S.Chat` 本地化 `YouCannotTeleportOnMap` 后 return；否则按 `BindMap` 的 `Width/(Level+1)`、`Height/(Level+1)` 在绑定坐标周围随机 200 次，首个可走格写入 `pending_teleports`；不立即切图/加 Buff/训练。
+- `server/src/world.rs`：`tick()` 在所有活动地图 `tick_active` 完成后调用 `process_pending_teleports`；对每项调用既有 `net::teleport_player` 完成 `MapChanged`、新图视野同步与 `ActiveBlizzard` 清理，成功后 `add_buff_player(TemporalFlux, 30s, TeleportManaPenaltyPercent=30)` 并 `grant_level`（C# `HumanObject.cs:6160-6161`）。
+- `server/src/magic_tests.rs`：新增 `teleport_uses_bind_map_queues_map_switch_adds_temporal_flux_and_respects_no_teleport`（+200ms、队列延迟、绑定范围与可走落点、成功换图/30 秒 Buff/派生蓝耗、`NOTELEPORT` 提示且不移动不加 Buff）。全量 `cargo test --workspace -- --test-threads=1` 365 项通过（client 101、common 55、server 141、tools 14、microgateway 30、guiedit 24）。
+- 未覆盖/风险：`Blink(151)`/`StormEscape(55)` 未接入同一队列；`Teleport` 的 `NoTeleport` 判定使用施法地图 `pending.map`（若 200ms 内被其他效果换图，C# 使用 `CurrentMap`，存在极窄边界差异）；`teleport_player` 的 `RequiredGroup` 等地图准入规则仍未实现。

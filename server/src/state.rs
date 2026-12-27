@@ -270,6 +270,9 @@ pub enum PendingMagicKind {
     MagicShield { value: i32 },
     /// MagicBooster：延时 500ms 给自身加魔力强化 Buff（C# `HumanObject.cs:6282-6294,4396-4401`）。
     MagicBooster { bonus: i32 },
+    /// Teleport：延时 200ms 由 `MagicTeleport` 在绑定地图随机落点
+    /// （C# `HumanObject.cs:3587-3590,6150-6163`、`PlayerObject.MagicTeleport`）。
+    Teleport,
     /// IceThrust：+1500ms 后在正前 3×3 区域结算近/远两档伤害并概率附 SLOW/FROZEN
     /// （C# `HumanObject.cs:4382-4394`、`Map.cs:1561-1636`）。
     IceThrust { x: i32, y: i32, direction: u8, near: i32, far: i32 },
@@ -294,6 +297,21 @@ pub struct PendingMagic {
     #[allow(dead_code)]
     pub level: u8,
     pub kind: PendingMagicKind,
+}
+
+/// `Teleport` 已选好绑定地图落点、等待本 world tick 结束后真正换图的队列项。
+/// 换图会切换 `RuntimeState.world/current_map/grid` 并重跑可见性同步，不能在世界 tick
+/// 遍历活动地图的中途执行；由 `world::process_pending_teleports` 在所有地图 tick 完成后处理。
+#[derive(Clone, Debug)]
+pub struct PendingTeleport {
+    pub session_id: u64,
+    pub account: String,
+    pub char_index: i32,
+    pub object_id: u32,
+    pub spell: u8,
+    pub map: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 /// 动作/施法锁定期间的施法请求排队（C# `MirConnection._retryList`）：
@@ -1465,6 +1483,8 @@ pub struct RuntimeState {
     pub localization: HashMap<String, String>,
     /// 延时魔法结算队列（C# 各角色 `ActionList` 中的 `DelayedType.Magic`）。
     pub pending_magic: Vec<PendingMagic>,
+    /// 已选好落点、等待世界 tick 结束后执行的传送（Teleport 用）。
+    pub pending_teleports: Vec<PendingTeleport>,
     /// 行动/施法锁定期间排队的施法请求（C# `MirConnection._retryList`）。
     pub retry_casts: Vec<RetryCast>,
     /// 地面持续法术对象（C# `Map.Spells` / `SpellObject`），按施法地图结算。
@@ -1569,6 +1589,7 @@ impl RuntimeState {
                 .unwrap_or_default().trim().to_string(),
             localization: rustcrystal_common::data::load_localization(root),
             pending_magic: Vec::new(),
+            pending_teleports: Vec::new(),
             retry_casts: Vec::new(),
             spell_objects: Vec::new(),
             next_spell_object_id: 0x4000_0000,

@@ -12,7 +12,7 @@ use rustcrystal_common::data::{
 use rustcrystal_common::protocol::{ObjectMonsterPacket, ObjectNpcPacket, ServerMessage};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const WORLD_OBJECT_BASE: u32 = 100_000_000;
@@ -1656,6 +1656,60 @@ pub fn tick(state: &SharedState) -> Vec<String> {
             guard.activate_world(&map);
         }
         logs.extend(tick_active(state));
+    }
+    logs.extend(process_pending_teleports(state));
+    logs
+}
+
+/// 执行瞬息移动等已选好落点的延迟传送（必须在活动地图 tick 循环之外调用）。
+/// 换图成功后按 C# `HumanObject.cs:6160-6161` 加 30 秒 `TemporalFlux`
+/// （`TeleportManaPenaltyPercent = 30`）并 `LevelMagic`。
+pub fn process_pending_teleports(state: &SharedState) -> Vec<String> {
+    let mut logs = Vec::new();
+    let pending = {
+        let mut guard = state.lock_recover();
+        if guard.pending_teleports.is_empty() {
+            return logs;
+        }
+        std::mem::take(&mut guard.pending_teleports)
+    };
+    let maps = {
+        let guard = state.lock_recover();
+        Arc::new(guard.maps.clone())
+    };
+    for teleport in pending {
+        let teleport_logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let moved = crate::net::teleport_player(
+            state, &teleport_logs, maps.clone(), teleport.session_id,
+            &teleport.map, teleport.x, teleport.y,
+        );
+        logs.extend(teleport_logs.lock().unwrap().drain(..));
+        if !moved {
+            continue;
+        }
+        let mut guard = state.lock_recover();
+        let caster_name = guard.accounts.get(&teleport.account)
+            .and_then(|a| a.characters.iter().find(|c| c.index == teleport.char_index))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        crate::magic::add_buff_player(
+            &mut guard, &teleport.account, teleport.char_index, &caster_name,
+            teleport.object_id,
+            rustcrystal_common::data::buff_type::TEMPORAL_FLUX,
+            30_000,
+            vec![(rustcrystal_common::data::stat::TELEPORT_MANA_PENALTY_PERCENT, 30)],
+            Vec::new(), &mut direct, &mut broadcast,
+        );
+        crate::magic::grant_level(
+            &mut guard, &teleport.account, teleport.char_index, teleport.object_id,
+            teleport.session_id, teleport.spell, &mut direct,
+        );
+        for (sid, message) in direct {
+            crate::net::send_now(&mut guard, sid, message);
+        }
+        broadcast_locked(&mut guard, broadcast, None);
     }
     logs
 }

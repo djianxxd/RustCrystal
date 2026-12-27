@@ -23,8 +23,8 @@ use crate::net::{push_log, SharedLog, SharedState};
 use crate::pk;
 use crate::state::{
     Character, CharacterBuff, CharacterDerived, CharacterMagic, MagicTargetRef, Monster,
-    MonsterBuff, PendingMagic, PendingMagicKind, Poison, RetryCast, RuntimeState, SpellObject,
-    Stage,
+    MonsterBuff, PendingMagic, PendingMagicKind, PendingTeleport, Poison, RetryCast, RuntimeState,
+    SpellObject, Stage,
 };
 use crate::world;
 use rustcrystal_common::data::{
@@ -47,6 +47,7 @@ const FIND_TARGET_DIST: i32 = 10;
 pub mod spell {
     pub const SHOULDER_DASH: u8 = 5;
     pub const FIREBALL: u8 = 31;
+    pub const TELEPORT: u8 = 37;
     pub const GREAT_FIREBALL: u8 = 34;
     pub const HELL_FIRE: u8 = 35;
     pub const THUNDERBOLT: u8 = 36;
@@ -2290,6 +2291,21 @@ fn attempt_cast(
                 }
             }
         }
+        spell::TELEPORT => {
+            // C# `HumanObject.cs:3587-3590`：`DelayedAction(..., Envir.Time + 200, magic, location)`；
+            // 落点不取 `C.Magic.Location`，由 `PlayerObject.MagicTeleport` 在绑定地图随机寻点。
+            guard.pending_magic.push(PendingMagic {
+                due_ms: now + 200,
+                map: snap.map.clone(),
+                caster_session: session_id,
+                caster_account: snap.account.clone(),
+                caster_index: snap.char_index,
+                caster_object_id: snap.object_id,
+                spell: req.spell,
+                level,
+                kind: PendingMagicKind::Teleport,
+            });
+        }
         spell::HEALING => {
             // `if (target == null) { target = DefaultMagicTarget; targetID = ObjectID; }`
             let heal_target = match target {
@@ -2865,7 +2881,7 @@ pub fn level_magic_msgs(
     messages
 }
 
-fn grant_level(
+pub(crate) fn grant_level(
     guard: &mut RuntimeState,
     account: &str,
     index: i32,
@@ -3193,6 +3209,7 @@ fn complete_magic(
         PendingMagicKind::FireWall { .. }
         | PendingMagicKind::MagicShield { .. }
         | PendingMagicKind::MagicBooster { .. }
+        | PendingMagicKind::Teleport
         | PendingMagicKind::IceThrust { .. }
         | PendingMagicKind::Blizzard { .. }
         | PendingMagicKind::MeteorStrike { .. } => {
@@ -3297,6 +3314,65 @@ fn complete_wizard_magic(
                 60_000, stats, Vec::new(), direct, broadcast,
             );
             grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::Teleport => {
+            // C# `HumanObject.cs:6150-6163`：当前地图 `NoTeleport` 时提示并返回；
+            // 否则 `PlayerObject.MagicTeleport` 在 `BindMapIndex` 的绑定坐标周围
+            // `Width/(Level+1)`、`Height/(Level+1)` 范围随机 200 次，选到 `ValidPoint` 即传送。
+            // 换图延后到 world tick 结束（见 `PendingTeleport`），成功后由
+            // `world::process_pending_teleports` 加 `TemporalFlux` 30 秒 Buff 并 `LevelMagic`。
+            let current_map = pending.map.clone();
+            let no_teleport = guard.maps.iter()
+                .find(|m| m.file == current_map)
+                .map(|m| m.no_teleport)
+                .unwrap_or(false);
+            if no_teleport {
+                direct.push((pending.caster_session, ServerMessage::Chat {
+                    message: guard.text("YouCannotTeleportOnMap"),
+                    chat_type: 1,
+                }));
+                return;
+            }
+            let (bind_map, bind_x, bind_y) = match get_character(guard, pending.caster_session) {
+                Some(c) => (c.bind_map.clone(), c.bind_x, c.bind_y),
+                None => return,
+            };
+            let bind_entry = guard.maps.iter().find(|m| {
+                m.file == bind_map || m.index.to_string() == bind_map || m.title == bind_map
+            }).cloned();
+            let Some(bind_entry) = bind_entry else { return };
+            let Some(grid) = guard.grid_for_map(&bind_entry.file) else { return };
+            let divisor = pending.level as i32 + 1;
+            let map_size_x = grid.width as i32 / divisor;
+            let map_size_y = grid.height as i32 / divisor;
+            let mut destination = None;
+            for _ in 0..200 {
+                // .NET `Random.Next(-n, n)`：n<=0 时返回 0，否则 [ -n, n )。
+                let jitter = |guard: &mut RuntimeState, n: i32| -> i32 {
+                    if n <= 0 { 0 } else { (guard.rand() % (n as u32 * 2)) as i32 - n }
+                };
+                let x = bind_x + jitter(guard, map_size_x);
+                let y = bind_y + jitter(guard, map_size_y);
+                if grid.is_walkable(x, y) {
+                    destination = Some((x, y));
+                    break;
+                }
+            }
+            let Some((x, y)) = destination else { return };
+            guard.pending_teleports.push(PendingTeleport {
+                session_id: pending.caster_session,
+                account: pending.caster_account.clone(),
+                char_index: pending.caster_index,
+                object_id: pending.caster_object_id,
+                spell: pending.spell,
+                map: bind_entry.file.clone(),
+                x,
+                y,
+            });
+            logs.push(format!(
+                "[技能] 瞬息移动选点 {} ({x},{y})，等待世界 tick 结束换图",
+                bind_entry.title,
+            ));
         }
         PendingMagicKind::IceThrust { x, y, direction, near, far } => {
             // C# `Map.cs:1561-1636`：以 `location`（施法前一格）为基准，

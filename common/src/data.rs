@@ -90,6 +90,8 @@ pub struct MapInfoEntry {
     pub no_pets: bool,
     /// C# `MapInfo.NoReincarnation`：禁止施放复生。
     pub no_reincarnation: bool,
+    /// C# `MapInfo.NoTeleport`：不能随机传送/回城（Teleport/Blink/StormEscape 检查）。
+    pub no_teleport: bool,
     /// C# `MapInfo.FireWallLimit` / `FireWallCount`：`FIREWALLLIMIT` + `FIREWALLCOUNT(n)`。
     pub fire_wall_limit: bool,
     pub fire_wall_count: i32,
@@ -308,6 +310,7 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 no_fight: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOFIGHT")),
                 no_pets: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOPETS")),
                 no_reincarnation: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOREINCARNATION")),
+                no_teleport: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOTELEPORT")),
                 no_drop_player: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPPLAYER")),
                 no_drop_monster: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPMONSTER")),
                 fire_wall_limit: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("FIREWALLLIMIT")),
@@ -2233,6 +2236,9 @@ mod tests {
 
         let maps = parse_map_info(&root.join("Envir").join("MapInfo.txt")).unwrap();
         let bichuan = maps.iter().find(|m| m.file == "0").unwrap();
+        assert!(!bichuan.no_teleport, "比奇省不应有 NOTELEPORT");
+        let arena = maps.iter().find(|m| m.index == 22).expect("0137 竞技之地");
+        assert!(arena.no_teleport, "0137 竞技之地带 NOTELEPORT 标记");
         assert!(!bichuan.spawns.is_empty(), "MapInfo.txt 应解析出 RESPAWN 刷怪点");
         assert!(bichuan.spawns.iter().all(|s| s.interval >= 1));
         let all_spawns: Vec<&SpawnInfo> = maps.iter().flat_map(|m| m.spawns.iter()).collect();

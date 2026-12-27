@@ -4394,3 +4394,121 @@
         assert!(saw_slow, "冰刺术应按概率施加 SLOW");
         assert!(saw_frozen, "冰刺术应按概率施加 FROZEN");
     }
+
+    /// 瞬息移动(37)：C# `HumanObject.cs:3587-3590,6150-6163` + `PlayerObject.MagicTeleport`。
+    /// +200ms 后按 `BindMapIndex/BindLocation` 当前地图宽高 `/(Level+1)` 随机寻点；
+    /// 换图延后到 world tick 结束后执行，成功才加 30 秒 `TemporalFlux`（传送蓝耗 +30%）
+    /// 并 `LevelMagic`；`NoTeleport` 地图只提示、不传送不加 Buff。
+    #[test]
+    fn teleport_uses_bind_map_queues_map_switch_adds_temporal_flux_and_respects_no_teleport() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.maps.push(rustcrystal_common::data::MapInfoEntry {
+                index: 990,
+                file: "teleport_test".into(),
+                title: "传送测试".into(),
+                start: Some((20, 20)),
+                ..Default::default()
+            });
+            let grid = test_grid(40, 40, &[]);
+            guard.grids.insert("teleport_test".into(), grid);
+            guard.activate_world("teleport_test");
+            guard.world.monsters.clear();
+            let mut c = base_character(1, "瞬移", 1, 40, 10, 10);
+            c.map = "teleport_test".into();
+            c.bind_map = "teleport_test".into();
+            c.bind_x = 20;
+            c.bind_y = 20;
+            c.mp = 5_000;
+            c.magics.push(learned(37, 2));
+            rx = add_character(&mut guard, "teleport", c, 1, 7);
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 37, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 37, cast: true, .. })),
+            "应回 S.Magic(37, cast=true): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_200, "+200ms 结算");
+            assert!(matches!(guard.pending_magic[0].kind, PendingMagicKind::Teleport));
+        }
+        let (direct, _) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_200)
+        };
+        assert!(direct.is_empty(), "+200ms 只选点排队，不应立即发包：{direct:?}");
+        let destination;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_teleports.len(), 1);
+            let pending = &guard.pending_teleports[0];
+            assert_eq!(pending.session_id, 1);
+            assert_eq!(pending.map, "teleport_test");
+            assert_eq!(pending.spell, 37);
+            // level=2 → divisor=3 → mapSize=40/3=13；绑定 (20,20) → 落点 [7,32]。
+            assert!((7..=32).contains(&pending.x), "x 应在绑定点±13：{}", pending.x);
+            assert!((7..=32).contains(&pending.y), "y 应在绑定点±13：{}", pending.y);
+            assert!(guard.grid.as_ref().unwrap().is_walkable(pending.x, pending.y),
+                "落点必须可走");
+            destination = (pending.x, pending.y);
+            let ch = &guard.accounts.get("teleport").unwrap().characters[0];
+            assert_eq!((ch.map.as_str(), ch.x, ch.y), ("teleport_test", 10, 10),
+                "world tick 结束前不应切图/改坐标");
+            assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
+                "换图成功前不应加 TemporalFlux");
+        }
+
+        let _ = crate::world::process_pending_teleports(&state);
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("teleport").unwrap().characters[0];
+            assert_eq!(ch.map, "teleport_test");
+            assert_eq!((ch.x, ch.y), destination, "应落在选定的绑定地图坐标");
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::TEMPORAL_FLUX)
+                .expect("Teleport 成功应加 TemporalFlux");
+            assert_eq!(buff.expire_time_ms, 30_000, "TemporalFlux 持续 30 秒");
+            assert_eq!(buff.stats,
+                vec![(stat::TELEPORT_MANA_PENALTY_PERCENT, 30)],
+                "TeleportManaPenaltyPercent=30");
+            assert_eq!(guard.derived_stats(ch).teleport_mana_penalty_percent, 30,
+                "Buff 派生统计应反映传送蓝耗惩罚");
+        }
+
+        // NoTeleport 地图：CompleteMagic 仅发本地化提示并 return，不选点、不换图、不加 Buff。
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.maps.iter_mut().find(|m| m.file == "teleport_test").unwrap().no_teleport = true;
+            let ch = &mut guard.accounts.get_mut("teleport").unwrap().characters[0];
+            ch.buffs.retain(|b| b.buff_type != buff_type::TEMPORAL_FLUX);
+            ch.action_time_ms = 0;
+            ch.spell_time_ms = 0;
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 37, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        let (direct, _) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 10_200)
+        };
+        let expected_message = state.lock().unwrap().text("YouCannotTeleportOnMap");
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::Chat { message, .. } if *message == expected_message)),
+            "NoTeleport 应提示本地化文案 {expected_message:?}: {direct:?}");
+        let guard = state.lock().unwrap();
+        assert!(guard.pending_teleports.is_empty(), "NoTeleport 不应排队换图");
+        let ch = &guard.accounts.get("teleport").unwrap().characters[0];
+        assert_eq!((ch.x, ch.y), destination, "NoTeleport 不应移动角色");
+        assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
+            "NoTeleport 失败不应加 TemporalFlux");
+    }
