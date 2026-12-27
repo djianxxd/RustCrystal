@@ -1198,14 +1198,21 @@ pub fn spawn_spell_object(
         decoration: false,
         cast_instance_id,
     };
-    let (mx, my) = if matches!(spell, spell::POISON_CLOUD | spell::HEALING_CIRCLE) {
+    let (mx, my) = if matches!(spell,
+        spell::POISON_CLOUD | spell::HEALING_CIRCLE | spell::BLIZZARD | spell::METEOR_STRIKE)
+    {
         (cast_x, cast_y)
     } else {
         (x, y)
     };
-    broadcast.push(ServerMessage::ObjectSpell {
-        object_id, x: mx, y: my, spell, direction, param,
-    });
+    // C# `SpellObject.GetInfo`（`SpellObject.cs:509-531`）：Blizzard/MeteorStrike 只有 `Show` 的那个
+    // 对象会产生 `S.ObjectSpell`（5×5 其余格静默存在）；PoisonCloud/HealingCircle 维持既有全量广播。
+    let broadcast_info = show || !matches!(spell, spell::BLIZZARD | spell::METEOR_STRIKE);
+    if broadcast_info {
+        broadcast.push(ServerMessage::ObjectSpell {
+            object_id, x: mx, y: my, spell, direction, param,
+        });
+    }
     guard.spell_objects.push(object);
     object_id
 }
@@ -1407,7 +1414,78 @@ fn spell_object_process(
                 }
             }
         }
-        // 其余地面法术（Blizzard/MeteorStrike/ExplosiveTrap 等）在后续阶段接入（见 UNFINISHED）。
+        spell::BLIZZARD | spell::METEOR_STRIKE => {
+            // C# `SpellObject.cs:168-193`：可攻击的玩家/怪物受伤；施法者 `ActiveBlizzard == false`
+            // 时不结算；冰咆哮未死亡且 `Random.Next(8) == 0` 时附 SLOW 毒
+            // `Duration = 5 + Random.Next(Freezing)`、`TickSpeed = 2000`。
+            let active = get_character(guard, so.caster_session)
+                .map(|c| c.active_blizzard)
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            let attacker = spell_object_attacker(so);
+            let blizzard = so.spell == spell::BLIZZARD;
+            match target {
+                MagicTargetRef::Monster(id) => {
+                    if !monster_is_attack_target(guard, so.caster_session, id) {
+                        return;
+                    }
+                    apply_magic_damage_monster(
+                        guard, &attacker, id, so.x, so.y, so.value, direct, broadcast, logs,
+                    );
+                    if blizzard {
+                        let alive = guard.world.monsters.get(&id).map(|m| m.hp > 0).unwrap_or(false);
+                        if alive && next_int(guard, 8) == 0 {
+                            let freezing = get_character(guard, so.caster_session)
+                                .map(|c| guard.derived_stats(c).freezing)
+                                .unwrap_or(0);
+                            let duration = 5 + next_int(guard, freezing.max(0)) as i64;
+                            let slow = Poison {
+                                owner_session: Some(so.caster_session),
+                                owner_object_id: so.caster_object_id,
+                                ptype: poison_type::SLOW,
+                                value: 0,
+                                duration,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 2000,
+                            };
+                            apply_poison_monster(guard, id, slow, Some(so.caster_session), false, false, broadcast);
+                        }
+                    }
+                }
+                MagicTargetRef::Player(sid) => {
+                    if !pk::is_attack_target(guard, so.caster_session, sid) {
+                        return;
+                    }
+                    apply_magic_damage_player(
+                        guard, &attacker, sid, so.x, so.y, so.value, direct, broadcast, logs,
+                    );
+                    if blizzard {
+                        let alive = get_character(guard, sid).map(|c| !c.dead).unwrap_or(false);
+                        if alive && next_int(guard, 8) == 0 {
+                            let freezing = get_character(guard, so.caster_session)
+                                .map(|c| guard.derived_stats(c).freezing)
+                                .unwrap_or(0);
+                            let duration = 5 + next_int(guard, freezing.max(0)) as i64;
+                            let slow = Poison {
+                                owner_session: Some(so.caster_session),
+                                owner_object_id: so.caster_object_id,
+                                ptype: poison_type::SLOW,
+                                value: 0,
+                                duration,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 2000,
+                            };
+                            apply_poison_player(guard, sid, slow, Some(so.caster_session), false, false, broadcast);
+                        }
+                    }
+                }
+            }
+        }
+        // 其余地面法术（ExplosiveTrap/Portal 等）在后续阶段接入（见 UNFINISHED）。
         _ => {}
     }
 }
@@ -1461,6 +1539,13 @@ fn process_spell_objects(
                     character.active_reincarnation = false;
                 }
                 direct.push((so.caster_session, ServerMessage::CancelReincarnation));
+            }
+            // C# `SpellObject.cs:72-75`：Blizzard/MeteorStrike 任一对象到期时把施法者
+            // `ActiveBlizzard` 置回 false（同批其余格随后到期，重复置 false 无害）。
+            if matches!(so.spell, spell::BLIZZARD | spell::METEOR_STRIKE) && caster_alive {
+                if let Some(character) = character_mut_by_session(guard, so.caster_session) {
+                    character.active_blizzard = false;
+                }
             }
             broadcast.push(ServerMessage::ObjectRemove { object_id: so.object_id });
             logs.push(format!("[技能] 地面法术 {} 消失", so.spell));
@@ -2299,6 +2384,32 @@ fn attempt_cast(
                 kind: PendingMagicKind::MagicShield { value },
             });
         }
+        spell::BLIZZARD | spell::METEOR_STRIKE => {
+            // C# `HumanObject.Blizzard` / `MeteorStrike`（`HumanObject.cs:4357-4380`）：
+            // `ActiveBlizzard = true`、伤害 `GetDamage(MC)`，+500ms 后在落点 5×5 逐格生成
+            // （`Map.cs:1696-1812`，`ExpireTime=now+3000`、`TickSpeed=440`、`StartTime=now+800`）。
+            let (cx, cy) = locked_location(guard, &snap, target, &req);
+            let damage = cast_damage_mc(guard, &info, level, &stats);
+            if let Some(character) = character_mut(guard, &snap.account, snap.char_index) {
+                character.active_blizzard = true;
+            }
+            let kind = if req.spell == spell::BLIZZARD {
+                PendingMagicKind::Blizzard { x: cx, y: cy, damage }
+            } else {
+                PendingMagicKind::MeteorStrike { x: cx, y: cy, damage }
+            };
+            guard.pending_magic.push(PendingMagic {
+                due_ms: now + 500,
+                map: snap.map.clone(),
+                caster_session: session_id,
+                caster_account: snap.account.clone(),
+                caster_index: snap.char_index,
+                caster_object_id: snap.object_id,
+                spell: req.spell,
+                level,
+                kind,
+            });
+        }
         spell::HELL_FIRE => {
             // C# `HellFire(magic)`（`HumanObject.cs:4192`）：+500ms、4 步；3 级额外 +1/-1 方向两条线。
             let damage = cast_damage_mc(guard, &info, level, &stats);
@@ -3030,7 +3141,10 @@ fn complete_magic(
                 );
             }
         }
-        PendingMagicKind::FireWall { .. } | PendingMagicKind::MagicShield { .. } => {
+        PendingMagicKind::FireWall { .. }
+        | PendingMagicKind::MagicShield { .. }
+        | PendingMagicKind::Blizzard { .. }
+        | PendingMagicKind::MeteorStrike { .. } => {
             complete_wizard_magic(guard, pending, direct, broadcast, logs);
         }
         PendingMagicKind::Poisoning { .. }
@@ -3114,6 +3228,46 @@ fn complete_wizard_magic(
                 pending.caster_object_id, buff_type::MAGIC_SHIELD,
                 (value as i64) * 1000, stats, Vec::new(), direct, broadcast,
             );
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::Blizzard { x, y, damage }
+        | PendingMagicKind::MeteorStrike { x, y, damage } => {
+            // C# `Map.cs:1696-1812`：`train = true; show = true;`，以落点为中心 5×5 逐格生成；
+            // 同格已有同类法术对象则跳过；仅第一个对象 `Show=true`（对应 GetInfo 的 S.ObjectSpell）；
+            // 每格 `ExpireTime=now+3000`、`TickSpeed=440`、`CastLocation=落点`、`StartTime=now+800`。
+            let (x, y, damage) = (*x, *y, *damage);
+            let spell_id = if matches!(&pending.kind, PendingMagicKind::Blizzard { .. }) {
+                spell::BLIZZARD
+            } else {
+                spell::METEOR_STRIKE
+            };
+            let Some(caster) = snapshot_caster(guard, pending.caster_session) else { return };
+            let now = guard.time_ms;
+            let mut show = true;
+            for dy in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    let (cx, cy) = (x + dx, y + dy);
+                    if !cell_valid(guard, cx, cy) {
+                        continue;
+                    }
+                    let exists = guard.spell_objects.iter().any(|s| {
+                        s.map == pending.map && s.x == cx && s.y == cy && s.spell == spell_id
+                    });
+                    if exists {
+                        continue;
+                    }
+                    let object_id = spawn_spell_object(
+                        guard, &caster, spell_id, cx, cy, x, y, 0, false,
+                        damage, 440, 0, 3000, show, 0, 0, broadcast,
+                    );
+                    if let Some(so) = guard.spell_objects.iter_mut()
+                        .find(|s| s.object_id == object_id)
+                    {
+                        so.start_time_ms = now + 800;
+                    }
+                    show = false;
+                }
+            }
             grant_level_for_pending(guard, pending, direct);
         }
         _ => {}
@@ -4861,6 +5015,8 @@ fn apply_magic_damage_player(
     let mut died = false;
     if let Some(character) = character_mut(guard, &victim_account, victim_index) {
         character.hp -= dealt;
+        // C# `HumanObject.cs:7303`：玩家受击后 `ActiveBlizzard = false`。
+        character.active_blizzard = false;
         died = character.hp <= 0;
         if !died {
             direct.push((victim_sid, ServerMessage::HealthChanged {

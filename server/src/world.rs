@@ -1410,6 +1410,8 @@ pub fn player_attack(
                         .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == victim_index))
                     {
                         character.hp -= damage;
+                        // C# `HumanObject.cs:7303`：玩家受击后 `ActiveBlizzard = false`。
+                        character.active_blizzard = false;
                         died = character.hp <= 0;
                         if !died {
                             to_session.push((victim_sid, ServerMessage::HealthChanged {
@@ -2012,6 +2014,8 @@ fn process_monster_batch(
                 .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
             {
                 character.hp -= damage;
+                // C# `HumanObject.cs:7393`：玩家受击后 `ActiveBlizzard = false`。
+                character.active_blizzard = false;
                 died = character.hp <= 0;
                 if !died {
                     direct.push((session_id, ServerMessage::HealthChanged {

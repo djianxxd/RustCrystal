@@ -268,6 +268,10 @@ pub enum PendingMagicKind {
     FireWall { x: i32, y: i32, damage: i32, cast_id: u32 },
     /// MagicShield：延时 500ms 给自身加魔法盾 Buff（C# `HumanObject.cs:6252`）。
     MagicShield { value: i32 },
+    /// Blizzard：5×5 逐格生成冰系地面法术（C# `Map.cs:1696-1751`）。
+    Blizzard { x: i32, y: i32, damage: i32 },
+    /// MeteorStrike：5×5 逐格生成流星地面法术（C# `Map.cs:1757-1812`）。
+    MeteorStrike { x: i32, y: i32, damage: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
@@ -369,6 +373,8 @@ pub struct Character {
     pub hidden: bool,
     /// C# `HumanObject._fireWallCastSeq`：火墙施法批次号（`FIREWALLLIMIT` 回收最旧一批用）。
     pub fire_wall_cast_seq: u32,
+    /// C# `HumanObject.ActiveBlizzard`：冰咆哮/流星打击等待结算期间为 true（受击/换图/法术对象到期清除）。
+    pub active_blizzard: bool,
     /// C# `MapObject.RevTime`：显形截止时刻（`Revelation`）。
     pub rev_time_ms: u64,
     /// C# `HumanObject.ReincarnationHost`：等待自己复生的施法者会话。
@@ -2515,6 +2521,7 @@ pub(crate) fn load_accounts(path: &Path) -> HashMap<String, Account> {
                       poisons: Vec::new(),
                       hidden: false,
                       fire_wall_cast_seq: 0,
+                      active_blizzard: false,
                       rev_time_ms: 0,
                     reincarnation_host: None,
                     reincarnation_ready: false,

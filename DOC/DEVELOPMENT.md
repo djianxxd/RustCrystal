@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 361 项测试全部通过（client 101、common 55、server 137、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 362 项测试全部通过（client 101、common 55、server 138、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -330,4 +330,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
   - `apply_magic_damage_player`、`pk::player_melee_damage`、怪物普攻统一在护甲比较之前套用 `DamageReductionPercent`（`damage -= damage * dr / 100`，整数截断，同 C#）。
 - `client/src/main.rs` / `ui.rs`：`magic_cast_target()` 按 C# `GameScene.UseSpell` 计算 `Location = 锁定目标当前格 或 鼠标所在格`（`screen_to_cell_pos`）、`Direction = 目标方向 或 鼠标方向`；`cast_slot`/`cast_bar_slot` 改发该 `x,y,direction`，修复火墙/爆裂火焰/冰咆哮等地面技能之前固定发送 `(0,0)` 落到地图左上角的问题。
 - 测试：`magic_tests.rs` 新增 `firewall_cast_spawns_cross_cells_expires_and_skips_existing`、`firewall_limit_recycles_oldest_cast_and_aborts_when_nothing_to_replace`、`magic_shield_buff_reduces_damage_decays_on_hit_and_blocks_recast`；`net_tests.rs::special_effects_flow` 的魔法盾断言按 C# 真值更新（1 级 MC=0 → `GetPower(15)=8` 秒、`DamageReductionPercent=30`，到期时间随 AddBuff 值推进）；client 新增 `magic_cast_packet_uses_mouse_cell_and_locked_target_like_crystal`。全量 `cargo test --workspace -- --test-threads=1` **361** 项通过（client 101、common 55、server 137、tools 14、microgateway 30、guiedit 24）。
-- 未覆盖/风险：冰咆哮(50)/流星打击(52)/元素屏障(131)/圣言术(44)/诱惑/瞬移/战士刺杀类及刺客/弓手技能仍走 `legacy_effect`；`ObjectProjectile` 未发射；`MagicShield` 重新 `AddBuff` 沿用 Rust `apply_buff_to_character` 的既有叠层路径；施法落点按 C# 不裁剪到技能射程内，鼠标超出 `Info.Range` 时服务端按原版逻辑静默拒绝。
+- 未覆盖/风险：元素屏障(131)/圣言术(44)/诱惑/瞬移/战士刺杀类及刺客/弓手技能仍走 `legacy_effect`；`ObjectProjectile` 未发射；`MagicShield` 重新 `AddBuff` 沿用 Rust `apply_buff_to_character` 的既有叠层路径；施法落点按 C# 不裁剪到技能射程内，鼠标超出 `Info.Range` 时服务端按原版逻辑静默拒绝。
+
+## 天霜冰环(50)/流星打击(52) 与 ActiveBlizzard（2026-12-27）
+- `server/src/state.rs`：`Character.active_blizzard`（C# `HumanObject.ActiveBlizzard`）；`PendingMagicKind::{Blizzard, MeteorStrike} { x, y, damage }`。8 个 `Character { ... }` 字面量补 `active_blizzard: false`。
+- `server/src/magic.rs`：
+  - `attempt_cast`：`spell::BLIZZARD | spell::METEOR_STRIKE` → `cast_damage_mc` + 落点 `locked_location`、施法者 `active_blizzard = true`、+500ms 入队。
+  - `complete_wizard_magic`：按 `Map.cs:1696-1812` 以落点 5×5 逐格生成 SpellObject（`TickSpeed=440`、`ExpireTime=now+3000`、`CastLocation=落点`、`StartTime=now+800`、同格同类去重、首格 `show=true` 其余 `false`）；`grant_level_for_pending` 无条件训练。
+  - `spawn_spell_object`：`BLIZZARD|METEOR_STRIKE` 的 `S.ObjectSpell` 坐标取 `CastLocation`，且仅 `show==true` 时广播（对应 `SpellObject.GetInfo` 的 `if (!Show) return null`）；PoisonCloud/HealingCircle 维持既有全量广播。
+  - `spell_object_process`：两技能仅在施法者 `active_blizzard` 为真时结算；`BLIZZARD` 目标未死亡且 `next_int(8)==0` 时按其 `Freezing` 附 SLOW 毒（`Duration=5+Random.Next(Freezing)`、`TickSpeed=2000`、`value=0`）；`METEOR_STRIKE` 只造成伤害。
+  - `process_spell_objects` 到期分支：两技能对象到期时把施法者 `active_blizzard` 置回 false（`SpellObject.cs:72-75`）；受击清 `active_blizzard` 接入 `apply_magic_damage_player`、`world::player_attack` 玩家近战与怪物普攻扣血路径；`net::teleport_player` 写入新地图处同步清除（`HumanObject.cs:7106`）。
+- `server/src/net_tests.rs`：`npc_checkquest_uses_real_script_and_gm_setquest` 的 `@SETQUEST` 断言加异步轮询（Chat 命令由会话线程处理，原测试发送后立刻读状态存在偶发竞态）。
+- 测试：`magic_tests.rs` 新增 `blizzard_and_meteor_strike_spawn_5x5_and_require_active_blizzard`（25 格、StartTime/ExpireTime/TickSpeed、单一 ObjectSpell、StartTime 前不结算、`active_blizzard=false` 不结算、到期移除并复位 ActiveBlizzard、流星打击 5×5 时序）。全量结果见 README 状态行。

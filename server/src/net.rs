@@ -678,6 +678,7 @@ fn handle(
                          poisons: Vec::new(),
                          hidden: false,
                          fire_wall_cast_seq: 0,
+                         active_blizzard: false,
                          rev_time_ms: 0,
                         reincarnation_host: None,
                         reincarnation_ready: false,
@@ -1256,6 +1257,8 @@ pub fn teleport_player(
             character.x = tx;
             character.y = ty;
             character.enter_seq = enter_seq;
+            // C# `HumanObject.cs:7106`（MapChanged）：传送/换图后清除 ActiveBlizzard。
+            character.active_blizzard = false;
         }
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.npc_object_id = None;

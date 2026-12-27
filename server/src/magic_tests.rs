@@ -50,6 +50,7 @@
               poisons: Vec::new(),
               hidden: false,
               fire_wall_cast_seq: 0,
+              active_blizzard: false,
               rev_time_ms: 0,
             reincarnation_host: None,
             reincarnation_ready: false,
@@ -4037,5 +4038,153 @@
             // 没有被重置为 GetPower(...) 秒。
             assert_eq!(shields[0].expire_time_ms, expire_after_hit - 4_000,
                 "已有魔法盾时再次施放不应刷新时长");
+        }
+    }
+
+    /// 冰咆哮(50)/流星打击(52)：按 C# `Map.cs:1696-1812` 以落点 5×5 逐格生成
+    /// （`StartTime=now+800`、`ExpireTime=now+3000`、`TickSpeed=440`，仅第一格 `Show=true` 产生
+    /// `S.ObjectSpell`）；结算要求施法者 `ActiveBlizzard` 为真（受击/换图/到期清除）。
+    #[test]
+    fn blizzard_and_meteor_strike_spawn_5x5_and_require_active_blizzard() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "冰法", 1, 40, 20, 20);
+            c.mp = 50_000;
+            c.magics.push(learned(50, 2));
+            c.magics.push(learned(52, 1));
+            rx = add_character(&mut guard, "ice", c, 1, 7);
+            guard.world.monsters.clear();
+            guard.world.monsters.insert(900, test_monster(900, 21, 20, 100_000, 0));
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 50, direction: 2, target_id: 0, x: 21, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 50, cast: true, .. })));
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.accounts.get("ice").unwrap().characters[0].active_blizzard,
+                "冰咆哮施放后 ActiveBlizzard=true");
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_500);
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::Blizzard { x, y, damage: d } => {
+                    assert_eq!((*x, *y), (21, 20));
+                    damage = *d;
+                }
+                other => panic!("应为 Blizzard: {other:?}"),
+            }
+        }
+        let (_, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        assert_eq!(broadcast.iter().filter(|m| matches!(m,
+            ServerMessage::ObjectSpell { spell: 50, .. })).count(), 1,
+            "5×5 只有 Show=true 的第一格广播 S.ObjectSpell: {broadcast:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.spell_objects.len(), 25, "5×5 格");
+            let xs: HashSet<i32> = guard.spell_objects.iter().map(|s| s.x).collect();
+            let ys: HashSet<i32> = guard.spell_objects.iter().map(|s| s.y).collect();
+            assert_eq!(xs, (19..=23).collect());
+            assert_eq!(ys, (18..=22).collect());
+            for so in &guard.spell_objects {
+                assert_eq!(so.spell, 50);
+                assert_eq!(so.value, damage);
+                assert_eq!(so.tick_speed_ms, 440);
+                assert_eq!(so.expire_time_ms, 8_500, "ExpireTime = now + 3000");
+                assert_eq!(so.start_time_ms, 6_300, "StartTime = now + 800");
+                assert_eq!((so.cast_x, so.cast_y), (21, 20), "CastLocation = 落点");
+            }
+            assert_eq!(guard.spell_objects.iter().filter(|s| s.show).count(), 1);
+            assert_eq!(guard.world.monsters.get(&900).unwrap().hp, 100_000,
+                "StartTime 未到不结算");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectSpell { spell: 50, x: 21, y: 20, .. })));
+        }
+        // 5500 时首轮 process_spell_objects 把 TickTime 推到 5940（<StartTime 不结算）；
+        // 6380 到达 StartTime 之后的第一跳才对中心格怪物结算伤害。
+        let _ = { let mut guard = state.lock().unwrap(); pump(&mut guard, 5_940) };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&900).unwrap().hp, 100_000,
+                "5940 < StartTime 6300 不结算");
+        }
+        let _ = { let mut guard = state.lock().unwrap(); pump(&mut guard, 6_380) };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&900).unwrap().hp, 100_000 - damage,
+                "StartTime 之后首跳结算伤害");
+        }
+        // ActiveBlizzard=false（如施法者被击）时不结算，即使法术对象仍在。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("ice").unwrap().characters[0].active_blizzard = false;
+        }
+        let _ = { let mut guard = state.lock().unwrap(); pump(&mut guard, 6_820) };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&900).unwrap().hp, 100_000 - damage,
+                "ActiveBlizzard=false 时不结算");
+        }
+        // 到期（8500）全部移除并把 ActiveBlizzard 置回 false。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("ice").unwrap().characters[0].active_blizzard = true;
+        }
+        let (_, broadcast) = { let mut guard = state.lock().unwrap(); pump(&mut guard, 8_501) };
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.spell_objects.is_empty(), "8500 到期后全部移除");
+            assert!(!guard.accounts.get("ice").unwrap().characters[0].active_blizzard,
+                "法术对象到期后 ActiveBlizzard=false");
+        }
+        assert_eq!(broadcast.iter().filter(|m| matches!(m,
+            ServerMessage::ObjectRemove { .. })).count(), 25);
+
+        // 流星打击(52)：同样 5×5、每格 3000ms/440ms/StartTime+800。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = 10_000;
+            let ch = &mut guard.accounts.get_mut("ice").unwrap().characters[0];
+            ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 52, direction: 2, target_id: 0, x: 25, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 52, cast: true, .. })));
+        let meteor_damage;
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.accounts.get("ice").unwrap().characters[0].active_blizzard);
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::MeteorStrike { x, y, damage: d } => {
+                    assert_eq!((*x, *y), (25, 20));
+                    meteor_damage = *d;
+                }
+                other => panic!("应为 MeteorStrike: {other:?}"),
+            }
+        }
+        let _ = { let mut guard = state.lock().unwrap(); pump(&mut guard, 10_500) };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.spell_objects.len(), 25);
+            assert!(guard.spell_objects.iter().all(|s| s.spell == 52
+                && s.start_time_ms == 11_300 && s.expire_time_ms == 13_500
+                && s.tick_speed_ms == 440 && s.value == meteor_damage));
+            assert_eq!(guard.spell_objects.iter().filter(|s| s.show).count(), 1);
         }
     }

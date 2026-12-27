@@ -4946,6 +4946,24 @@
         ));
         let npc_id = state.lock().unwrap().world.npcs.iter()
             .find(|(_, npc)| npc.info_id == 5).map(|(id, _)| *id).expect("起始地图应有 NPC");
+        // Chat 命令由会话线程异步处理：轮询等待 completed_quests 变为期望值（原测试发送后立刻断言，
+        // 在负载高时会出现偶发竞态）。
+        let wait_quests = |state: &Arc<Mutex<RuntimeState>>, want: &[i32]| {
+            for _ in 0..400 {
+                {
+                    let guard = state.lock().unwrap();
+                    if guard.accounts.get("quest_gm_user").unwrap().characters[0]
+                        .completed_quests == want
+                    {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let guard = state.lock().unwrap();
+            panic!("@SETQUEST 后 completed_quests 未变为 {want:?}，实际 {:?}",
+                guard.accounts.get("quest_gm_user").unwrap().characters[0].completed_quests);
+        };
 
         // 真实脚本「盟重省/14Qas-D604.txt」[@MAIN] 的 CHECKQUEST 105 0：
         // 原版仅 ACTIVE 查进行中，此处 0 同样按已完成任务判定。
@@ -4959,6 +4977,7 @@
 
         // 原版 GM 命令 @SETQUEST 105 1 → 完成列表持久化，CHECKQUEST 105 0 成立。
         peer.send(ClientMessage::Chat { message: "@SETQUEST 105 1".into() });
+        wait_quests(&state, &[105]);
         {
             let guard = state.lock().unwrap();
             let ch = guard.accounts.get("quest_gm_user").unwrap().characters[0].clone();
@@ -4978,6 +4997,7 @@
 
         // @SETQUEST 105 0 取消完成状态，脚本回到 #ELSESAY。
         peer.send(ClientMessage::Chat { message: "@SETQUEST 105 0".into() });
+        wait_quests(&state, &[]);
         assert!(state.lock().unwrap().accounts.get("quest_gm_user").unwrap().characters[0]
             .completed_quests.is_empty());
         peer.send(ClientMessage::CallNpc { object_id: npc_id, key: "@Main".into() });

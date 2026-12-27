@@ -1571,6 +1571,7 @@ mod tests {
                   poisons: Vec::new(),
                   hidden: false,
                   fire_wall_cast_seq: 0,
+                  active_blizzard: false,
                   rev_time_ms: 0,
                 reincarnation_host: None,
                 reincarnation_ready: false,
