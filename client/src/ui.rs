@@ -368,6 +368,7 @@ impl App {
     /// 第一栏在角色还没有任何绑定键（旧存档）时退回按技能顺序取。
     pub(crate) fn cast_bar_slot(&mut self, bar: usize, slot: usize) {
         if self.screen != Screen::Game { return; }
+        if self.game.dead { return; }
         let key = skill_bar_key(bar, slot);
         let magic = self.game.magics.iter().find(|m| m.key == key).cloned()
             .or_else(|| {
@@ -378,13 +379,14 @@ impl App {
                 }
             });
         if let Some(magic) = magic {
+            let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
                 spell: magic.spell,
-                direction: self.game.direction,
+                direction,
                 target_id: self.game.target.unwrap_or(0),
-                x: 0,
-                y: 0,
+                x,
+                y,
                 spell_target_lock: false,
             });
         }
@@ -1860,7 +1862,10 @@ impl App {
             let row_y = OPTION_H - 34;
             for (pct, _, sx) in SCALE_OPTIONS {
                 if in_rect(ix, iy, dx + sx, dy + row_y, 30, 16) {
+                    if self.ui_scale == pct { return; }
                     self.ui_scale = pct;
+                    // C# `MainDialogs.ApplyWindowScale`：切换窗口缩放的当下立即 Settings.Save()。
+                    self.save_client_config();
                     self.push_hint(&format!("窗口缩放：{pct}%"));
                     return;
                 }
@@ -2519,6 +2524,7 @@ pub(crate) fn help_shortcuts(page: usize) -> Vec<(&'static str, &'static str)> {
             ("T", "打开/关闭师徒"), ("V", "打开/关闭大地图"),
             ("R", "显示/隐藏技能栏"), ("F12 / O", "打开/关闭系统设置"),
             ("Z", "打开/关闭腰带(Z)"), ("1-8", "施放当前栏技能"),
+            ("Ctrl + H", "切换攻击模式"), ("Ctrl + A", "切换宠物模式"),
         ],
         1 => vec![
             ("鼠标左键按住", "朝光标方向行走"), ("鼠标右键按住", "朝光标方向奔跑"),

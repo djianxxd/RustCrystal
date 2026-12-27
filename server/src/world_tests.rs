@@ -781,3 +781,91 @@
         guard.world.occupancy_remove(cell.0, cell.1);
         assert!(!guard.world.occupancy_contains(cell.0, cell.1));
     }
+
+    /// Rust 精简版 `ObjectPlayer` 包不带 C# 的 `NameColour` 字段：视野同步/移动进入视野时
+    /// 必须给观察者补发 `ObjectColourChanged`，红名玩家的初始颜色才能正确显示。
+    #[test]
+    fn visibility_sync_supplies_name_colour_for_other_players() {
+        use crate::state::{Account, Character, Session, SessionOutbox};
+        use rustcrystal_common::protocol::{decode_server, ServerMessage};
+        use std::sync::mpsc;
+
+        fn decode_all(rx: &mpsc::Receiver<Vec<u8>>) -> Vec<ServerMessage> {
+            let mut out = Vec::new();
+            for mut data in rx.try_iter() {
+                if let Ok(frames) = rustcrystal_common::protocol::take_frames(&mut data) {
+                    for (id, body) in frames {
+                        if let Ok(Some(message)) = decode_server(id, &body) {
+                            out.push(message);
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let (mut guard, maps) = test_state();
+        let map = maps.iter().find(|m| m.file == "0").unwrap().clone();
+        let grid = load_map_grid(&guard.maps_dir, "0").unwrap();
+        ensure_world(&mut guard, &map, &grid);
+        guard.current_map = "0".into();
+        let start = map.start.unwrap();
+        let sids = [201u64, 202];
+        let mut receivers = Vec::new();
+        for (slot, &sid) in sids.iter().enumerate() {
+            let name = format!("colour_{slot}");
+            let character = Character {
+                index: slot as i32 + 1,
+                name: name.clone(),
+                map: "0".into(),
+                x: start.0 + slot as i32 * 3,
+                y: start.1,
+                // 第二个玩家是红名（PK >= 200），第一个是普通白名。
+                pk_points: if slot == 1 { 200 } else { 0 },
+                ..Default::default()
+            };
+            guard.accounts.insert(name.clone(), Account {
+                password_hash: 0,
+                characters: vec![character],
+                ..Default::default()
+            });
+            let (tx, rx) = mpsc::sync_channel(16384);
+            guard.sessions.insert(sid, Session {
+                id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+                account: Some(name), char_index: Some(slot as i32 + 1),
+                object_id: 3000 + slot as u32, npc_object_id: None,
+                npc_page: String::new(), npc_input_str: None, allow_group: true,
+                group_invite: None, marriage_invite: None, divorce_invite: None,
+                mentor_invite: None, world_map_setup_sent: false, next_teleport_at: None,
+                next_attack_at: None, visible: HashSet::new(), world_ready: true,
+                allow_trade: true, trade_invite: None, trade_partner: None,
+                trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
+                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+                tx: SessionOutbox::for_test(tx),
+            });
+            receivers.push(rx);
+        }
+
+        // 1) 进图全量视野同步：观察者(201)应收到红名玩家(202, object_id=3001)的实体包与颜色包。
+        sync_player_visibility(&mut guard, 201);
+        let viewer_packets = decode_all(&receivers[0]);
+        assert!(viewer_packets.iter().any(|m| matches!(m,
+            ServerMessage::ObjectPlayer(p) if p.object_id == 3001)), "应下发红名玩家实体包");
+        assert!(viewer_packets.iter().any(|m| matches!(m,
+            ServerMessage::ObjectColourChanged { object_id: 3001, name_colour }
+                if *name_colour == crate::pk::name_colour::RED)),
+            "应补发红名玩家的 ObjectColourChanged(RED)");
+        assert!(guard.sessions.get(&201).unwrap().visible.contains(&3001));
+
+        // 2) 增量：观察者清空可见集合后，红名玩家移动进入视野，两个包也要一起补发。
+        guard.sessions.get_mut(&201).unwrap().visible.remove(&3001);
+        let _ = decode_all(&receivers[0]);
+        sync_mover_visibility(&mut guard, 202);
+        let mover_packets = decode_all(&receivers[0]);
+        assert!(mover_packets.iter().any(|m| matches!(m,
+            ServerMessage::ObjectPlayer(p) if p.object_id == 3001)));
+        assert!(mover_packets.iter().any(|m| matches!(m,
+            ServerMessage::ObjectColourChanged { object_id: 3001, name_colour }
+                if *name_colour == crate::pk::name_colour::RED)),
+            "移动进入视野也应补发 ObjectColourChanged(RED)");
+    }

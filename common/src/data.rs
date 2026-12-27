@@ -90,6 +90,9 @@ pub struct MapInfoEntry {
     pub no_pets: bool,
     /// C# `MapInfo.NoReincarnation`：禁止施放复生。
     pub no_reincarnation: bool,
+    /// C# `MapInfo.FireWallLimit` / `FireWallCount`：`FIREWALLLIMIT` + `FIREWALLCOUNT(n)`。
+    pub fire_wall_limit: bool,
+    pub fire_wall_count: i32,
     pub spawns: Vec<SpawnInfo>,
 }
 
@@ -307,6 +310,8 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 no_reincarnation: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOREINCARNATION")),
                 no_drop_player: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPPLAYER")),
                 no_drop_monster: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPMONSTER")),
+                fire_wall_limit: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("FIREWALLLIMIT")),
+                fire_wall_count: param_i32(rest, "FIREWALLCOUNT", 0),
                 spawns: Vec::new(),
             };
             if let Some(point) = param(rest, "STARTZONE").and_then(|v| parse_point_pair(&v)) {

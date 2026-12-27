@@ -145,6 +145,15 @@ pub fn name_colour(guard: &RuntimeState, character: &Character) -> u32 {
     name_colour::WHITE
 }
 
+/// 在线会话当前角色的名字颜色。Rust 精简版 `S.ObjectPlayer` 未携带 C# 的 `NameColour`
+/// 字段，因此视野同步时给观察者补发 `S.ObjectColourChanged`，保证红/黄/棕名玩家
+/// 进入视野时也显示正确颜色（等价于 C# `ObjectPlayer.Load` 读取 `info.NameColour`）。
+pub fn session_name_colour(guard: &RuntimeState, session_id: u64) -> u32 {
+    character_of(guard, session_id)
+        .map(|c| name_colour(guard, c))
+        .unwrap_or(name_colour::WHITE)
+}
+
 /// C# `PlayerObject.IsAttackTarget(HumanObject attacker)`（`PlayerObject.cs:5261`）。
 pub fn is_attack_target(guard: &RuntimeState, attacker_sid: u64, victim_sid: u64) -> bool {
     if attacker_sid == victim_sid {
@@ -716,6 +725,12 @@ pub fn player_melee_damage(guard: &mut RuntimeState, attacker_sid: u64, victim_s
     // C# HumanObject.Attacked：先算暴击加成（基于传入伤害），再与护甲比较，
     // armour >= damage 时广播 Miss 且 return 0（不扣血）。
     let mut damage = damage_base;
+    // C# `HumanObject.cs:7220-7224`：MagicShield / ElementalBarrier 的伤害减免
+    // 在护甲比较与暴击结算之前套用到 damage 上。
+    let dr = v_stats.damage_reduction_percent;
+    if dr != 0 {
+        damage -= (damage * dr) / 100;
+    }
     if a_stats.crit > 0 && (guard.rand() as i32 % 100) < a_stats.crit {
         damage += (damage as f64 * (a_stats.crit_damage.max(100) as f64 / 100.0)).floor() as i32;
     }
@@ -773,9 +788,10 @@ mod tests {
             operate_time_ms: 0,
             enter_seq: 0,
         
-            poisons: Vec::new(),
-            hidden: false,
-            rev_time_ms: 0,
+              poisons: Vec::new(),
+              hidden: false,
+              fire_wall_cast_seq: 0,
+              rev_time_ms: 0,
             reincarnation_host: None,
             reincarnation_ready: false,
             active_reincarnation: false,
@@ -839,9 +855,10 @@ mod tests {
                 operate_time_ms: 0,
                 enter_seq: 0,
             
-                poisons: Vec::new(),
-                hidden: false,
-                rev_time_ms: 0,
+                  poisons: Vec::new(),
+                  hidden: false,
+                  fire_wall_cast_seq: 0,
+                  rev_time_ms: 0,
                 reincarnation_host: None,
                 reincarnation_ready: false,
                 active_reincarnation: false,
@@ -903,9 +920,10 @@ mod tests {
             operate_time_ms: 0,
             enter_seq: 0,
         
-            poisons: Vec::new(),
-            hidden: false,
-            rev_time_ms: 0,
+              poisons: Vec::new(),
+              hidden: false,
+              fire_wall_cast_seq: 0,
+              rev_time_ms: 0,
             reincarnation_host: None,
             reincarnation_ready: false,
             active_reincarnation: false,

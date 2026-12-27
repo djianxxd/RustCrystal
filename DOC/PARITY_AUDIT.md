@@ -22,7 +22,7 @@
 - 与完整 Crystal 相比仍有数量级差距，最大的空白是：
   1. 200+ 怪物特殊 AI 基本未移植；
   2. 110 个可玩法术只有约 34 个显式逐技能分支；
-  3. 客户端已接通 NPC 商店/出售/普通与特殊修理/买回，但仍缺死亡复活、模式切换、拖拽背包、任务/英雄/宠物/坐骑/钓鱼/行会战等大量界面；
+  3. 客户端已接通 NPC 商店/出售/普通与特殊修理/买回、背包格操作（移动/合并/拆分/整理/丢弃与交易栏换位，2026-12-27 日志）、PK/宠物模式切换与死亡/复活/复生确认（2026-12-27），但仍缺任务/英雄/宠物/坐骑/钓鱼/行会战等大量界面；本表部分统计行为 2026-12-26 审计快照，最新进度见 `.workbuddy/memory/2026-12-27.md`；
   4. 仓库、精炼、合成/觉醒、租赁、寄售市场、商城、排行榜、攻城等完整系统未实现；
   5. 行会仅内存简化版，账号仍是演示级文本存储。
 
@@ -50,7 +50,7 @@
 | 刷怪、巡逻、波次、稀有度 | ✅ | `RESPAWN`、路线巡逻、`ROUTE`、`TICKS`、`SAVETIME` 跨重启、`RespawnSaves`、玩家数波次倍率、`SpawnMultiplier`、稀有度缩放 | 特殊怪物自身 AI 不在此项；部分高级刷怪限制未覆盖 |
 | 怪物 AI、宠物 AI | ◐ | 通用近战/远程、守卫、出生保护、移动/攻击冷却、巡逻、基础召唤兽随主人/攻击、部分 Buff/中毒 | 原版 212 个怪物类文件的特殊阶段、召唤、反伤、分裂、麻痹、冰冻、遁地、陷阱、攻城怪等绝大多数未移植；智能宠物系统未实现 |
 | 普攻、远程、升级、耐久 | ◐ | 近战/弓手远程、武器技能（刺杀/半月/烈火等通过 `Attack.spell`）、命中/防御/暴击/吸血、装备耐久、经验与多级升级、背包/装备属性汇总 | 刺客/弓手多数专属技能、完整属性表、全部装备专属效果未对齐 |
-| 施法系统 | ◐ | 死亡/时间锁/重试队列、冷却、MP 消耗、射程、熟练度升级、`S.Magic`/`ObjectMagic`；13 个基础/群攻技能 + 约 21 个道士分支显式实现 | 110 个原版可玩法术仅约 34 个有显式对齐分支；其余走 `legacy_effect` 通用近似或未实现；麻痹/冰冻/眩晕禁止施法未完整建模；技能音效/特效表未全接 |
+| 施法系统 | ◐ | 死亡/时间锁/重试队列、冷却、MP 消耗、射程、熟练度升级、`S.Magic`/`ObjectMagic`；13 个基础/群攻技能 + 火墙(39)/魔法盾(43)（2026-12-27）+ 约 21 个道士分支显式实现 | 110 个原版可玩法术仅约 34 个有显式对齐分支；其余走 `legacy_effect` 通用近似或未实现；麻痹/冰冻/眩晕禁止施法未完整建模；技能音效/特效表未全接 |
 | Buff/中毒/SpellObject | ◐ | 59 项 `BuffInfo`、叠层/时长/安全区暂停、属性合并、`AddBuff/RemoveBuff/PauseBuff`；毒/绿毒/麻痹等基础；火墙/毒云/治疗圈等地面法术对象和 tick 框架 | 多数 Buff 仍只在少数技能中接入；常驻循环特效、完整投射物轨迹、全部状态图标/持续时间与客户端同步不足 |
 | 背包、装备、物品格操作 | ◐ | 86 格定长背包、交换/合并/拆分/整理/刷新、穿戴/卸下、条件/腕力/负重、鉴定、绑定、诅咒、婚戒、持久、修理、拾取/丢弃、交易栏格操作 | 仓库/随身仓库未实现；英雄背包、鱼竿、精炼、镶嵌、装备强化/觉醒/降级/重置/合成、租赁、限时/过期、自动回收、任务背包未实现；客户端拖拽未接入 |
 | 使用消耗品、技能书 | ◐ | 技能书前置校验/学习/回包；药水基础回复；神秘水解锁诅咒；部分卷轴基础 | 药品仍主要为旧纵切回包路径；卷轴各 Shape、随机传送/回城/祝福油等完整效果未对齐；`CanUseItem` 全量校验未覆盖所有物品类型 |
@@ -73,16 +73,16 @@
 | 子系统 | 状态 | 已完成/已对齐 | 未完成/主要缺口 |
 |---|---|---|---|
 | SDL3 窗口、输入、渲染、音效 | ✅ | 1024×768 画面、键鼠/文本输入、`.Lib` 纹理、瓦片地图、纸娃娃/怪物/NPC/尸体/地面物/金币、伤害飘字、基础施法特效与音效 | 常驻循环特效、投射物飞行、骑乘/垂钓/弓手专属动作完整表、部分刺客/弓手图库缺失回退 |
-| 登录、注册、选角 | ✅ | 版本握手后才显示登录框；登录 OK/Account/Pass/ViewKey/Close 五个按钮真实可用（注册 8 字段、修改密码 4 字段、软键盘）；19 帧×100ms 开门动画；选角排序/最后在线时间/FadeIn/16 帧×250ms 动画；新建 5 职业×2 性别与完整说明；删除二次确认并输入角色名；开始游戏转圈与失败恢复 | 原版自动保存账号复选框/设置文件持久化；部分错误提示仍用简版消息框/状态字段 |
+| 登录、注册、选角 | ✅ | 版本握手后才显示登录框；登录 OK/Account/Pass/ViewKey/Close 五个按钮真实可用（注册 8 字段、修改密码 4 字段、软键盘）；19 帧×100ms 开门动画（`[Graphics] DoorAnimation=False` 时直接进选人，同 C# `LoginScene`）；选角排序/最后在线时间/FadeIn/16 帧×250ms 动画；新建 5 职业×2 性别与完整说明；删除二次确认并输入角色名；开始游戏转圈与失败恢复；读取 `Mir2Config.ini` 的 `AccountID/Password` 预填并在非空且合法时握手后自动登录 | 登录器（NMain/LauncherUi，游戏客户端之外）的账号列表/自动启动；部分错误提示仍用简版消息框/状态字段 |
 | 地图、大图、小地图、寻路 | ◐ | 地面/中景/前景/大物体动画、小地图面板、大地图搜索/点选、A* 点击寻路、坐标传送请求、刷怪点/地图标记 | 复杂地形全量对齐、全部地图图标、门/机关交互、地图事件显示 |
 | HUD、聊天、属性、装备、背包、技能、Buff、帮助 | ◐ | 主菜单、聊天/过滤/滚动、快捷栏、小地图/耐久、属性面板、装备槽、背包分页、技能页、Buff 面板、帮助、数据预览 | 大量原版二级界面/交互未接；面板拖动和窗口置顶排序；部分按钮只提示“暂未开放” |
-| 背包/装备交互 | ◐ | 点击使用/穿戴/卸下；药品/装备基础显示、出售/修理等依赖服务端处理 | 客户端不发送 `MoveItem/MergeItem/SplitItem/SortInventory/RefreshInventory/DropItem/MagicKey`；无拖拽、丢弃、格内合并、整理、快捷键绑定 |
-| 交易界面 | ◐ | 邀请/接受、放入/取回、金币、锁定/确认/取消、交易栏与对方栏显示 | 不发 `ChangeTrade`；无交易栏内移动/合并；部分服务端回包/状态细节 |
-| NPC 对话、商店、修理 | ✅ | 原版 `Prguse/384/385` 对话框、8 行正文/换行/滚动/悬停按钮/命名颜色/大按钮；行内 `<@KEY>` 与 5 秒防连点；`Prguse/1000` 8 行商品面板、去重/包装子列表、图标/名称/数量/价格、滚轮与按钮翻页；`Prguse2/351` 出售/普通修理/特殊修理面板、背包点选与 Hold、费用预览；`MirAmountBox` 堆叠商品数量框；`NpcGoods/NpcSell/NpcRepair/NpcSRepair/SellItem/RepairItem/ItemRepaired/DuraChanged` 全部接通；背包按槽位入包并贴右显示 | 无 NPC 输入框/富链接 `[MONSTER/NPC/ITEM]` 悬浮提示/任务对话；商店限购/补货、二手/珍珠/合成/精炼/觉醒页未实现 |
+| 背包/装备交互 | ◐ | 点击使用/穿戴/卸下；药品/装备基础显示；86 槽定长背包点选移动/合并（同模板未满堆叠）、Shift+左键数量框拆分、整理按钮、选中物品点地图丢弃；消费 `MoveItem/MergeItem/SplitItem/SplitItem1/InventoryRefresh/DropItem/UseItem` 回包 | 真·拖拽悬停图标、`MagicKey` 快捷技能绑定 UI、装备栏护符合并 UI；`Storage` 仓储、`HeroInventory`/`Fishing`/`Refine` 网格与 `EquipSlotItem`（服务端对应系统未实现） |
+| 交易界面 | ◐ | 邀请/接受、放入/取回、金币、锁定/确认/取消、交易栏与对方栏显示；交易栏内左键选中换位、同模板未满堆叠合并（`C.MoveItem`/`C.MergeItem`）并消费回包 | 不发 `ChangeTrade`（仅 `@allowtrade`）；部分服务端回包/状态细节 |
+| NPC 对话、商店、修理 | ✅ | 原版 `Prguse/384/385` 对话框、8 行正文/换行/滚动/悬停按钮/命名颜色/大按钮；行内 `<@KEY>` 与 5 秒防连点；`NPCRequestInput`/`NPCConfirmInput` 输入页与 `MirInputBox`；`[MONSTER/NPC/ITEM]` 富链接悬浮提示；`Prguse/1000` 8 行商品面板、去重/包装子列表；`@PEARLBUY` 珍珠商店（`S.NpcPearlGoods`）与 `@BUYUSED` 二手列表；`Prguse2/351` 出售/普通修理/特殊修理面板、背包点选与 Hold、费用预览；`MirAmountBox` 堆叠商品数量框；`@STORAGE` 80 格账号仓储面板；买回走 `@BuyBack` + `BuyItem` | 商店限购/补货 `Settings.GoodsOn`、合成/精炼/觉醒/任务等特殊页与任务对话未实现 |
 | 社交界面（好友/组队/婚姻/师徒/行会/邮件） | ◐ | 好友/备注/组队/关系/行会/邮件写信/读信/领取等面板和部分交互 | 行会/关系/邮件高级功能、完整权限、行会战/领地、部分回包未消费 |
-| PK 模式、死亡/复活、转生交互 | ⬜ | 服务端已有模式、死亡、回城复活、转生协议逻辑 | 客户端不发送 `ChangeAMode/ChangePMode/TownRevive/AcceptReincarnation/CancelReincarnation`；无相关按钮/死亡界面/确认框 |
+| PK 模式、死亡/复活、转生交互 | ◐ | 服务端已有模式、死亡、回城复活、转生协议逻辑；客户端 `Ctrl + H` 循环 `ChangeAMode`（300ms 节流）、`Ctrl + A` 循环 `ChangePMode`（500ms 节流）并显示原版模式提示；`S.Death` 播放 Die→Dead、动画播完弹 DiedTip（Yes 发 `TownRevive`）、死亡期间禁止移动/攻击/施法；`S.Revived`/`S.ObjectRevived` 复活动作与 `Magic2/1220` 光效；`S.RequestReincarnation` 确认框（Yes 发 `AcceptReincarnation`）与 `S.CancelReincarnation` 关闭；`ColourChanged`/`ObjectColourChanged` 名字颜色、`ObjectHidden` 半透明隐身；服务端视野同步补发其他玩家颜色 | 原版独立双弹窗（DiedTip 与复生确认同时存在）简化为单模态确认框；无图形模式按钮（沿用原版快捷键）；行会战名字颜色、死亡掉落展示、原地复活药水交互未实现 |
 | 任务、英雄、智能宠物、坐骑、钓鱼、攻城/领地、寄售、商城、排行榜、举报、精炼、觉醒、合成、租赁 | ⬜ | 无对应界面/面板 | 原版 `QuestDialog`、`HeroDialogs`、`IntelligentCreatureDialogs`、`MountDialog`、`FishingDialog`、`GuildTerritoryDialog`、`TrustMerchantDialog`、`GameshopDialog`、`RankingDialog`、`ReportDialog`、`SocketDialog`、`ItemRental*` 等未实现 |
-| 设置、按键、辅助 | ◐ | 基础画面/音量/聊天选项/技能栏开关 | `KeyboardLayoutDialog`、完整分页设置/保存、自动吃药/自动拾取/自动回收/辅助设置未实现 |
+| 设置、按键、辅助 | ◐ | `Mir2Config.ini` 子集读写（`client/src/config.rs`）：`DoorAnimation`、音量、`SkillMode/SkillBar/Effect/DropView/NameView/HPMPView/TransparentChat/NewMove/UIScalePercent`、8 项聊天过滤、`AccountID/Password` 自动填充与自动登录、`[Network] UseConfig`；保留注释/未知键/BOM/CRLF，缩放切换即时保存、退出保存；游戏内选项面板（技能模式/技能栏/特效/掉落名/角色名/HP 文本/音量条/窗口缩放） | `KeyboardLayoutDialog`、GraphicsDialog 完整分页（全屏/ScaleMode/文字后端/后处理）、自动吃药/自动拾取/自动回收/辅助设置未实现 |
 | 协议响应完整性 | ◐ | 94 个 `ServerMessage` 变体在客户端源码中有引用（123 个中） | 仍有 29 个服务端消息变体客户端未引用；见第 5 节 |
 
 ## 4. 原版客户端 Dialog 对照
@@ -138,35 +138,28 @@
 
 ### 5.1 数量
 
-- 原版 `ClientPacketIds` 165 项，Rust `ClientMessage` 77 项。
-- 原版 `ServerPacketIds` 287 项，Rust `ServerMessage` 122 项。
-- Rust 的 77 个 `ClientMessage` 都有某个服务端匹配分支，但“有分支”不等于功能完成：例如 `BuyItemBack { .. } => {}` 为空处理。
+- 原版 `ClientPacketIds` 165 项，Rust `ClientMessage` 77 项；原版 `ServerPacketIds` 287 项，Rust `ServerMessage` 122 项（2026-12-26 审计数量，协议枚举此后有扩展）。
+- Rust 的每个 `ClientMessage` 都有某个服务端匹配分支，但“有分支”不等于功能完成：例如 `BuyItemBack { .. } => {}` 仍为空处理。
 
-### 5.2 Rust 客户端定义但当前未发送的 14 种 `ClientMessage`
+### 5.2 Rust 客户端定义但当前未发送的 `ClientMessage`（2026-12-27 复核）
 
 ```text
-DropItem, MoveItem, MergeItem, SplitItem, SortInventory,
-RefreshInventory, MagicKey, ChangeTrade, BuyItemBack, ChangeAMode, ChangePMode, TownRevive,
-AcceptReincarnation, CancelReincarnation
+MagicKey, ChangeTrade, BuyItemBack
 ```
 
-这组差异说明：背包格操作/丢弃/整理、快捷技能绑定、交易开关、PK 模式、死亡回城和转生确认在 Rust 客户端没有 UI 或请求入口。NPC 商店的购买、出售、普通/特殊修理现已发送 `BuyItem/SellItem/RepairItem/SRepairItem`；原版买回同样走 `@BuyBack` + `BuyItem`，已接通。
+`DropItem/MoveItem/MergeItem/SplitItem/SortInventory/RefreshInventory/ChangeAMode/ChangePMode/TownRevive/AcceptReincarnation/CancelReincarnation` 已由客户端发送。剩余三项：`MagicKey`（快捷技能绑定 UI）、`ChangeTrade`（图形化允许交易开关，仍由 `@allowtrade` 驱动）、`BuyItemBack`（原版买回走 `@BuyBack` + `BuyItem`，该包保持空处理）。
 
-### 5.3 服务端已定义但 Rust 客户端源码未引用的 20 种 `ServerMessage`
+### 5.3 服务端已定义但 Rust 客户端源码未引用的 `ServerMessage`（2026-12-27 复核）
 
 ```text
-MoveItem, MergeItem, SplitItem, SplitItem1, InventoryRefresh,
-RemoveMagic, MagicDelay, MagicLeveled, LevelChanged, ObjectLeveled,
-GainedGold, ChangeAMode, ChangePMode, ColourChanged, ObjectColourChanged,
-Revived, ObjectRevived, ObjectHidden, CancelReincarnation, RequestReincarnation
+RemoveMagic, MagicDelay, MagicLeveled, LevelChanged, ObjectLeveled, GainedGold
 ```
 
 高影响断点：
 
 1. NPC `BuyItemBack` 包仍为空处理；原版客户端买回实际使用 `@BuyBack` 页面的 `NpcGoods` + `BuyItem(Type=Buy)`，这条路径与购买/出售/修理面板现已可用。
-2. `UseItem` 成功回包和 `InventoryRefresh` 未被客户端消费；技能书等只回 `UseItem` 的路径可能造成客户端背包显示与服务端不一致。
-3. 服务端有攻击模式、死亡、回城复活和转生确认逻辑，但客户端未发送对应请求，也没有死亡/复活 UI。
-4. 客户端背包只能点击使用/穿戴/卸下，不能拖拽移动、合并、拆分、整理、丢弃；交易栏也不能换位或合并。
+2. `S.LevelChanged`/`S.ObjectLeveled`/`S.GainedGold`/`S.MagicDelay`/`S.MagicLeveled`/`S.RemoveMagic` 客户端仍未消费：升级/金币变化依赖 `CharacterStats`、`GainExperience` 等旁路包刷新，技能升级延迟与 `RemoveMagic`（转职/遗忘技能）没有客户端表现。
+3. `InventoryRefresh`/`UseItem`/`MoveItem`/`MergeItem`/`SplitItem`/`SplitItem1`、攻击/宠物模式、死亡/复活/复生、名字颜色与隐身包已在 2026-12-27 接入客户端（对应测试见 `.workbuddy/memory/2026-12-27.md`）。
 
 ### 5.4 原版有但 Rust 协议枚举尚未覆盖的主要客户端包组
 

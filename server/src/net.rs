@@ -7,7 +7,7 @@ use rustcrystal_common::data::{load_map_grid, MapGrid, MapInfoEntry};
 use rustcrystal_common::protocol::{self, ClientMessage, ServerMessage};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,10 +27,41 @@ fn dotnet_now_ticks() -> i64 {
 pub fn push_log(logs: &SharedLog, message: impl Into<String>) {
     let mut guard = logs.lock_recover();
     guard.push(message.into());
-    let excess = guard.len().saturating_sub(400);
+    let excess = guard.len().saturating_sub(2000);
     if excess > 0 {
         guard.drain(..excess);
     }
+}
+
+/// 控制台「全服公告」：向所有已进入游戏世界的会话发送原版 `ChatType.Announcement(4)`，
+/// 并写入聊天日志（与 C# `SMain.GlobalMessageButton_Click` 一致，无人在线也会记日志）。
+pub fn send_announcement(state: &SharedState, logs: &SharedLog, text: &str) -> usize {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0;
+    }
+    let data = match (ServerMessage::Chat {
+        message: text.to_string(),
+        chat_type: 4,
+    }).try_encode() {
+        Ok(data) => data,
+        Err(e) => {
+            push_log(logs, format!("[网络] 全服公告编码失败：{e}"));
+            return 0;
+        }
+    };
+    let sent = {
+        let guard = state.lock_recover();
+        let mut sent = 0;
+        for session in guard.sessions.values() {
+            if session.stage == Stage::Game && session.tx.send(data.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    };
+    push_log(logs, format!("[聊天] [全服公告] {text}"));
+    sent
 }
 
 pub struct Runtime {
@@ -41,6 +72,8 @@ pub struct Runtime {
     listener: Option<TcpListener>,
     accept_thread: Option<JoinHandle<()>>,
     ai_thread: Option<JoinHandle<()>>,
+    /// 最近一次世界 tick 耗时（毫秒），控制台状态栏「循环延迟」使用。
+    pub last_tick_ms: Arc<AtomicU64>,
 }
 
 impl Runtime {
@@ -57,6 +90,7 @@ impl Runtime {
             listener: None,
             accept_thread: None,
             ai_thread: None,
+            last_tick_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -111,8 +145,10 @@ impl Runtime {
         let ai_state = self.state.clone();
         let ai_logs = self.logs.clone();
         let ai_stop = self.stop.clone();
+        let ai_tick_ms = self.last_tick_ms.clone();
+        ai_tick_ms.store(0, Ordering::Relaxed);
         self.ai_thread = Some(thread::spawn(move || {
-            crate::world::ai_loop(ai_state, ai_logs, ai_stop);
+            crate::world::ai_loop(ai_state, ai_logs, ai_stop, ai_tick_ms);
         }));
 
         push_log(&self.logs, format!("[网络] 已监听 {address}，等待客户端连接"));
@@ -403,7 +439,12 @@ fn handle(
                 let mut guard = state.lock_recover();
                 let stage_ok = guard.sessions.get(&session_id)
                     .map(|s| s.stage == Stage::Login).unwrap_or(false);
-                if !stage_ok || !valid_account_id(&account) {
+                if !stage_ok {
+                    1
+                } else if !guard.allow_registration {
+                    // 与原版 Envir.NewAccount 一致：关闭账号注册时返回 Result=0。
+                    0
+                } else if !valid_account_id(&account) {
                     1
                 } else if !valid_password(&password) {
                     2
@@ -634,9 +675,10 @@ fn handle(
                         attack_time_ms: 0,
                         operate_time_ms: 0,
                         enter_seq: 0,
-                        poisons: Vec::new(),
-                        hidden: false,
-                        rev_time_ms: 0,
+                         poisons: Vec::new(),
+                         hidden: false,
+                         fire_wall_cast_seq: 0,
+                         rev_time_ms: 0,
                         reincarnation_host: None,
                         reincarnation_ready: false,
                         active_reincarnation: false,
@@ -819,9 +861,16 @@ fn handle(
             }
             let name = {
                 let guard = state.lock_recover();
-                guard.sessions.get(&session_id)
-                    .and_then(|s| s.account.clone())
-                    .unwrap_or_else(|| format!("玩家{session_id}"))
+                guard.sessions.get(&session_id).map(|session| {
+                    let account = session.account.clone().unwrap_or_default();
+                    session.char_index
+                        .and_then(|index| guard.accounts.get(&account)?
+                            .characters.iter().find(|c| c.index == index)
+                            .map(|c| c.name.clone()))
+                        .unwrap_or_else(|| {
+                            if account.is_empty() { format!("玩家{session_id}") } else { account }
+                        })
+                }).unwrap_or_else(|| format!("玩家{session_id}"))
             };
             let text = format!("{name}: {message}");
             push_log(logs, format!("[聊天] {text}"));
@@ -1051,6 +1100,12 @@ fn enter_game(
     send(state, session_id, ServerMessage::SwitchGroup { allow: true });
     send(state, session_id, ServerMessage::ChangeAMode { mode: character.a_mode });
     send(state, session_id, ServerMessage::ChangePMode { mode: character.p_mode });
+    // 原版 `ObjectPlayer.NameColour`：精简版实体包不带颜色字段，进游戏单独补发自己的名字颜色。
+    let my_colour = {
+        let guard = state.lock_recover();
+        crate::pk::name_colour(&guard, &character)
+    };
+    send(state, session_id, ServerMessage::ColourChanged { name_colour: my_colour });
     // 原版进游戏下发珍珠余额（C# PlayerObject.cs:14028 UpdateIntelligentCreatureList）。
     send(state, session_id, ServerMessage::UpdateIntelligentCreatureList {
         pearl_count: character.pearl_count,

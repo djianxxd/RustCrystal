@@ -47,9 +47,10 @@
             action_time_ms: 0, spell_time_ms: 0, attack_time_ms: 0,
             operate_time_ms: 0, enter_seq: 0,
         
-            poisons: Vec::new(),
-            hidden: false,
-            rev_time_ms: 0,
+              poisons: Vec::new(),
+              hidden: false,
+              fire_wall_cast_seq: 0,
+              rev_time_ms: 0,
             reincarnation_host: None,
             reincarnation_ready: false,
             active_reincarnation: false,
@@ -1756,7 +1757,7 @@
         let snap = snapshot_caster(&guard, 1).expect("施法者快照");
         let object_id = spawn_spell_object(
             &mut guard, &snap, spell::FIRE_WALL, 12, 10, 12, 10, 0, false,
-            40, 2000, 0, 10_000, false, 0, &mut broadcast,
+            40, 2000, 0, 10_000, false, 0, 0, &mut broadcast,
         );
         assert!(broadcast.iter().any(|m| matches!(m,
             ServerMessage::ObjectSpell { object_id: id, x: 12, y: 10, spell: 39, direction: 0, param: false }
@@ -1793,7 +1794,7 @@
         let snap = snapshot_caster(&guard, 1).unwrap();
         broadcast.clear();
         let oid2 = spawn_spell_object(&mut guard, &snap, spell::FIRE_WALL, 12, 10, 12, 10, 0, false,
-            40, 2000, 0, 10_000, false, 0, &mut broadcast);
+            40, 2000, 0, 10_000, false, 0, 0, &mut broadcast);
         guard.accounts.get_mut("wall").unwrap().characters[0].map = "3".into();
         broadcast.clear();
         process_spell_objects(&mut guard, "0", &mut direct, &mut broadcast, &mut logs);
@@ -3711,5 +3712,330 @@
         }
     }
 
+    /// 火墙(39)：施法 +500ms 后以落点为中心生成落点 + 上/右/下/左 共 5 格，
+    /// 每格 `ExpireTime = now + (10 + value/2) * 1000`、`TickSpeed = 2000`；
+    /// 同格已有火墙不再叠加，到期移除 `S.ObjectRemove`（C# `Map.cs:1167-1245`）。
+    #[test]
+    fn firewall_cast_spawns_cross_cells_expires_and_skips_existing() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+                entry.fire_wall_limit = false;
+                entry.fire_wall_count = 0;
+            }
+            let mut c = base_character(1, "火墙", 1, 40, 20, 20);
+            c.mp = 5000;
+            c.magics.push(learned(39, 2));
+            rx = add_character(&mut guard, "firewall", c, 1, 7);
+            guard.world.monsters.clear();
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 39, direction: 2, target_id: 0, x: 21, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 39, cast: true, .. })),
+            "火墙应回 S.Magic(cast=true): {msgs:?}");
+        let damage;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_500, "+500ms 延迟");
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::FireWall { x, y, damage: d, cast_id } => {
+                    assert_eq!((*x, *y, *cast_id), (21, 20, 1));
+                    damage = *d;
+                }
+                other => panic!("应为 FireWall: {other:?}"),
+            }
+            assert!(damage > 0);
+            assert!(guard.spell_objects.is_empty(), "延迟未到不应生成火墙");
+        }
+        let (_, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        let expire_ms = 5_500 + (10 + damage / 2) as u64 * 1000;
+        {
+            let guard = state.lock().unwrap();
+            let mut cells: Vec<(i32, i32)> = guard.spell_objects.iter().map(|s| (s.x, s.y)).collect();
+            cells.sort();
+            assert_eq!(cells, vec![(20, 20), (21, 19), (21, 20), (21, 21), (22, 20)],
+                "落点 + 上/右/下/左 共 5 格");
+            for so in &guard.spell_objects {
+                assert_eq!(so.spell, 39);
+                assert_eq!(so.value, damage);
+                assert_eq!(so.tick_speed_ms, 2000);
+                assert_eq!(so.expire_time_ms, expire_ms, "到期 = now + (10 + value/2) 秒");
+                assert_eq!(so.cast_instance_id, 1);
+            }
+        }
+        assert_eq!(broadcast.iter().filter(|m| matches!(m,
+            ServerMessage::ObjectSpell { spell: 39, .. })).count(), 5,
+            "5 格应各广播 S.ObjectSpell: {broadcast:?}");
 
+        // 同一落点再次施放：批次号 +1、仍入队延时，但 5 格都已有火墙 → 不新增对象。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = 8_000;
+            let ch = &mut guard.accounts.get_mut("firewall").unwrap().characters[0];
+            ch.magics[0].cast_time_ms = 0;
+            ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 39, direction: 2, target_id: 0, x: 21, y: 20, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(matches!(&guard.pending_magic[0].kind,
+                PendingMagicKind::FireWall { cast_id: 2, .. }), "第二批批次号应为 2");
+            let _ = pump(&mut guard, 8_500);
+            assert_eq!(guard.spell_objects.len(), 5, "同格已有火墙不应重复生成");
+            assert!(guard.spell_objects.iter().all(|s| s.cast_instance_id == 1),
+                "旧火墙保持原批次");
+        }
+        // 到期：全部移除并广播 ObjectRemove。
+        let (_, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, expire_ms + 1)
+        };
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.spell_objects.is_empty(), "过 ExpireTime 应全部移除");
+        }
+        assert_eq!(broadcast.iter().filter(|m| matches!(m, ServerMessage::ObjectRemove { .. })).count(), 5);
+    }
 
+    /// `FIREWALLLIMIT` + `FIREWALLCOUNT(n)`（C# `HumanObject.cs:4200-4259`）：
+    /// 批次数达到上限时回收 `CastInstanceId` 最旧的一批；`DefaultIfEmpty(0)` 使空集也计 1 批，
+    /// 因此 `FireWallCount=1` 且无火墙可回收时会提示“无法回收现有火墙，请稍候。”并中止。
+    #[test]
+    fn firewall_limit_recycles_oldest_cast_and_aborts_when_nothing_to_replace() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+                entry.fire_wall_limit = true;
+                entry.fire_wall_count = 3;
+            }
+            let mut c = base_character(1, "火墙上限", 1, 40, 20, 20);
+            c.mp = 50_000;
+            c.magics.push(learned(39, 2));
+            rx = add_character(&mut guard, "firewall_limit", c, 1, 7);
+            guard.world.monsters.clear();
+        }
+        let mut t = 5_000u64;
+        for i in 0..3 {
+            {
+                let mut guard = state.lock().unwrap();
+                guard.time_ms = t;
+                let ch = &mut guard.accounts.get_mut("firewall_limit").unwrap().characters[0];
+                ch.magics[0].cast_time_ms = 0;
+                ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+            }
+            cast_magic(&state, &logs, 1, CastRequest {
+                spell: 39, direction: 2, target_id: 0, x: 15 + i * 4, y: 20,
+                spell_target_lock: false,
+            });
+            let _ = drain(&rx);
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, t + 500);
+            t += 2_500;
+        }
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.spell_objects.len(), 15, "3 批 × 5 格");
+            let ids: HashSet<u32> = guard.spell_objects.iter().map(|s| s.cast_instance_id).collect();
+            assert_eq!(ids, [1u32, 2, 3].into_iter().collect());
+        }
+        // 第 4 批：批次数 3 >= FireWallCount(3) → 回收最旧一批（cast_id=1）后再生成。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = t;
+            let ch = &mut guard.accounts.get_mut("firewall_limit").unwrap().characters[0];
+            ch.magics[0].cast_time_ms = 0;
+            ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 39, direction: 2, target_id: 0, x: 27, y: 20, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, t + 500);
+            let ids: Vec<u32> = guard.spell_objects.iter().map(|s| s.cast_instance_id).collect();
+            assert_eq!(ids.iter().filter(|id| **id == 1).count(), 0, "最旧一批已回收");
+            assert_eq!(ids.iter().filter(|id| **id == 4).count(), 5, "新一批 5 格已生成");
+            assert_eq!(guard.spell_objects.len(), 15, "回收 5 + 新增 5");
+        }
+        // FireWallCount=1 且地图上没有自己的火墙：空集按 1 批 → 进入回收分支但无批可回收 → 提示并中止。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.spell_objects.clear();
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.fire_wall_count = 1;
+            }
+            guard.time_ms = t + 5_000;
+            let ch = &mut guard.accounts.get_mut("firewall_limit").unwrap().characters[0];
+            ch.magics[0].cast_time_ms = 0;
+            ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 39, direction: 2, target_id: 0, x: 27, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Chat { message, .. } if message == "无法回收现有火墙，请稍候。")),
+            "无可回收批次应提示: {msgs:?}");
+        let guard = state.lock().unwrap();
+        assert!(guard.pending_magic.is_empty(), "中止后不再入队延时火墙");
+        assert!(guard.spell_objects.is_empty());
+    }
+
+    /// 魔法盾(43)：+500ms 加 Buff，时长 `GetPower(MC+15)` 秒、减伤 `(Level+2)*10%`；
+    /// 受击时伤害减免生效且剩余时长按 `(damage - armour) * 60ms` 缩短；已有盾时再次施放不刷新。
+    #[test]
+    fn magic_shield_buff_reduces_damage_decays_on_hit_and_blocks_recast() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "魔法盾", 1, 40, 10, 20);
+            c.mp = 5000;
+            c.magics.push(learned(43, 2));
+            rx = add_character(&mut guard, "shield", c, 1, 7);
+            guard.world.monsters.clear();
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 43, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 43, cast: true, .. })), "应回 S.Magic: {msgs:?}");
+        let value;
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_500);
+            match &guard.pending_magic[0].kind {
+                PendingMagicKind::MagicShield { value: v } => {
+                    value = *v;
+                    assert!(*v > 0, "GetPower(MC+15) 应为正秒数");
+                }
+                other => panic!("应为 MagicShield: {other:?}"),
+            }
+        }
+        let (direct, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::AddBuff(b) if b.buff_type == buff_type::MAGIC_SHIELD)),
+            "本人应收到 S.AddBuff(MagicShield): {direct:?}");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectEffect { object_id: 7, effect, .. }
+                if *effect == spell_effect::MAGIC_SHIELD_UP)),
+            "应广播 ObjectEffect(MagicShieldUp): {broadcast:?}");
+        let base_expire = value as i64 * 1000;
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("shield").unwrap().characters[0];
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::MAGIC_SHIELD)
+                .expect("魔法盾 Buff");
+            assert_eq!(buff.expire_time_ms, base_expire, "时长 = GetPower(MC+15) 秒");
+            assert_eq!(buff.stats, vec![(stat::DAMAGE_REDUCTION_PERCENT, 40)],
+                "2 级 = (Level+2)*10% 伤害减免");
+            assert_eq!(guard.derived_stats(ch).damage_reduction_percent, 40);
+        }
+
+        // 另一个法师（All 模式）用火球攻击带盾玩家：伤害先减 40% 再扣 MAC 护甲（此处 MAC 0）。
+        let rx2;
+        {
+            let mut guard = state.lock().unwrap();
+            let mut a = base_character(1, "法师", 1, 40, 13, 20);
+            a.mp = 5000;
+            a.a_mode = 5;
+            a.magics.push(learned(31, 1));
+            rx2 = add_character(&mut guard, "attacker", a, 2, 8);
+            guard.time_ms = 5_600;
+        }
+        cast_magic(&state, &logs, 2, CastRequest {
+            spell: 31, direction: 6, target_id: 7, x: 10, y: 20, spell_target_lock: false,
+        });
+        let amsgs = drain(&rx2);
+        let raw_damage;
+        {
+            let guard = state.lock().unwrap();
+            let p = guard.pending_magic.iter().find(|p| p.spell == 31)
+                .unwrap_or_else(|| panic!("火球待结算 missing, pending={:?}, amsgs={:?}",
+                    guard.pending_magic, amsgs));
+            raw_damage = match &p.kind {
+                PendingMagicKind::SingleDamage { damage, .. } => *damage,
+                other => panic!("应为 SingleDamage: {other:?}"),
+            };
+        }
+        let hp_before = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("shield").unwrap().characters[0].hp
+        };
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            // 火球飞行延迟 = 距离 3 × 50 + 500 = 650ms（5600 + 650 = 6250 到期）。
+            pump(&mut guard, 6_300)
+        };
+        let expected = raw_damage - raw_damage * 40 / 100;
+        assert!(expected < raw_damage);
+        let expire_after_hit = base_expire - expected as i64 * 60;
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("shield").unwrap().characters[0];
+            assert_eq!(ch.hp, hp_before - expected,
+                "魔法盾 40% 减伤应生效（raw {raw_damage} → {expected}）");
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::MAGIC_SHIELD).unwrap();
+            assert_eq!(buff.expire_time_ms, expire_after_hit,
+                "命中后按 (damage - armour) * 60ms 缩短剩余时长");
+        }
+        // 已有魔法盾时再次施放：CompleteMagic 直接 return（不重加、不刷新时长）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = 9_000;
+            let ch = &mut guard.accounts.get_mut("shield").unwrap().characters[0];
+            ch.magics.iter_mut().find(|m| m.spell == 43).unwrap().cast_time_ms = 0;
+            ch.action_time_ms = 0; ch.spell_time_ms = 0; ch.attack_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 43, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(matches!(&guard.pending_magic.iter().find(|p| p.spell == 43).map(|p| &p.kind),
+                Some(PendingMagicKind::MagicShield { .. })), "再次施放仍会排延时");
+            let _ = pump(&mut guard, 9_500);
+            let ch = &guard.accounts.get("shield").unwrap().characters[0];
+            let shields: Vec<_> = ch.buffs.iter()
+                .filter(|b| b.buff_type == buff_type::MAGIC_SHIELD).collect();
+            assert_eq!(shields.len(), 1, "不产生第二个魔法盾 Buff");
+            // 旧 Buff 只按时间扣减（9_500 - 上次 process_buffs 的 last_time 5_500 = 4_000ms），
+            // 没有被重置为 GetPower(...) 秒。
+            assert_eq!(shields[0].expire_time_ms, expire_after_hit - 4_000,
+                "已有魔法盾时再次施放不应刷新时长");
+        }
+    }

@@ -898,6 +898,10 @@ pub fn sync_player_visibility(guard: &mut RuntimeState, session_id: u64) {
         if !already.contains(&oid) {
             if let Some(packet) = crate::net::session_player_packet(guard, sid) {
                 adds.push(ServerMessage::ObjectPlayer(packet));
+                adds.push(ServerMessage::ObjectColourChanged {
+                    object_id: oid,
+                    name_colour: crate::pk::session_name_colour(guard, sid),
+                });
             }
         }
     }
@@ -1012,6 +1016,10 @@ pub fn sync_map_player_visibility(guard: &mut RuntimeState, session_ids: &[u64])
             if !already.contains(&oid) {
                 if let Some(packet) = crate::net::session_player_packet(guard, sid) {
                     adds.push(ServerMessage::ObjectPlayer(packet));
+                    adds.push(ServerMessage::ObjectColourChanged {
+                        object_id: oid,
+                        name_colour: crate::pk::session_name_colour(guard, sid),
+                    });
                 }
             }
         }
@@ -1055,9 +1063,13 @@ pub fn sync_mover_visibility(guard: &mut RuntimeState, mover_id: u64) {
             .unwrap_or(false);
         if in_range && !known {
             if let Some(packet) = crate::net::session_player_packet(guard, mover_id) {
+                let colour = crate::pk::session_name_colour(guard, mover_id);
                 if let Some(session) = guard.sessions.get_mut(&sid) {
                     session.visible.insert(mover_oid);
                     let _ = session.tx.send(ServerMessage::ObjectPlayer(packet).encode());
+                    let _ = session.tx.send(ServerMessage::ObjectColourChanged {
+                        object_id: mover_oid, name_colour: colour,
+                    }.encode());
                 }
             }
         } else if !in_range && known {
@@ -1385,6 +1397,10 @@ pub fn player_attack(
                     broadcast.push(ServerMessage::DamageIndicator {
                         damage, kind: 0, object_id: victim_oid,
                     });
+                    // C# `HumanObject.Attacked(HumanObject)`：命中后缩短魔法盾/元素屏障剩余时长。
+                    crate::magic::decay_shield_on_hit(
+                        &mut guard, victim_sid, damage, &mut to_session, &mut broadcast,
+                    );
                     let (victim_account, victim_index) = guard.sessions.get(&victim_sid)
                         .map(|s| (s.account.clone(), s.char_index))
                         .unwrap_or((None, None));
@@ -1948,8 +1964,24 @@ fn process_monster_batch(
             if let Some(monster) = guard.world.monsters.get_mut(&id) {
                 monster.last_attack = Some(now);
             }
-            let damage = ((monster_attack_damage(min_dc, max_dc, monster_level, ai, roll) as f32)
+            let mut damage = ((monster_attack_damage(min_dc, max_dc, monster_level, ai, roll) as f32)
                 * crate::magic::session_damage_rate(guard, session_id)) as i32;
+            // C# `HumanObject.Struck`（`HumanObject.cs:7439-7445`）：受击方 DamageReductionPercent
+            // 在护甲比较之前套用（MagicShield / ElementalBarrier）。
+            let victim_dr = {
+                let victim = guard.sessions.get(&session_id)
+                    .and_then(|s| s.account.clone().zip(s.char_index));
+                match victim {
+                    Some((acc, idx)) => guard.accounts.get(&acc)
+                        .and_then(|a| a.characters.iter().find(|c| c.index == idx))
+                        .map(|c| guard.derived_stats(c).damage_reduction_percent)
+                        .unwrap_or(0),
+                    None => 0,
+                }
+            };
+            if victim_dr != 0 {
+                damage -= (damage * victim_dr) / 100;
+            }
             if matches!(ai, 57 | 113) {
                 // C# TownArcher/ArcherGuard 用远程动画，不播放近战挥刀。
                 broadcast.push(ServerMessage::ObjectRangeAttack {
@@ -1987,6 +2019,8 @@ fn process_monster_batch(
                     }));
                 }
             }
+            // C# `HumanObject.Struck`：命中后缩短魔法盾/元素屏障剩余时长。
+            crate::magic::decay_shield_on_hit(guard, session_id, damage, direct, broadcast);
             if died {
                 crate::pk::handle_player_death(guard, session_id, direct, broadcast, logs);
             } else if let Some(acc) = account.as_deref() {
@@ -2020,7 +2054,12 @@ fn process_monster_batch(
 }
 
 /// 供监听线程使用的便捷别名，保持 net.rs 的调用简洁。
-pub fn ai_loop(state: SharedState, logs: SharedLog, stop: Arc<AtomicBool>) {
+pub fn ai_loop(
+    state: SharedState,
+    logs: SharedLog,
+    stop: Arc<AtomicBool>,
+    last_tick_ms: Arc<std::sync::atomic::AtomicU64>,
+) {
     let mut last = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(50));
@@ -2028,9 +2067,14 @@ pub fn ai_loop(state: SharedState, logs: SharedLog, stop: Arc<AtomicBool>) {
             continue;
         }
         last = Instant::now();
+        let tick_started = Instant::now();
         for message in tick(&state) {
             push_log(&logs, message);
         }
+        last_tick_ms.store(
+            tick_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 

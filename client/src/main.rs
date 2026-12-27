@@ -5,6 +5,7 @@
 //! 地图、战斗、背包、技能、NPC 对话等纵切玩法。
 
 mod audio;
+mod config;
 mod gfx;
 mod ui;
 
@@ -456,6 +457,19 @@ struct GameState {
     x: i32,
     y: i32,
     direction: u8,
+    /// 自己是否处于死亡状态（C# `User.Dead`）。死亡期间禁止移动、攻击和施法。
+    dead: bool,
+    /// 收到 `S.Death` 的时刻：死亡动画播完后弹原版 `DiedTip` 复活确认框。
+    dead_at: Option<Instant>,
+    /// 本次死亡是否已弹过 `DiedTip`（对应 C# `ShowReviveMessage`，复活后复位）。
+    revive_prompted: bool,
+    /// 攻击模式 / 宠物模式（C# `AttackMode` / `PetMode`，来自 `S.ChangeAMode` / `S.ChangePMode`）。
+    a_mode: u8,
+    p_mode: u8,
+    /// 自己的名字颜色（C# `User.NameColour`，ARGB，来自 `S.ColourChanged`）。
+    name_colour: Option<u32>,
+    /// 自己是否隐身（C# `User.Hidden`，`S.ObjectHidden`）：实体绘制时半透明。
+    hidden: bool,
     /// 自己角色的职业/性别/发型（C# `MirClass` / `MirGender` / `Hair`，来自 `UserInformation`）。
     class_id: u8,
     gender: u8,
@@ -652,6 +666,9 @@ impl AmountBoxState {
 #[derive(Clone)]
 struct MonsterView {
     name: String, x: i32, y: i32, hp: i32, max_hp: i32, buffs: Vec<u8>,
+    /// 服务端下发的名字颜色（ARGB；-1 未下发视为 None）与隐身标记。
+    name_colour: Option<u32>,
+    hidden: bool,
     /// 服务端下发的怪物定义里的等级（用于名字旁的 Lv 标记）；0 表示定义尚未到达。
     level: u16,
     /// C# `BaseImage`：怪物外观号（决定 `Data/Monster/*.Lib` 或 Gate/Siege/Pet/Dragon 图库）。
@@ -674,7 +691,11 @@ struct MonsterView {
 }
 
 #[derive(Clone)]
-struct NpcView { name: String, x: i32, y: i32, image: u16, direction: u8 }
+struct NpcView {
+    name: String, x: i32, y: i32, image: u16, direction: u8,
+    name_colour: Option<u32>,
+    hidden: bool,
+}
 
 /// 怪物死亡后的尸体：播完 Die 帧后停在最后一帧 / Dead 帧，超时移除。
 #[derive(Clone)]
@@ -713,6 +734,9 @@ struct OtherPlayer {
     name: String, x: i32, y: i32, direction: u8,
     looks: PlayerLooks,
     action: u8, action_at: Instant, move_from: (i32, i32), dead: bool,
+    /// `S.ObjectColourChanged` 下发的名字颜色（ARGB）与 `S.ObjectHidden` 隐身标记。
+    name_colour: Option<u32>,
+    hidden: bool,
 }
 
 impl Default for OtherPlayer {
@@ -720,6 +744,7 @@ impl Default for OtherPlayer {
         Self {
             name: String::new(), x: 0, y: 0, direction: 0, looks: PlayerLooks::default(),
             action: ACT_STANDING, action_at: Instant::now(), move_from: (0, 0), dead: false,
+            name_colour: None, hidden: false,
         }
     }
 }
@@ -786,6 +811,10 @@ pub(crate) enum ConfirmAction {
     DropSingle { unique_id: u64 },
     /// 删除角色第一步确认（携带角色索引和名字，Yes 后继续输入角色名）。
     DeleteCharacter { index: i32, name: String },
+    /// 死亡提示「是否要在城镇复活？」（C# `DiedTip`）：Yes 发 `C.TownRevive`。
+    TownRevive,
+    /// 复生术确认「你想要复活吗？」（C# `RequestReincarnation`）：Yes 发 `C.AcceptReincarnation`。
+    AcceptReincarnation,
     /// 单按钮 OK 的提示消息框（原版 MirMessageBox.Show，默认 MirMessageBoxButtons.OK）。
     Notice,
 }
@@ -902,6 +931,11 @@ struct App {
     next_move_at: Instant,
     /// 下一次可发送 Attack 的最早时间（原版 `GameScene.AttackTime` / `AttackSpeed`）。
     next_attack_at: Instant,
+    /// 切换攻击/宠物模式的节流时间（原版 `GameScene.ChangeAModeTime` / `ChangePModeTime`）。
+    next_attack_mode_at: Instant,
+    next_pet_mode_at: Instant,
+    /// 实体绘制透明度（255 = 正常；隐身对象按原版 `DXManager.SetOpacity(0.5F)` 取 128）。
+    draw_alpha: u8,
     /// 脚步左右脚交替（原版 WalkGroundL/R、RunGroundL/R 交替）。
     footstep_left: bool,
     /// 自动寻路队列（原版 `MapControl.CurrentPath`）：逐格发 Walk/Run，同时用于大地图路径预览。
@@ -911,6 +945,10 @@ struct App {
     login_frame_at: Instant,
     /// 登录成功后播放 ChrSel 0~18 的 19 帧开门动画，播完再切入选人界面。
     door_opening: bool,
+    /// C# `Settings.DoorAnimation`：为 false（默认）时登录成功直接进选人界面，不播开门动画。
+    door_animation: bool,
+    /// `Mir2Config.ini` 路径（只由 `main()` 设置；测试构造的 App 不读写磁盘配置）。
+    config_path: Option<PathBuf>,
     select_frame: usize,
     select_frame_at: Instant,
     /// 地图动画帧计数（每 100ms +1，对应 C# `MapControl.AnimationCount`）。
@@ -1037,10 +1075,14 @@ impl App {
             left_ui_block: false, right_ui_block: false,
             next_move_at: Instant::now(),
             next_attack_at: Instant::now(),
+            next_attack_mode_at: Instant::now(),
+            next_pet_mode_at: Instant::now(),
+            draw_alpha: 255,
             footstep_left: false,
             auto_path: Vec::new(),
             quit_requested: false,
             login_frame: 0, login_frame_at: Instant::now(), door_opening: false,
+            door_animation: false, config_path: None,
             select_frame: 0, select_frame_at: Instant::now(),
             map_anim: 0, map_anim_at: Instant::now(),
             register_open: false, create_open: false, registering: false,
@@ -1080,6 +1122,75 @@ impl App {
     /// 播放一次音效（无音频设备时静默，对应 C# `SoundManager.PlaySound`）。
     fn play_sound(&self, index: i32) {
         if let Some(engine) = &self.sound { engine.play(index); }
+    }
+
+    /// 应用 `Mir2Config.ini` 读出的设置（对应 C# `Settings.Load()` 写入静态字段）。
+    fn apply_client_config(&mut self, cfg: &config::ClientConfig) {
+        self.account = cfg.account.clone();
+        self.password = cfg.password.clone();
+        self.door_animation = cfg.door_animation;
+        self.skill_mode = cfg.skill_mode;
+        self.skill_bar = cfg.skill_bar;
+        self.effect = cfg.effect;
+        self.drop_view = cfg.drop_view;
+        self.name_view = cfg.name_view;
+        self.hp_view = cfg.hp_view;
+        self.transparent_chat = cfg.transparent_chat;
+        self.new_move = cfg.new_move;
+        self.ui_scale = cfg.ui_scale_percent;
+        self.volume = cfg.volume;
+        self.music_volume = cfg.music_volume;
+        self.chat_filters = cfg.chat_filters;
+    }
+
+    /// 当前设置快照（写回 `Mir2Config.ini` 的可变项；账号、网络等只读项用默认值占位不写入）。
+    fn client_config(&self) -> config::ClientConfig {
+        config::ClientConfig {
+            door_animation: self.door_animation,
+            volume: self.volume,
+            music_volume: self.music_volume,
+            skill_mode: self.skill_mode,
+            skill_bar: self.skill_bar,
+            effect: self.effect,
+            drop_view: self.drop_view,
+            name_view: self.name_view,
+            hp_view: self.hp_view,
+            transparent_chat: self.transparent_chat,
+            new_move: self.new_move,
+            ui_scale_percent: self.ui_scale,
+            chat_filters: self.chat_filters,
+            ..config::ClientConfig::default()
+        }
+    }
+
+    /// 把当前设置写回 `Mir2Config.ini`（对应 C# `CMain.Save` → `Settings.Save`）。
+    /// 仅在 `main()` 设置过 `config_path` 的进程里落盘，测试构造的 App 是空操作。
+    fn save_client_config(&self) {
+        let Some(path) = &self.config_path else { return };
+        if let Err(e) = self.client_config().save(path) {
+            eprintln!("[配置] 保存 Mir2Config.ini 失败：{e}");
+        }
+    }
+
+    /// 登录成功切入选人界面（C# `LoginScene.Login(S.LoginSuccess)` → `new SelectScene(characters)`）：
+    /// 关闭登录框/开门动画、重置选角动画与淡入、切换登录/选角音乐。
+    fn enter_select_scene(&mut self, now: Instant) {
+        self.login_frame = 18;
+        self.door_opening = false;
+        self.screen = Screen::Select;
+        self.select_frame = 0;
+        self.select_frame_at = now;
+        self.select_fade = 0;
+        self.select_fade_at = now;
+        self.entering_game = false;
+        if !self.characters.iter().any(|c| Some(c.index) == self.selected) {
+            self.selected = self.characters.first().map(|c| c.index);
+        }
+        if let Some(sound) = &self.sound {
+            sound.stop(10146);
+            sound.play_ex(10147, true, 0);
+        }
+        self.status = "请选择角色".into();
     }
 
     fn apply_map_info(&mut self, info: &MapInfoPacket, x: i32, y: i32, direction: u8) {
@@ -1468,6 +1579,14 @@ impl App {
                     self.input_key_open = false;
                     self.focus = InputFocus::LoginAccount;
                     self.status = "请输入账号和密码".into();
+                    // C# `LoginDialog.Show`：Mir2Config.ini 的 AccountID/Password 均非空时自动登录。
+                    // Rust 客户端先在本地按原版规则校验字段，非法值留在输入框里等玩家修改，
+                    // 避免配置里一条旧记录在启动时弹错误框。
+                    if valid_account_id_field(&self.account)
+                        && valid_password_field(&self.password)
+                    {
+                        self.login();
+                    }
                 } else {
                     self.login_ready = false;
                     self.status = "客户端版本不被接受".into();
@@ -1580,9 +1699,15 @@ impl App {
                 self.focus = InputFocus::None;
                 self.login_frame = 0;
                 self.login_frame_at = Instant::now();
-                self.door_opening = true;
+                // C# `LoginScene.Login(S.LoginSuccess)`：LoginEffect 固定播放；DoorAnimation 关闭时
+                // 不播 19 帧开门动画，直接进入 SelectScene。
                 self.play_sound(10100);
-                self.status = format!("登录成功，共 {} 个角色，正在进入…", self.characters.len());
+                if self.door_animation {
+                    self.door_opening = true;
+                    self.status = format!("登录成功，共 {} 个角色，正在进入…", self.characters.len());
+                } else {
+                    self.enter_select_scene(Instant::now());
+                }
             }
             ServerMessage::NewCharacterSuccess { info } => {
                 // 原版 SelectScene.NewCharacter：插到列表首位并选中第一个。
@@ -1696,6 +1821,7 @@ impl App {
                     },
                     action: ACT_STANDING, action_at: Instant::now(),
                     move_from: (p.x, p.y), dead: false,
+                    name_colour: None, hidden: false,
                 });
             }
             ServerMessage::PlayerUpdate { object_id, weapon, weapon_effect, armour, wing_effect } => {
@@ -1772,6 +1898,8 @@ impl App {
                 let entry = self.game.monsters.entry(m.object_id).or_insert_with(|| MonsterView {
                     name: db_name.clone(), x: m.x, y: m.y,
                     hp: m.hp.max(0), max_hp: m.max_hp.max(1), buffs: Vec::new(),
+                    name_colour: (m.name_colour >= 0).then_some(m.name_colour as u32),
+                    hidden: m.hidden,
                     image: db_image, level: db_level, ai: m.ai, rarity: m.rarity,
                     direction: m.direction, stage: m.extra_byte, dead: m.dead,
                     action: if m.dead { ACT_DEAD } else { ACT_STANDING },
@@ -1791,6 +1919,8 @@ impl App {
                 entry.rarity = m.rarity;
                 entry.direction = m.direction;
                 entry.dead = m.dead;
+                entry.name_colour = (m.name_colour >= 0).then_some(m.name_colour as u32);
+                entry.hidden = m.hidden;
                 if entry.stage != m.extra_byte {
                     // 阶段变化会切换固定帧表（GreatFoxSpirit/HellLord），从新阶段首帧重播。
                     entry.stage = m.extra_byte;
@@ -1806,6 +1936,8 @@ impl App {
             ServerMessage::ObjectNpc(n) => {
                 self.game.npcs.insert(n.object_id, NpcView {
                     name: n.name, x: n.x, y: n.y, image: n.image, direction: n.direction,
+                    name_colour: (n.name_colour >= 0).then_some(n.name_colour as u32),
+                    hidden: false,
                 });
             }
             ServerMessage::ObjectRangeAttack { object_id, direction, .. } => {
@@ -1900,20 +2032,132 @@ impl App {
                 // 服务端触发音效（NPC 脚本 / 等级提升等，对应 C# `S.PlaySound`）。
                 if let Some(engine) = &self.sound { engine.play(sound); }
             }
-            ServerMessage::Death { .. } => {
-                self.game.push_chat("你阵亡了，已在出生点复活".into(), 2);
+            ServerMessage::Death { x, y, direction } => {
+                // C# `GameScene.Death`：User.Dead = true、排队 Die 动作、ShowReviveMessage = true。
+                // 死亡动画播完后由 `tick_animation_at` 弹出原版 `DiedTip` 确认框。
+                let now = Instant::now();
+                self.game.dead = true;
+                self.game.dead_at = Some(now);
+                self.game.revive_prompted = false;
+                self.game.x = x; self.game.y = y; self.game.direction = direction;
+                self.game.self_anim = Some(AnimState { action: ACT_DIE, at: now, from: (x, y) });
+                self.game.target = None;
+                self.auto_path.clear();
                 let die = if self.game.gender == 1 { 10145 } else { 10144 };
                 if let Some(engine) = &self.sound { engine.play(die); }
             }
+            ServerMessage::Revived => {
+                // C# `GameScene.Revived`：SetAction()、Dead = false、Magic2/1220 复活特效 + Revive 音效。
+                let now = Instant::now();
+                self.game.dead = false;
+                self.game.dead_at = None;
+                self.game.revive_prompted = false;
+                self.game.self_anim = None;
+                if matches!(self.confirm_box.as_ref().map(|c| &c.action),
+                    Some(ConfirmAction::TownRevive | ConfirmAction::AcceptReincarnation))
+                {
+                    self.confirm_box = None;
+                }
+                self.spawn_revive_effect(self.game.object_id, self.game.x, self.game.y, now);
+                self.play_sound(20791);
+            }
+            ServerMessage::ObjectRevived { object_id, effect } => {
+                // C# `GameScene.ObjectRevived`：复活动作 +（effect 时）Magic2/1220 光效与音效。
+                let now = Instant::now();
+                let mut pos = None;
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.dead = false;
+                    p.action = ACT_REVIVE;
+                    p.action_at = now;
+                    p.move_from = (p.x, p.y);
+                    pos = Some((p.x, p.y));
+                } else if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.dead = false;
+                    m.action = ACT_REVIVE;
+                    m.action_at = now;
+                    m.move_from = (m.x, m.y);
+                    pos = Some((m.x, m.y));
+                }
+                if effect {
+                    let (px, py) = pos.unwrap_or((self.game.x, self.game.y));
+                    self.spawn_revive_effect(object_id, px, py, now);
+                    self.play_sound(20791);
+                }
+            }
+            ServerMessage::ColourChanged { name_colour } => {
+                self.game.name_colour = Some(name_colour);
+            }
+            ServerMessage::ObjectColourChanged { object_id, name_colour } => {
+                // C# `GameScene.ObjectColourChanged`：写入对象 NameColour（找不到对象则忽略）。
+                if object_id == self.game.object_id {
+                    self.game.name_colour = Some(name_colour);
+                }
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.name_colour = Some(name_colour);
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.name_colour = Some(name_colour);
+                }
+                if let Some(n) = self.game.npcs.get_mut(&object_id) {
+                    n.name_colour = Some(name_colour);
+                }
+            }
+            ServerMessage::ObjectHidden { object_id, hidden } => {
+                // C# `GameScene.ObjectHidden`：原版对象隐身时本体按 0.5 不透明度绘制。
+                if object_id == self.game.object_id {
+                    self.game.hidden = hidden;
+                }
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.hidden = hidden;
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.hidden = hidden;
+                }
+                if let Some(n) = self.game.npcs.get_mut(&object_id) {
+                    n.hidden = hidden;
+                }
+            }
+            ServerMessage::ChangeAMode { mode } => {
+                self.game.a_mode = mode;
+                self.game.push_chat(attack_mode_hint(mode).to_string(), 3);
+            }
+            ServerMessage::ChangePMode { mode } => {
+                self.game.p_mode = mode;
+                self.game.push_chat(pet_mode_hint(mode).to_string(), 3);
+            }
+            ServerMessage::RequestReincarnation => {
+                // C# `GameScene.RequestReincarnation`：仅在自己已死亡且死亡动画播完后提示。
+                if self.game.dead && self.self_die_anim_done_at(Instant::now()) {
+                    self.open_confirm("你想要复活吗？", ConfirmAction::AcceptReincarnation);
+                }
+            }
+            ServerMessage::CancelReincarnation => {
+                if matches!(self.confirm_box.as_ref().map(|c| &c.action),
+                    Some(ConfirmAction::AcceptReincarnation))
+                {
+                    self.confirm_box = None;
+                }
+            }
             ServerMessage::ObjectDied { object_id, x, y, direction, .. } => {
-                // 服务端紧接着会发 ObjectRemove；这里先把怪物转成播放死亡动画的尸体。
-                if let Some(m) = self.game.monsters.remove(&object_id) {
+                // C# `GameScene.ObjectDied`：自己的 ObjectDied 忽略（单独由 Death 处理）；
+                // 怪物转成播死亡动画的尸体（服务端紧接着发 ObjectRemove）；
+                // 其他玩家留在场上标记 dead（C# 不移除，等 ObjectRevived 原地复活）。
+                if object_id == self.game.object_id {
+                    // 服务端同图广播会回送自己的 ObjectDied，这里按原版直接返回。
+                } else if let Some(m) = self.game.monsters.remove(&object_id) {
                     self.game.corpses.push(CorpseView {
                         image: m.image, x, y, direction, stage: m.stage, died_at: Instant::now(),
                     });
+                } else if let Some(p) = self.game.others.get_mut(&object_id) {
+                    let now = Instant::now();
+                    p.x = x; p.y = y; p.direction = direction;
+                    p.move_from = (x, y);
+                    p.dead = true;
+                    p.action = ACT_DIE;
+                    p.action_at = now;
+                } else {
+                    self.game.npcs.remove(&object_id);
                 }
-                self.game.npcs.remove(&object_id);
-                self.game.others.remove(&object_id);
                 if self.game.target == Some(object_id) { self.game.target = None; }
             }
             ServerMessage::GainExperience { amount } => {
@@ -2711,8 +2955,60 @@ impl App {
                     });
                 }
             }
+            ConfirmAction::TownRevive => {
+                if yes { self.send(ClientMessage::TownRevive); }
+            }
+            ConfirmAction::AcceptReincarnation => {
+                if yes { self.send(ClientMessage::AcceptReincarnation); }
+            }
             ConfirmAction::Notice => {}
         }
+    }
+
+    /// 自己死亡动画（`ACT_DIE` 4 帧 × 100ms）是否已播完（C# `CMain.Time > User.DeadTime`）。
+    fn self_die_anim_done_at(&self, now: Instant) -> bool {
+        let duration = player_frame_def(ACT_DIE)
+            .map(|d| d.count.max(1) as u64 * d.interval.max(1) as u64)
+            .unwrap_or(400);
+        self.game.dead_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64 >= duration)
+            .unwrap_or(false)
+    }
+
+    /// 在 `anchor_id` 处挂上复活特效（C# `new Effect(Libraries.Magic2, 1220, 20, 2000, owner)`）。
+    fn spawn_revive_effect(&mut self, anchor_id: u32, x: i32, y: i32, now: Instant) {
+        self.game.spell_effects.push(SpellFx {
+            lib: "Magic2", base: 1220, count: 20, duration_ms: 2000, delay_ms: 0,
+            anchor_id, x, y, at: now,
+        });
+        if self.game.spell_effects.len() > 64 {
+            let drop = self.game.spell_effects.len() - 64;
+            self.game.spell_effects.drain(0..drop);
+        }
+    }
+
+    /// C# `GameScene.ChangeAttackMode`：Peace→Group→Guild→EnemyGuild→RedBrown→All→Peace，
+    /// 300ms 节流；新值以服务端 `S.ChangeAMode` 回包为准。
+    fn change_attack_mode(&mut self) {
+        let now = Instant::now();
+        if now < self.next_attack_mode_at { return; }
+        self.next_attack_mode_at = now + Duration::from_millis(300);
+        let mode = match self.game.a_mode {
+            0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, _ => 0,
+        };
+        self.send(ClientMessage::ChangeAMode { mode });
+    }
+
+    /// C# `GameScene.ChangePetMode`：Both→MoveOnly→AttackOnly→None→FocusMasterTarget→Both，
+    /// 500ms 节流。
+    fn change_pet_mode(&mut self) {
+        let now = Instant::now();
+        if now < self.next_pet_mode_at { return; }
+        self.next_pet_mode_at = now + Duration::from_millis(500);
+        let mode = match self.game.p_mode {
+            0 => 1, 1 => 2, 2 => 3, 3 => 4, _ => 0,
+        };
+        self.send(ClientMessage::ChangePMode { mode });
     }
 
     /// 打开面板时按原版行为请求服务器数据。
@@ -2835,22 +3131,7 @@ impl App {
         if self.door_opening && now.duration_since(self.login_frame_at) >= Duration::from_millis(100) {
             self.login_frame_at = now;
             if self.login_frame + 1 >= 19 {
-                self.login_frame = 18;
-                self.door_opening = false;
-                self.screen = Screen::Select;
-                self.select_frame = 0;
-                self.select_frame_at = now;
-                self.select_fade = 0;
-                self.select_fade_at = now;
-                self.entering_game = false;
-                if !self.characters.iter().any(|c| Some(c.index) == self.selected) {
-                    self.selected = self.characters.first().map(|c| c.index);
-                }
-                if let Some(sound) = &self.sound {
-                    sound.stop(10146);
-                    sound.play_ex(10147, true, 0);
-                }
-                self.status = "请选择角色".into();
+                self.enter_select_scene(now);
             } else {
                 self.login_frame += 1;
             }
@@ -2874,6 +3155,19 @@ impl App {
         self.game.effects.retain(|e| e.at.elapsed() < Duration::from_millis(900));
         self.game.spell_effects.retain(|fx| !fx.expired(now));
         self.game.buffs.retain(|(_, _, until)| *until > now);
+        // C# `GameScene.DialogProcess`：死亡动画播完后弹出 `DiedTip` 复活确认框；
+        // `!User.Dead` 时复位，等价于原版 `ShowReviveMessage` 的消费语义。
+        if self.screen == Screen::Game && self.game.dead && !self.game.revive_prompted
+            && self.self_die_anim_done_at(now)
+            && self.confirm_box.is_none() && self.input_box.is_none()
+            && self.amount_box.is_none()
+        {
+            self.game.revive_prompted = true;
+            self.open_confirm("你已经死亡，是否要在城镇复活？", ConfirmAction::TownRevive);
+        }
+        if !self.game.dead {
+            self.game.revive_prompted = false;
+        }
         // 尸体：Die 动画 + 停留时间结束后清理（`tick_animation_at` 的 `now` 可注入，便于测试）。
         self.game.corpses.retain(|c| {
             now.saturating_duration_since(c.died_at) < Duration::from_millis(CORPSE_EXTRA_MS + 1200)
@@ -3007,6 +3301,20 @@ impl App {
                 }
                 return;
             }
+            // 原版 `KeyBindSettings` 默认绑定（修饰键规则见 C# `CMain.KeyDown`）：
+            // ChangeAttackmode = Ctrl+H（Alt 任意、Shift 必须抬起）；
+            // ChangePetmode = Ctrl+A（Shift 任意、Alt 必须抬起）。
+            let ctrl = mods.contains(Mod::LCTRLMOD) || mods.contains(Mod::RCTRLMOD);
+            let shift = mods.contains(Mod::LSHIFTMOD) || mods.contains(Mod::RSHIFTMOD);
+            let alt = mods.contains(Mod::LALTMOD) || mods.contains(Mod::RALTMOD);
+            if ctrl && !shift && code == Keycode::H {
+                self.change_attack_mode();
+                return;
+            }
+            if ctrl && !alt && code == Keycode::A {
+                self.change_pet_mode();
+                return;
+            }
             match code {
                 Keycode::B => { self.show_bag = !self.show_bag; return; }
                 Keycode::C => { self.toggle_character_page(0); return; }
@@ -3059,7 +3367,7 @@ impl App {
                 }
             }
             // 空格只在游戏画面生效，避免在输入框里打空格触发攻击。
-            Keycode::Space if self.screen == Screen::Game => {
+            Keycode::Space if self.screen == Screen::Game && !self.game.dead => {
                 self.send(ClientMessage::Attack { direction: self.game.direction, spell: 0 });
             }
             Keycode::B if self.screen == Screen::Game => { self.show_bag = !self.show_bag; }
@@ -3109,6 +3417,7 @@ impl App {
 
     /// 点击怪物：在射程内锁定并立即攻击，超出射程则沿 A* 寻路靠近（原版点怪追击）。
     pub(crate) fn attack_target(&mut self, object_id: u32, mx: i32, my: i32) {
+        if self.game.dead { return; }
         let (px, py) = (self.game.x, self.game.y);
         let direction = direction_from_cell_delta(mx - px, my - py).unwrap_or(self.game.direction);
         self.game.direction = direction;
@@ -3151,6 +3460,7 @@ impl App {
     /// 玩家开始移动、目标死亡/离开范围时解除锁定。
     fn update_auto_attack(&mut self, now: Instant) {
         if self.screen != Screen::Game { return; }
+        if self.game.dead { return; }
         if self.focus == InputFocus::Chat || self.game.npc_dialog.is_some() { return; }
         if self.input_box.is_some() || self.confirm_box.is_some() { return; }
         // 手动按住移动或自动寻路会中断锁定攻击（原版鼠标动作停止自动攻击）。
@@ -3203,6 +3513,8 @@ impl App {
     /// 自动寻路（原版 `MapControl.AutoPath`）优先：逐格发 Walk，收到 UserLocation 后推进路径。
     fn update_mouse_movement(&mut self, now: Instant) {
         if self.screen != Screen::Game { return; }
+        // C# `GameScene.CheckInput`：`if (User.Dead) return;`，死亡期间不能走路/奔跑/自动寻路。
+        if self.game.dead { return; }
         if !self.auto_path.is_empty() {
             // 服务端确认的位置已走到队首则出队；手动按住鼠标会中断寻路。
             let reached = self.auto_path.first()
@@ -3291,14 +3603,36 @@ impl App {
 
     fn cast_slot(&mut self, slot: usize) {
         if self.screen != Screen::Game { return; }
+        if self.game.dead { return; }
         if let Some(magic) = self.game.magics.get(slot).cloned() {
+            let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
-                spell: magic.spell, direction: self.game.direction,
+                spell: magic.spell, direction,
                 target_id: self.game.target.unwrap_or(0),
-                x: 0, y: 0, spell_target_lock: false,
+                x, y, spell_target_lock: false,
             });
         }
+    }
+
+    /// C# `GameScene.UseSpell`：`location = target != null ? target.CurrentLocation : actor.NextMagicLocation`，
+    /// `dir = (target == null || target == User) ? actor.NextMagicDirection : DirectionFromPoint(actor, target)`。
+    /// `NextMagicLocation` 是按键时鼠标所在的 `MapControl.MapLocation`，这里从当前鼠标位置按同一规则换算
+    /// （地面技能如火墙/爆裂火焰/冰咆哮/流星打击依赖该落点；之前客户端固定发 (0,0) 会落到地图左上角）。
+    fn magic_cast_target(&self) -> (i32, i32, u8) {
+        let target_pos = self.game.target
+            .and_then(|id| self.game.monsters.get(&id).map(|m| (m.x, m.y)));
+        let (x, y) = match target_pos {
+            Some(pos) => pos,
+            None => screen_to_cell_pos(
+                self.game.x, self.game.y, self.mouse.0 as i32, self.mouse.1 as i32,
+            ),
+        };
+        let direction = target_pos
+            .and_then(|(tx, ty)| direction_from_cell_delta(tx - self.game.x, ty - self.game.y))
+            .or_else(|| direction_from_cell_delta(x - self.game.x, y - self.game.y))
+            .unwrap_or(self.game.direction);
+        (x, y, direction)
     }
 
     fn create_character(&mut self) {
@@ -3892,7 +4226,10 @@ impl App {
         }
         for npc in self.game.npcs.values() {
             ents.push(WorldEntity { x: npc.x, y: npc.y, order: 2,
-                marker: WorldMarker::Npc { name: npc.name.clone(), image: npc.image, dir: npc.direction } });
+                marker: WorldMarker::Npc {
+                    name: npc.name.clone(), image: npc.image, dir: npc.direction,
+                    name_colour: npc.name_colour, hidden: npc.hidden,
+                } });
         }
         let target = self.game.target;
         // 完整 RESPAWN 可让单图怪物达到上千只：只对镜头附近 ±24 格做动作状态与图库取帧，
@@ -3909,6 +4246,7 @@ impl App {
                     name: m.name.clone(), level: m.level, hp: m.hp, max_hp: m.max_hp,
                     buffs: m.buffs.clone(), targeted: target == Some(id),
                     neutral: is_guard_ai(m.ai), rarity: m.rarity,
+                    name_colour: m.name_colour, hidden: m.hidden,
                     image: m.image, dir: m.direction, stage: m.stage,
                     phase_ms: m.stand_phase_ms, action, elapsed_ms, offset,
                 } });
@@ -3927,17 +4265,19 @@ impl App {
                 marker: WorldMarker::Player {
                     name: Some(p.name.clone()), looks: p.looks, dir: p.direction,
                     action, elapsed_ms, offset,
+                    name_colour: p.name_colour, hidden: p.hidden,
                 } });
         }
         let self_anim = self.game.self_anim.unwrap_or(AnimState {
             action: ACT_STANDING, at: now, from: (self.game.x, self.game.y),
         });
         let (action, elapsed_ms, offset) = player_anim_state(self_anim.action, self_anim.at,
-            self_anim.from, (self.game.x, self.game.y), false, now);
+            self_anim.from, (self.game.x, self.game.y), self.game.dead, now);
         ents.push(WorldEntity { x: self.game.x, y: self.game.y, order: 5,
             marker: WorldMarker::Player {
                 name: None, looks: self.self_looks(), dir: self.game.direction,
                 action, elapsed_ms, offset,
+                name_colour: self.game.name_colour, hidden: self.game.hidden,
             } });
         for e in self.game.effects.iter() {
             ents.push(WorldEntity { x: e.x, y: e.y, order: 6,
@@ -4169,7 +4509,11 @@ impl App {
         if index < 0 {
             return None;
         }
-        let texture = if additive {
+        // 隐身对象按原版 0.5 不透明度绘制：临时设置共享纹理 alpha，画完立即复位。
+        let alpha = self.draw_alpha;
+        let texture = if alpha < 255 {
+            self.gfx.image_with_alpha(lib, index as usize, alpha, additive)
+        } else if additive {
             self.gfx.image_add(lib, index as usize)
         } else {
             self.gfx.image(lib, index as usize)
@@ -4179,9 +4523,15 @@ impl App {
         let q = texture.query();
         let (w, h) = (q.width as i32, q.height as i32);
         if x >= SCREEN_W as i32 || y >= SCREEN_H as i32 || x + w <= 0 || y + h <= 0 {
+            if alpha < 255 {
+                self.gfx.reset_image_alpha(lib, index as usize, additive);
+            }
             return None;
         }
         let _ = canvas.copy(texture.as_ref(), None, Rect::new(x, y, q.width, q.height));
+        if alpha < 255 {
+            self.gfx.reset_image_alpha(lib, index as usize, additive);
+        }
         Some((x, y))
     }
 
@@ -4354,6 +4704,14 @@ impl App {
         let centered = |text: &str, size: u16| -> i32 {
             cx - (text.chars().count() as i32 * size as i32) / 2
         };
+        // C# `MonsterObject.Draw` / `PlayerObject.Draw`：`if (Hidden) DXManager.SetOpacity(0.5F)`。
+        let hidden = match &ent.marker {
+            WorldMarker::Npc { hidden, .. }
+            | WorldMarker::Monster { hidden, .. }
+            | WorldMarker::Player { hidden, .. } => *hidden,
+            _ => false,
+        };
+        self.draw_alpha = if hidden { 128 } else { 255 };
         match &ent.marker {
             WorldMarker::GroundGold { amount, frame } => {
                 let label = format!("金币×{amount}");
@@ -4381,7 +4739,7 @@ impl App {
                         Color::RGB(232, 210, 152));
                 }
             }
-            WorldMarker::Npc { name, image, dir } => {
+            WorldMarker::Npc { name, image, dir, name_colour, .. } => {
                 let anim_ms = self.map_anim as u64 * 100;
                 let sprite = self.draw_npc_sprite(canvas, *image, *dir, anim_ms, (sx, sy));
                 if self.name_view {
@@ -4393,15 +4751,17 @@ impl App {
                             feet - 46
                         }
                     };
-                    self.draw_text(canvas, name, centered(name, 12), label_y, 12,
-                        Color::RGB(180, 240, 230));
+                    let colour = name_colour.map(argb_colour)
+                        .unwrap_or(Color::RGB(180, 240, 230));
+                    self.draw_text(canvas, name, centered(name, 12), label_y, 12, colour);
                 } else if sprite.is_none() {
                     canvas.set_draw_color(Color::RGB(60, 190, 180));
                     let _ = canvas.fill_rect(Rect::new(cx - 10, feet - 28, 21, 27));
                 }
             }
             WorldMarker::Monster { name, level, hp, max_hp, buffs, targeted, neutral,
-                                   rarity, image, dir, stage, phase_ms, action, elapsed_ms, .. } => {
+                                   rarity, name_colour, image, dir, stage, phase_ms, action,
+                                   elapsed_ms, .. } => {
                 let sprite = self.draw_monster_sprite(
                     canvas, *image, *dir, *stage, *phase_ms, *action, *elapsed_ms, (sx, sy));
                 let label_y = match sprite {
@@ -4438,7 +4798,11 @@ impl App {
                     } else {
                         format!("{} {}", name, hp)
                     };
-                    let color = if *neutral {
+                    // 服务端 `ObjectMonster.name_colour`（守卫天蓝/稀有度色）与
+                    // `S.ObjectColourChanged` 优先于客户端兜底配色。
+                    let color = if let Some(c) = name_colour {
+                        argb_colour(*c)
+                    } else if *neutral {
                         Color::RGB(135, 206, 235) // C# Color.SkyBlue
                     } else if *targeted {
                         Color::RGB(255, 150, 120)
@@ -4457,7 +4821,7 @@ impl App {
             WorldMarker::Corpse { image, dir, stage, elapsed_ms } => {
                 let _ = self.draw_corpse_sprite(canvas, *image, *dir, *stage, *elapsed_ms, (sx, sy));
             }
-            WorldMarker::Player { name, looks, dir, action, elapsed_ms, .. } => {
+            WorldMarker::Player { name, looks, dir, action, elapsed_ms, name_colour, .. } => {
                 let sprite = self.draw_player_sprite(
                     canvas, looks, *dir, *action, *elapsed_ms, (sx, sy), name.is_none());
                 let label_y = match sprite {
@@ -4475,8 +4839,9 @@ impl App {
                 };
                 if let Some(name) = name {
                     if self.name_view {
-                        self.draw_text(canvas, name, centered(name, 11), label_y, 11,
-                            Color::RGB(180, 210, 255));
+                        let colour = name_colour.map(argb_colour)
+                            .unwrap_or(Color::RGB(180, 210, 255));
+                        self.draw_text(canvas, name, centered(name, 11), label_y, 11, colour);
                     }
                 }
             }
@@ -4490,6 +4855,7 @@ impl App {
                 let _ = self.draw_entity_frame(canvas, lib, *index as i32, (sx, sy), *additive);
             }
         }
+        self.draw_alpha = 255;
     }
 
     fn draw_game(&mut self, canvas: &mut Canvas<Window>) {
@@ -5823,7 +6189,15 @@ fn player_alt_anim(class_id: u8, weapon: i16, action: u8) -> bool {
 fn player_anim_state(action: u8, at: Instant, from: (i32, i32), to: (i32, i32),
                      dead: bool, now: Instant) -> (u8, u64, (i32, i32)) {
     let elapsed = now.saturating_duration_since(at).as_millis() as u64;
-    let mut action = if dead { ACT_DEAD } else { action };
+    // 死亡对象先播完 Die/Revive 动作再停在 Dead（C# `QueuedAction` 的 Die→Dead 队列），
+    // 其它动作在死亡状态下直接显示 Dead；复活后的 ACT_DEAD 回到 Standing。
+    let mut action = if dead && !matches!(action, ACT_DIE | ACT_DEAD | ACT_REVIVE) {
+        ACT_DEAD
+    } else if !dead && action == ACT_DEAD {
+        ACT_STANDING
+    } else {
+        action
+    };
     let mut elapsed_ms = elapsed;
     let mut offset = (0, 0);
     match action {
@@ -5856,10 +6230,13 @@ fn player_anim_state(action: u8, at: Instant, from: (i32, i32), to: (i32, i32),
 enum WorldMarker {
     GroundGold { amount: u32, frame: usize },
     GroundItem { name: String, image: u16 },
-    Npc { name: String, image: u16, dir: u8 },
+    Npc {
+        name: String, image: u16, dir: u8,
+        name_colour: Option<u32>, hidden: bool,
+    },
     Monster {
         name: String, level: u16, hp: i32, max_hp: i32, buffs: Vec<u8>, targeted: bool, neutral: bool,
-        rarity: u8,
+        rarity: u8, name_colour: Option<u32>, hidden: bool,
         image: u16, dir: u8, stage: u8, phase_ms: u64,
         action: u8, elapsed_ms: u64, offset: (i32, i32),
     },
@@ -5867,6 +6244,7 @@ enum WorldMarker {
     Player {
         name: Option<String>, looks: PlayerLooks, dir: u8, action: u8, elapsed_ms: u64,
         offset: (i32, i32),
+        name_colour: Option<u32>, hidden: bool,
     },
     Effect { text: String },
     /// 施法特效帧：`lib` 为 `Magic` / `Magic2` / `Magic3`，`index` 为当前帧号。
@@ -5879,6 +6257,36 @@ struct WorldEntity {
     y: i32,
     order: u8,
     marker: WorldMarker,
+}
+
+/// .NET `Color.ToArgb()`（`0xAARRGGBB`，`S.ColourChanged` / `S.ObjectColourChanged`）→ SDL 颜色。
+fn argb_colour(value: u32) -> Color {
+    Color::RGB(((value >> 16) & 0xff) as u8, ((value >> 8) & 0xff) as u8, (value & 0xff) as u8)
+}
+
+/// 攻击模式提示（对应 `Localization/Chinese.json` 的 `AttackMode_*`，C# `ChangeAMode` 回包提示）。
+fn attack_mode_hint(mode: u8) -> &'static str {
+    match mode {
+        0 => "[模式: 和平]",
+        1 => "[模式: 队伍]",
+        2 => "[模式: 公会]",
+        3 => "[模式: 敌对公会]",
+        4 => "[模式: 红名/棕名]",
+        5 => "[模式: 攻击所有]",
+        _ => "",
+    }
+}
+
+/// 宠物模式提示（对应 `PetMode_*`）。
+fn pet_mode_hint(mode: u8) -> &'static str {
+    match mode {
+        0 => "[宠物: 攻击并移动]",
+        1 => "[宠物: 不攻击]",
+        2 => "[宠物: 不移动]",
+        3 => "[宠物: 不攻击也不移动]",
+        4 => "[宠物: 集中主人目标]",
+        _ => "",
+    }
 }
 
 /// .NET `Color.FromName` 在原版 NPC 脚本里常用的命名颜色。
@@ -6331,29 +6739,65 @@ fn select_anim_index(class_id: u8, gender: u8) -> usize {
     }
 }
 
-fn parse_args() -> (String, u16, PathBuf, PathBuf) {
+struct CliArgs {
+    host: String,
+    port: u16,
+    resources: PathBuf,
+    maps: PathBuf,
+    /// 命令行是否显式给出 `--host` / `--port`（决定 `[Network] UseConfig` 能否覆盖它们）。
+    host_set: bool,
+    port_set: bool,
+}
+
+fn parse_args() -> CliArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe = std::env::current_exe().unwrap_or_default();
     let base = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let mut host = "127.0.0.1".to_string();
-    let mut port = 7000u16;
-    let mut resources = base.clone();
-    let mut maps = base.join("Map");
+    let mut out = CliArgs {
+        host: "127.0.0.1".to_string(),
+        port: 7000,
+        resources: base.clone(),
+        maps: base.join("Map"),
+        host_set: false,
+        port_set: false,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
-            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
-            "--resources" if i + 1 < args.len() => { resources = PathBuf::from(&args[i + 1]); i += 2; }
-            "--maps" if i + 1 < args.len() => { maps = PathBuf::from(&args[i + 1]); i += 2; }
+            "--host" if i + 1 < args.len() => {
+                out.host = args[i + 1].clone();
+                out.host_set = true;
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                out.port = args[i + 1].parse().unwrap_or(7000);
+                out.port_set = true;
+                i += 2;
+            }
+            "--resources" if i + 1 < args.len() => {
+                out.resources = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--maps" if i + 1 < args.len() => {
+                out.maps = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
             _ => i += 1,
         }
     }
-    (host, port, resources, maps)
+    out
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (host, port, resources, maps) = parse_args();
+    let cli = parse_args();
+    // 与 C# `Settings.cs` 一致，`Mir2Config.ini` 取当前工作目录。
+    // `[Network] UseConfig=True` 时，命令行未显式指定的 host/port 取自配置（命令行优先）。
+    let config_path = PathBuf::from(config::FILE_NAME);
+    let cfg = config::ClientConfig::load(&config_path);
+    let host = if cfg.use_config && !cli.host_set { cfg.ip_address.clone() } else { cli.host };
+    let port = if cfg.use_config && !cli.port_set { cfg.port } else { cli.port };
+    let resources = cli.resources;
+    let maps = cli.maps;
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
     let window = video
@@ -6368,6 +6812,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_subsystem = sdl.event()?;
     event_subsystem.register_custom_event::<NetworkWake>()?;
     let mut app = App::new(host, port, resources, maps);
+    app.config_path = Some(config_path);
+    app.apply_client_config(&cfg);
     app.sdl_events = Some(event_subsystem);
     app.gfx.set_creator(creator);
     // 音效设备初始化失败时保持静音，不影响游戏主流程（同 C# Sdl3Audio.Ready 判断）。
@@ -6520,6 +6966,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pending_events.push_back(event);
         }
     }
+    // C# `CMain.Save`：正常退出前把可持久化的设置写回 Mir2Config.ini。
+    app.save_client_config();
     Ok(())
 }
 
@@ -6887,6 +7335,8 @@ mod tests {
     fn select_sorts_and_prepends_characters_and_spinner_follows_start_game() {
         let mut app = test_app();
         app.screen = Screen::Login;
+        // 打开 DoorAnimation（Mir2Config.ini [Graphics] DoorAnimation=True）才播 19 帧开门动画。
+        app.door_animation = true;
         app.handle_event(Ok(ServerMessage::LoginSuccess { characters: vec![
             SelectInfo { index: 1, name: "旧角色".into(), level: 10, class_id: 0, gender: 0, last_access: 100 },
             SelectInfo { index: 2, name: "新角色".into(), level: 20, class_id: 1, gender: 1, last_access: 200 },
@@ -6985,6 +7435,7 @@ mod tests {
         app.game.last_npc_object_id = Some(7);
         app.game.npcs.insert(7, NpcView {
             name: "药店老板_测试".into(), x: 1, y: 1, image: 0, direction: 0,
+            name_colour: None, hidden: false,
         });
         app.game.item_data.insert(658, ItemDataView {
             id: 658, name: "金创药(小)".into(), price: 100, stack_size: 10,
@@ -7224,6 +7675,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = MonsterView {
             name: "半兽人".into(), x: 11, y: 10, hp: 10, max_hp: 10, buffs: vec![], level: 0,
+            name_colour: None, hidden: false,
             image: 9, ai: 29, rarity: 0, direction: 2, stage: 0, dead: false,
             action: ACT_WALKING, action_at: t0, stand_phase_ms: 0, move_from: (10, 10),
         };
@@ -7463,11 +7915,25 @@ mod tests {
             object_id: 1, attacker_id: 7, x: 288, y: 616, direction: 2,
         }));
         assert_eq!(app.game.self_anim.map(|a| a.action), Some(ACT_STRUCK));
-        // 其他玩家 ObjectDied 后离场。
+        // 其他玩家 ObjectDied：按原版保留对象并标记死亡（ObjectRevived 原地复活）。
         app.handle_event(Ok(ServerMessage::ObjectDied {
             object_id: 9, x: 113, y: 110, direction: 2, kind: 0,
         }));
-        assert!(app.game.others.get(&9).is_none());
+        let dead = app.game.others.get(&9).expect("其他玩家死亡后仍留在场上");
+        assert!(dead.dead);
+        assert_eq!(dead.action, ACT_DIE);
+        // 死亡状态播完 Die 后停在 Dead。
+        let (action, _, _) = player_anim_state(
+            dead.action, dead.action_at, dead.move_from, (dead.x, dead.y), dead.dead,
+            dead.action_at + Duration::from_millis(500));
+        assert_eq!(action, ACT_DEAD);
+        // ObjectRevived 原地复活并播放 Revive 动作+光效。
+        app.handle_event(Ok(ServerMessage::ObjectRevived { object_id: 9, effect: true }));
+        let alive = app.game.others.get(&9).unwrap();
+        assert!(!alive.dead);
+        assert_eq!(alive.action, ACT_REVIVE);
+        assert!(app.game.spell_effects.iter().any(|fx|
+            fx.lib == "Magic2" && fx.base == 1220 && fx.anchor_id == 9));
     }
 
     fn open_grid(width: usize, height: usize) -> MapGrid {
@@ -7545,6 +8011,7 @@ mod tests {
         app.game.x = 5; app.game.y = 5;
         app.game.monsters.insert(10, MonsterView {
             name: "半兽人".into(), x: 6, y: 5, hp: 40, max_hp: 40, buffs: vec![], level: 0,
+            name_colour: None, hidden: false,
             image: 3, ai: 9, rarity: 0, direction: 6, stage: 0, dead: false, action: ACT_STANDING,
             action_at: Instant::now(), stand_phase_ms: 0, move_from: (6, 5),
         });
@@ -8262,5 +8729,384 @@ mod tests {
         }));
         assert!(app.game.trade_item(0).is_none());
         assert_eq!(app.game.trade_item(2).map(|i| i.count), Some(7));
+    }
+
+    #[test]
+    fn pk_and_pet_mode_packets_and_shortcuts_follow_crystal() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+
+        // 回包更新状态并写入原版提示文案。
+        app.handle_event(Ok(ServerMessage::ChangeAMode { mode: 1 }));
+        assert_eq!(app.game.a_mode, 1);
+        assert_eq!(app.game.chat.last().map(String::as_str), Some("[模式: 队伍]"));
+        app.handle_event(Ok(ServerMessage::ChangePMode { mode: 2 }));
+        assert_eq!(app.game.p_mode, 2);
+        assert_eq!(app.game.chat.last().map(String::as_str), Some("[宠物: 不移动]"));
+
+        // Ctrl+H：Group(1) → Guild(2)，300ms 内第二次按键被节流。
+        app.test_sent.borrow_mut().clear();
+        app.next_attack_mode_at = Instant::now() - Duration::from_secs(1);
+        app.on_key(Keycode::H, Mod::LCTRLMOD);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::ChangeAMode { mode: 2 })));
+        app.on_key(Keycode::H, Mod::LCTRLMOD);
+        assert_eq!(app.test_sent.borrow().iter()
+            .filter(|m| matches!(m, ClientMessage::ChangeAMode { .. })).count(), 1,
+            "300ms 内不重复切换攻击模式");
+
+        // 必须带 Ctrl，且 Shift 不能按下（原版 RequireCtrl=1 / RequireShift=0）。
+        app.test_sent.borrow_mut().clear();
+        app.next_attack_mode_at = Instant::now() - Duration::from_secs(1);
+        app.on_key(Keycode::H, Mod::empty());
+        app.on_key(Keycode::H, Mod::LCTRLMOD | Mod::LSHIFTMOD);
+        assert!(app.test_sent.borrow().is_empty(), "普通 H 是帮助、Ctrl+Shift+H 不触发切换");
+
+        // 服务端确认 All(5) 后 Ctrl+H 回到 Peace(0)。
+        app.handle_event(Ok(ServerMessage::ChangeAMode { mode: 5 }));
+        app.test_sent.borrow_mut().clear();
+        app.next_attack_mode_at = Instant::now() - Duration::from_secs(1);
+        app.on_key(Keycode::H, Mod::LCTRLMOD | Mod::RALTMOD);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::ChangeAMode { mode: 0 })));
+        assert_eq!(app.game.chat.last().map(String::as_str), Some("[模式: 攻击所有]"));
+
+        // Ctrl+A：宠物模式 AttackOnly(2) → None(3)，500ms 内不重复。
+        app.test_sent.borrow_mut().clear();
+        app.next_pet_mode_at = Instant::now() - Duration::from_secs(1);
+        app.on_key(Keycode::A, Mod::LCTRLMOD);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::ChangePMode { mode: 3 })));
+        app.on_key(Keycode::A, Mod::LCTRLMOD);
+        assert_eq!(app.test_sent.borrow().iter()
+            .filter(|m| matches!(m, ClientMessage::ChangePMode { .. })).count(), 1);
+        // Alt 必须抬起（RequireAlt=0）。
+        app.test_sent.borrow_mut().clear();
+        app.next_pet_mode_at = Instant::now() - Duration::from_secs(1);
+        app.on_key(Keycode::A, Mod::LCTRLMOD | Mod::LALTMOD);
+        assert!(app.test_sent.borrow().is_empty());
+
+        for (mode, text) in [(0, "[宠物: 攻击并移动]"), (1, "[宠物: 不攻击]"),
+                              (3, "[宠物: 不攻击也不移动]"), (4, "[宠物: 集中主人目标]")] {
+            app.handle_event(Ok(ServerMessage::ChangePMode { mode }));
+            assert_eq!(app.game.chat.last().map(String::as_str), Some(text));
+        }
+    }
+
+    #[test]
+    fn death_prompt_town_revive_and_revived_follow_crystal() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 1;
+        app.game.x = 50; app.game.y = 60;
+        app.game.target = Some(7);
+        app.auto_path = vec![(51, 60)];
+
+        app.handle_event(Ok(ServerMessage::Death { x: 50, y: 60, direction: 4 }));
+        assert!(app.game.dead);
+        assert!(app.game.dead_at.is_some());
+        assert_eq!(app.game.self_anim.map(|a| a.action), Some(ACT_DIE));
+        assert!(app.game.target.is_none());
+        assert!(app.auto_path.is_empty());
+
+        // 死亡期间禁止移动/攻击/施法（此时尚无确认框，按键不会被模态框吞掉）。
+        app.test_sent.borrow_mut().clear();
+        app.mouse = (700.0, 400.0);
+        app.mouse_left = true;
+        app.left_ui_block = false;
+        app.next_move_at = app.game.dead_at.unwrap() - Duration::from_secs(1);
+        app.update_mouse_movement(app.game.dead_at.unwrap() + Duration::from_millis(100));
+        app.cast_slot(0);
+        app.attack_target(7, 51, 60);
+        app.on_key(Keycode::Space, Mod::empty());
+        assert!(app.test_sent.borrow().is_empty(), "死亡期间不应发送移动/攻击/施法");
+
+        // 死亡动画播完前不弹确认框；播完后弹原版 DiedTip（只弹一次）。
+        let dead_at = app.game.dead_at.unwrap();
+        app.tick_animation_at(dead_at + Duration::from_millis(100));
+        assert!(app.confirm_box.is_none());
+        app.tick_animation_at(dead_at + Duration::from_millis(450));
+        let state = app.confirm_box.clone().expect("死亡动画播完应弹复活提示");
+        assert_eq!(state.text, "你已经死亡，是否要在城镇复活？");
+        assert!(matches!(state.action, ConfirmAction::TownRevive));
+
+        // 模态框存在时移动仍被死亡状态拦截（不会发 Walk）。
+        app.test_sent.borrow_mut().clear();
+        app.update_mouse_movement(dead_at + Duration::from_millis(500));
+        assert!(app.test_sent.borrow().is_empty());
+
+        // 模态框已存在时不再覆盖；Yes → C.TownRevive。
+        app.tick_animation_at(dead_at + Duration::from_millis(900));
+        assert!(matches!(app.confirm_box.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::TownRevive)));
+        app.confirm_message_box(true);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m, ClientMessage::TownRevive)));
+        assert!(app.confirm_box.is_none());
+
+        // S.Revived：清死亡状态、Magic2/1220 复活光效、回到站立。
+        app.handle_event(Ok(ServerMessage::Revived));
+        assert!(!app.game.dead);
+        assert!(app.game.self_anim.is_none());
+        assert!(app.game.spell_effects.iter().any(|fx|
+            fx.lib == "Magic2" && fx.base == 1220 && fx.count == 20
+                && fx.duration_ms == 2000 && fx.anchor_id == 1));
+
+        // 复活后可正常移动。
+        app.test_sent.borrow_mut().clear();
+        app.next_move_at = Instant::now() - Duration::from_secs(1);
+        let now = Instant::now() + Duration::from_millis(10);
+        app.update_mouse_movement(now);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::Walk { .. } | ClientMessage::Run { .. } | ClientMessage::Turn { .. })));
+    }
+
+    #[test]
+    fn request_reincarnation_prompts_accept_and_cancel_closes() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 5;
+        // 未死亡时收到 RequestReincarnation 不处理（原版 `if (!User.Dead) return;`）。
+        app.handle_event(Ok(ServerMessage::RequestReincarnation));
+        assert!(app.confirm_box.is_none());
+
+        app.handle_event(Ok(ServerMessage::Death { x: 20, y: 20, direction: 0 }));
+        // 死亡动画未播完时不弹。
+        app.handle_event(Ok(ServerMessage::RequestReincarnation));
+        assert!(app.confirm_box.is_none());
+
+        app.game.dead_at = Some(Instant::now() - Duration::from_secs(1));
+        app.handle_event(Ok(ServerMessage::RequestReincarnation));
+        let state = app.confirm_box.clone().expect("应弹复生确认框");
+        assert_eq!(state.text, "你想要复活吗？");
+        assert!(matches!(state.action, ConfirmAction::AcceptReincarnation));
+        app.test_sent.borrow_mut().clear();
+        app.confirm_message_box(true);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m, ClientMessage::AcceptReincarnation)));
+
+        // CancelReincarnation 关闭待确认的复生框。
+        app.handle_event(Ok(ServerMessage::RequestReincarnation));
+        assert!(app.confirm_box.is_some());
+        app.handle_event(Ok(ServerMessage::CancelReincarnation));
+        assert!(app.confirm_box.is_none());
+    }
+
+    #[test]
+    fn colour_and_hidden_packets_update_entities_and_snapshot() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 1;
+        app.game.x = 50; app.game.y = 50;
+
+        app.handle_event(Ok(ServerMessage::ColourChanged { name_colour: 0xFFFF0000 }));
+        assert_eq!(app.game.name_colour, Some(0xFFFF0000));
+
+        let mut mon = ObjectMonsterPacket::default();
+        mon.object_id = 7; mon.name = "稻草人".into(); mon.x = 52; mon.y = 50;
+        mon.name_colour = 0x87CEEB; mon.hidden = true;
+        app.handle_event(Ok(ServerMessage::ObjectMonster(mon)));
+        assert_eq!(app.game.monsters[&7].name_colour, Some(0x87CEEB));
+        assert!(app.game.monsters[&7].hidden);
+        app.handle_event(Ok(ServerMessage::ObjectColourChanged {
+            object_id: 7, name_colour: 0xFFFF0000,
+        }));
+        assert_eq!(app.game.monsters[&7].name_colour, Some(0xFFFF0000));
+
+        app.handle_event(Ok(ServerMessage::ObjectPlayer(protocol::ObjectPlayerPacket {
+            object_id: 9, name: "路人".into(), x: 51, y: 50, ..Default::default()
+        })));
+        app.handle_event(Ok(ServerMessage::ObjectColourChanged {
+            object_id: 9, name_colour: 0xFF8B4513,
+        }));
+        assert_eq!(app.game.others[&9].name_colour, Some(0xFF8B4513));
+        app.handle_event(Ok(ServerMessage::ObjectHidden { object_id: 9, hidden: true }));
+        assert!(app.game.others[&9].hidden);
+        app.handle_event(Ok(ServerMessage::ObjectHidden { object_id: 9, hidden: false }));
+        assert!(!app.game.others[&9].hidden);
+        app.handle_event(Ok(ServerMessage::ObjectHidden { object_id: 1, hidden: true }));
+        assert!(app.game.hidden);
+
+        let ents = app.snapshot_world_entities(Instant::now());
+        let mon_marker = ents.iter().find_map(|e| match &e.marker {
+            WorldMarker::Monster { name, name_colour, hidden, .. } if name == "稻草人" =>
+                Some((*name_colour, *hidden)),
+            _ => None,
+        }).expect("应生成怪物 marker");
+        assert_eq!(mon_marker, (Some(0xFFFF0000), true));
+        let player_marker = ents.iter().find_map(|e| match &e.marker {
+            WorldMarker::Player { name: Some(n), name_colour, .. } if n == "路人" =>
+                Some(*name_colour),
+            _ => None,
+        });
+        assert_eq!(player_marker, Some(Some(0xFF8B4513)));
+        let self_hidden = ents.iter().find_map(|e| match &e.marker {
+            WorldMarker::Player { name: None, hidden, .. } => Some(*hidden),
+            _ => None,
+        });
+        assert_eq!(self_hidden, Some(true));
+        assert_eq!(argb_colour(0xFFFF0000), Color::RGB(255, 0, 0));
+        assert_eq!(argb_colour(0xFF87CEEB), Color::RGB(135, 206, 235));
+    }
+
+    #[test]
+    fn player_anim_state_plays_die_then_dead_and_revive_then_standing() {
+        let t0 = Instant::now();
+        assert_eq!(player_anim_state(ACT_DIE, t0, (0, 0), (0, 0), true,
+            t0 + Duration::from_millis(200)).0, ACT_DIE);
+        assert_eq!(player_anim_state(ACT_DIE, t0, (0, 0), (0, 0), true,
+            t0 + Duration::from_millis(450)).0, ACT_DEAD);
+        assert_eq!(player_anim_state(ACT_ATTACK1, t0, (0, 0), (0, 0), true, t0).0, ACT_DEAD);
+        assert_eq!(player_anim_state(ACT_REVIVE, t0, (0, 0), (0, 0), false,
+            t0 + Duration::from_millis(200)).0, ACT_REVIVE);
+        assert_eq!(player_anim_state(ACT_REVIVE, t0, (0, 0), (0, 0), false,
+            t0 + Duration::from_millis(450)).0, ACT_STANDING);
+    }
+
+    #[test]
+    fn client_config_applies_mir2config_and_auto_logins_when_credentials_present() {
+        let path = std::env::temp_dir().join(format!(
+            "rustcrystal-client-auto-login-{}.ini", std::process::id()));
+        std::fs::write(&path, [
+            "[Graphics]", "DoorAnimation=False",
+            "[Game]", "AccountID=cfguser", "Password=cfgpass", "SkillBar=False",
+            "HPMPView=False", "UIScalePercent=150",
+            "[Filter]", "FilterNormalChat=True",
+        ].join("\r\n")).unwrap();
+        let cfg = config::ClientConfig::load(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let mut app = test_app();
+        app.apply_client_config(&cfg);
+        assert_eq!((app.account.as_str(), app.password.as_str()), ("cfguser", "cfgpass"));
+        assert!(!app.skill_bar && !app.hp_view);
+        assert!(app.chat_filters[0]);
+        assert_eq!(app.ui_scale, 150);
+        assert!(!app.door_animation);
+
+        // 握手成功 → 配置里有合法账号密码时自动发送 C.Login（C# LoginDialog.Show）。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = std::thread::spawn(move || {
+            let _conn = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        app.screen = Screen::Login;
+        app.net = Some(NetClient::connect("127.0.0.1", addr.port()).unwrap());
+        app.test_sent.borrow_mut().clear();
+        app.handle_event(Ok(ServerMessage::ClientVersion { result: 1 }));
+        assert!(app.login_ready);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::Login { account, password, .. }
+                if account.as_str() == "cfguser" && password.as_str() == "cfgpass")),
+            "配置里的账号密码应触发自动登录");
+
+        // 只有账号、没有密码时不自动登录。
+        let mut app2 = test_app();
+        app2.account = "onlyuser".into();
+        app2.screen = Screen::Login;
+        app2.handle_event(Ok(ServerMessage::ClientVersion { result: 1 }));
+        assert!(app2.login_ready);
+        assert!(app2.test_sent.borrow().is_empty());
+        assert!(app2.confirm_box.is_none());
+    }
+
+    #[test]
+    fn login_success_skips_door_animation_when_disabled() {
+        let mut app = test_app();
+        app.screen = Screen::Login;
+        app.door_animation = false; // C# `Settings.DoorAnimation` 默认值
+        app.characters.clear();
+        app.handle_event(Ok(ServerMessage::LoginSuccess { characters: vec![
+            SelectInfo { index: 1, name: "甲".into(), level: 1, class_id: 0, gender: 0,
+                last_access: 0 },
+        ] }));
+        assert!(!app.door_opening, "DoorAnimation=False 不播开门动画");
+        assert_eq!(app.screen, Screen::Select, "登录成功直接进入选人界面");
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(app.characters.len(), 1);
+    }
+
+    #[test]
+    fn save_client_config_round_trips_managed_settings_only() {
+        let path = std::env::temp_dir().join(format!(
+            "rustcrystal-client-save-cfg-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut app = test_app();
+        // 没有 config_path（main 未设置的测试 App）时保存是空操作，不落盘。
+        app.save_client_config();
+
+        app.skill_mode = true;
+        app.skill_bar = false;
+        app.effect = false;
+        app.drop_view = false;
+        app.name_view = false;
+        app.hp_view = false;
+        app.transparent_chat = true;
+        app.new_move = true;
+        app.volume = 42;
+        app.music_volume = 7;
+        app.ui_scale = 150;
+        app.chat_filters = [true, false, true, false, false, true, false, true];
+        app.account = "should-not-be-written".into();
+        app.password = "should-not-be-written".into();
+        app.config_path = Some(path.clone());
+        app.save_client_config();
+
+        let cfg = config::ClientConfig::load(&path);
+        assert_eq!(cfg.volume, 42);
+        assert_eq!(cfg.music_volume, 7);
+        assert!(cfg.skill_mode && !cfg.skill_bar && !cfg.effect && !cfg.drop_view);
+        assert!(!cfg.name_view && !cfg.hp_view && cfg.transparent_chat && cfg.new_move);
+        assert_eq!(cfg.ui_scale_percent, 150);
+        assert_eq!(cfg.chat_filters, [true, false, true, false, false, true, false, true]);
+        assert!(cfg.account.is_empty() && cfg.password.is_empty(),
+            "账号密码是只读项，不会被客户端写入");
+        assert!(!cfg.use_config && cfg.port == 7000, "Network 是只读项");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C# `GameScene.UseSpell`：无目标时 `Location = NextMagicLocation`（鼠标所在格）、
+    /// `Direction = NextMagicDirection`；锁定目标时取目标当前位置与朝向。
+    /// 地面技能（火墙/爆裂火焰/冰咆哮等）依赖落点，客户端不能再固定发 (0,0)。
+    #[test]
+    fn magic_cast_packet_uses_mouse_cell_and_locked_target_like_crystal() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 1;
+        app.game.x = 50; app.game.y = 60; app.game.direction = 0;
+        app.game.magics.push(ClientMagicView {
+            spell: 39, name: "火墙".into(), level: 1, key: 1, base_cost: 30, level_cost: 5,
+            range: 9, ..Default::default()
+        });
+        // 鼠标位于世界格 (53, 58)：dx=3, dy=-2 → 方向 1（右上）。
+        let (sx, sy) = cell_floor_pos(50, 60, 53, 58);
+        app.mouse = ((sx + 5) as f32, (sy + 5) as f32);
+        app.test_sent.borrow_mut().clear();
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::Magic { spell: 39, direction: 1, target_id: 0, x: 53, y: 58,
+                spell_target_lock: false, .. })), "无目标施法应发送鼠标所在格与方向: {:?}",
+            app.test_sent.borrow());
+
+        // 锁定目标（怪物 10 在 (52, 61)，dx=2, dy=1 → 方向 3）：取目标位置与朝向。
+        app.game.magics[0].key = 1;
+        app.game.monsters.insert(10, MonsterView {
+            name: "稻草人".into(), x: 52, y: 61, hp: 100, max_hp: 100, buffs: Vec::new(),
+            name_colour: None, hidden: false, level: 1, image: 3, ai: 9, rarity: 0,
+            direction: 0, stage: 0, dead: false, action: ACT_STANDING, action_at: Instant::now(),
+            stand_phase_ms: 0, move_from: (52, 61),
+        });
+        app.game.target = Some(10);
+        app.test_sent.borrow_mut().clear();
+        app.cast_bar_slot(0, 0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::Magic { spell: 39, direction: 3, target_id: 10, x: 52, y: 61, .. })),
+            "锁定目标施法应发送目标格与朝向: {:?}", app.test_sent.borrow());
+
+        // 死亡状态仍不施法。
+        app.game.dead = true;
+        app.test_sent.borrow_mut().clear();
+        app.cast_slot(0);
+        app.cast_bar_slot(0, 0);
+        assert!(app.test_sent.borrow().is_empty());
     }
 }

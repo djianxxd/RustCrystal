@@ -198,6 +198,8 @@ pub struct SpellObject {
     pub expire_time_ms: u64,
     pub show: bool,
     pub decoration: bool,
+    /// C# `SpellObject.CastInstanceId`：同一批火墙的编号（`FIREWALLLIMIT` 回收最旧一批用）。
+    pub cast_instance_id: u32,
 }
 
 /// 延时动作 `DelayedAction(DelayedType.Magic)` 的目标引用（C# 按对象引用，这里按对象 ID/会话）。
@@ -262,6 +264,10 @@ pub enum PendingMagicKind {
     Plague { x: i32, y: i32, damage: i32, ptype: u16 },
     /// HealingCircle：3×3 逐格生成治愈圈地面法术。
     HealingCircle { x: i32, y: i32, damage: i32 },
+    /// FireWall：延时 500ms 后在目标格与上/右/下/左各生成一格火墙（C# `Map.cs:1167`）。
+    FireWall { x: i32, y: i32, damage: i32, cast_id: u32 },
+    /// MagicShield：延时 500ms 给自身加魔法盾 Buff（C# `HumanObject.cs:6252`）。
+    MagicShield { value: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
@@ -361,6 +367,8 @@ pub struct Character {
     pub poisons: Vec<Poison>,
     /// C# `MapObject.Hidden`：隐身状态（Hiding 等 Buff）。
     pub hidden: bool,
+    /// C# `HumanObject._fireWallCastSeq`：火墙施法批次号（`FIREWALLLIMIT` 回收最旧一批用）。
+    pub fire_wall_cast_seq: u32,
     /// C# `MapObject.RevTime`：显形截止时刻（`Revelation`）。
     pub rev_time_ms: u64,
     /// C# `HumanObject.ReincarnationHost`：等待自己复生的施法者会话。
@@ -631,16 +639,6 @@ pub enum Stage {
     Game,
 }
 
-impl Stage {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Stage::Login => "登录",
-            Stage::Select => "选人",
-            Stage::Game => "游戏",
-        }
-    }
-}
-
 /// 每个会话最多排队的出站消息数。世界 tick 一次可能竞争产生大量广播，
 /// 慢客户端必须先被断开而不是让无界 channel 无限吃内存。
 pub const SESSION_OUTBOX_CAPACITY: usize = 1024;
@@ -757,12 +755,27 @@ pub struct Session {
     pub tx: SessionOutbox,
 }
 
-#[derive(Clone, Debug)]
-pub struct SessionView {
-    pub id: u64,
-    pub ip: String,
-    pub account: String,
-    pub stage: String,
+/// 「在线玩家」页的一行，对应 C# `SMain.CreateListView(CharacterInfo)`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlinePlayerView {
+    pub index: i32,
+    pub name: String,
+    pub level: u16,
+    pub class_id: u8,
+    pub gender: u8,
+    pub map: String,
+}
+
+/// 「行会」页的一行，对应 C# `SMain` 的 GuildListView。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuildView {
+    pub index: usize,
+    pub name: String,
+    pub leader: String,
+    pub members: usize,
+    pub level: u8,
+    pub gold: u32,
+    pub sieges: String,
 }
 
 #[allow(dead_code)] // info_id / max_ac 保留给后续技能与防御细分。
@@ -1156,6 +1169,8 @@ pub struct CharacterDerived {
     pub teleport_mana_penalty_percent: i32,
     /// C# `Stat.ManaPenaltyPercent`：全部技能额外蓝耗百分比（如魔法盾/魔力源泉类 Buff）。
     pub mana_penalty_percent: i32,
+    /// C# `Stat.DamageReductionPercent`：受击伤害减免百分比（MagicShield / ElementalBarrier）。
+    pub damage_reduction_percent: i32,
     pub bag_weight: i32,
     pub wear_weight: i32,
     pub hand_weight: i32,
@@ -1378,6 +1393,10 @@ pub struct RuntimeState {
     pub next_session_id: u64,
     pub next_object_id: u32,
     pub next_character_id: i32,
+    /// `Setup.ini [Permission] AllowNewAccount`：是否允许在登录界面注册新账号。
+    /// 与下面的 `allow_new_account`（Rust 演示用的“首次登录自动建号”）语义不同。
+    pub allow_registration: bool,
+    /// Rust 演示开关：首次登录不存在的账号时自动建号；原版默认关闭。
     pub allow_new_account: bool,
     pub start_map: String,
     pub start_pos: (i32, i32),
@@ -1488,6 +1507,7 @@ impl RuntimeState {
         let item_settings = rustcrystal_common::data::IniConfig::load(
             &root.join("Configs").join("Setup.ini"),
         ).unwrap_or_default();
+        let allow_registration = item_settings.bool("Permission", "AllowNewAccount", true);
         let persistence = match reporter {
             Some(reporter) => PersistWorker::spawn_with_reporter(
                 accounts_path.clone(), respawn_saves_path.clone(), reporter,
@@ -1502,6 +1522,7 @@ impl RuntimeState {
             next_session_id: 1,
             next_object_id: 1,
             next_character_id,
+            allow_registration,
             allow_new_account,
             start_map: "0".to_string(),
             start_pos: (288, 616),
@@ -1784,6 +1805,7 @@ impl RuntimeState {
             health_recovery: 0, spell_recovery: 0, poison_recovery: 0,
             holy: 0, freezing: 0, poison_attack: 0,
             teleport_mana_penalty_percent: 0, mana_penalty_percent: 0,
+            damage_reduction_percent: 0,
             bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
             cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
             max_experience: 0, exp: character.exp,
@@ -1791,6 +1813,7 @@ impl RuntimeState {
         };
         let (mut hp_pct, mut mp_pct, mut ac_pct, mut mac_pct) = (0, 0, 0, 0);
         let (mut dc_pct, mut mc_pct, mut sc_pct, mut as_pct) = (0, 0, 0, 0);
+        let mut damage_reduction_percent = 0;
 
         for item in bag_items(&character.inventory) {
             if let Some(info) = self.entities.items.get(&item.item_index) {
@@ -1895,11 +1918,13 @@ impl RuntimeState {
                     stat::ATTACK_SPEED_RATE_PERCENT => as_pct += value,
                     stat::HP_RATE_PERCENT => hp_pct += value,
                     stat::MP_RATE_PERCENT => mp_pct += value,
-                    // 其余键（掉落/经验/伤害减免/能量盾等）由调用方按状态读取，暂未接入。
+                    stat::DAMAGE_REDUCTION_PERCENT => damage_reduction_percent += value,
+                    // 其余键（掉落/经验/能量盾等）由调用方按状态读取，暂未接入。
                     _ => {}
                 }
             }
         }
+        d.damage_reduction_percent = damage_reduction_percent;
 
         // 百分比加成（C# RefreshStats 尾部）。
         d.max_hp += d.max_hp * hp_pct / 100;
@@ -2042,15 +2067,67 @@ impl RuntimeState {
         self.world.occupancy_contains(x, y)
     }
 
-    pub fn session_views(&self) -> Vec<SessionView> {
-        let mut views: Vec<SessionView> = self.sessions.values().map(|s| SessionView {
-            id: s.id,
-            ip: s.ip.clone(),
-            account: s.account.clone().unwrap_or_default(),
-            stage: s.stage.label().to_string(),
-        }).collect();
-        views.sort_by_key(|v| v.id);
+    /// 当前真正进入游戏世界的角色，供控制台「在线玩家」页显示。
+    pub fn online_player_views(&self) -> Vec<OnlinePlayerView> {
+        let mut views: Vec<OnlinePlayerView> = self
+            .sessions
+            .values()
+            .filter(|s| s.stage == Stage::Game)
+            .filter_map(|session| {
+                let account = session.account.as_ref()?;
+                let character = self.accounts.get(account)?.characters.iter()
+                    .find(|c| Some(c.index) == session.char_index)?;
+                let map = self.maps.iter()
+                    .find(|m| m.file == character.map)
+                    .map(|m| {
+                        if m.title.trim().is_empty() { m.file.clone() } else { m.title.clone() }
+                    })
+                    .unwrap_or_else(|| character.map.clone());
+                Some(OnlinePlayerView {
+                    index: character.index,
+                    name: character.name.clone(),
+                    level: character.level,
+                    class_id: character.class_id,
+                    gender: character.gender,
+                    map,
+                })
+            })
+            .collect();
+        views.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.name.cmp(&b.name)));
         views
+    }
+
+    /// 行会列表，供控制台「行会」页显示；攻城列显示该行会当前占领的城池名。
+    pub fn guild_views(&self) -> Vec<GuildView> {
+        self.guilds
+            .iter()
+            .enumerate()
+            .map(|(index, guild)| {
+                let leader = guild
+                    .members
+                    .iter()
+                    .find(|m| m.rank == 0)
+                    .or_else(|| guild.members.first())
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "-".to_string());
+                let sieges = self
+                    .conquests
+                    .iter()
+                    .filter(|c| c.owner_guild == Some(index))
+                    .map(|c| c.info.name.clone())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                GuildView {
+                    index,
+                    name: guild.name.clone(),
+                    leader,
+                    members: guild.members.len(),
+                    level: guild.level,
+                    gold: guild.gold,
+                    sieges: if sieges.is_empty() { "-".to_string() } else { sieges },
+                }
+            })
+            .collect()
     }
 
     /// 批量/复杂操作的兼容入口：把所有账号和刷怪进度都标记为脏后生成快照。
@@ -2435,9 +2512,10 @@ pub(crate) fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     attack_time_ms: 0,
                     operate_time_ms: 0,
                     enter_seq: 0,
-                    poisons: Vec::new(),
-                    hidden: false,
-                    rev_time_ms: 0,
+                      poisons: Vec::new(),
+                      hidden: false,
+                      fire_wall_cast_seq: 0,
+                      rev_time_ms: 0,
                     reincarnation_host: None,
                     reincarnation_ready: false,
                     active_reincarnation: false,

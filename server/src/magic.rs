@@ -1167,6 +1167,7 @@ pub fn spawn_spell_object(
     duration_ms: u64,
     show: bool,
     target_object_id: u32,
+    cast_instance_id: u32,
     broadcast: &mut Vec<ServerMessage>,
 ) -> u32 {
     let object_id = guard.next_spell_object_id;
@@ -1195,6 +1196,7 @@ pub fn spawn_spell_object(
         expire_time_ms: now + duration_ms,
         show,
         decoration: false,
+        cast_instance_id,
     };
     let (mx, my) = if matches!(spell, spell::POISON_CLOUD | spell::HEALING_CIRCLE) {
         (cast_x, cast_y)
@@ -2251,6 +2253,52 @@ fn attempt_cast(
                 kind: PendingMagicKind::AreaHeal { x: cx, y: cy, amount },
             });
         }
+        spell::FIRE_WALL => {
+            // C# `HumanObject.FireWall`（`HumanObject.cs:4200-4233`）：先按地图 `FIREWALLLIMIT/COUNT`
+            // 回收最旧一批自己的火墙，回收失败只提示并中止；成功后计算伤害、批次号 +1、+500ms 生成。
+            if fire_wall_limit_abort(guard, &snap, broadcast) {
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "无法回收现有火墙，请稍候。".into(), chat_type: 1,
+                }));
+            } else {
+                let damage = cast_damage_mc(guard, &info, level, &stats);
+                let (cx, cy) = locked_location(guard, &snap, target, &req);
+                let cast_id = character_mut(guard, &snap.account, snap.char_index)
+                    .map(|c| {
+                        c.fire_wall_cast_seq = c.fire_wall_cast_seq.wrapping_add(1);
+                        c.fire_wall_cast_seq
+                    })
+                    .unwrap_or(0);
+                guard.pending_magic.push(PendingMagic {
+                    due_ms: now + 500,
+                    map: snap.map.clone(),
+                    caster_session: session_id,
+                    caster_account: snap.account.clone(),
+                    caster_index: snap.char_index,
+                    caster_object_id: snap.object_id,
+                    spell: req.spell,
+                    level,
+                    kind: PendingMagicKind::FireWall { x: cx, y: cy, damage, cast_id },
+                });
+            }
+        }
+        spell::MAGIC_SHIELD => {
+            // C# `HumanObject.cs:3640`：`DelayedAction(..., +500, magic,
+            // magic.GetPower(GetAttackPower(Stats[MinMC], Stats[MaxMC]) + 15))`。
+            let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck) + 15;
+            let value = magic_power_with(guard, &info, level, base);
+            guard.pending_magic.push(PendingMagic {
+                due_ms: now + 500,
+                map: snap.map.clone(),
+                caster_session: session_id,
+                caster_account: snap.account.clone(),
+                caster_index: snap.char_index,
+                caster_object_id: snap.object_id,
+                spell: req.spell,
+                level,
+                kind: PendingMagicKind::MagicShield { value },
+            });
+        }
         spell::HELL_FIRE => {
             // C# `HellFire(magic)`（`HumanObject.cs:4192`）：+500ms、4 步；3 级额外 +1/-1 方向两条线。
             let damage = cast_damage_mc(guard, &info, level, &stats);
@@ -2982,6 +3030,9 @@ fn complete_magic(
                 );
             }
         }
+        PendingMagicKind::FireWall { .. } | PendingMagicKind::MagicShield { .. } => {
+            complete_wizard_magic(guard, pending, direct, broadcast, logs);
+        }
         PendingMagicKind::Poisoning { .. }
         | PendingMagicKind::SummonPet { .. }
         | PendingMagicKind::RecallPet { .. }
@@ -3001,6 +3052,117 @@ fn complete_magic(
             complete_taoist_magic(guard, pending, direct, broadcast, logs);
         }
     }
+}
+
+/// 法师技能延时结算（`HumanObject.CompleteMagic` / `Map.CompleteMagic` 对应分支）。
+fn complete_wizard_magic(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    match &pending.kind {
+        PendingMagicKind::FireWall { x, y, damage, cast_id } => {
+            // C# `Map.cs:1167-1245`：`LevelMagic` 在 ValidPoint 之前无条件执行；
+            // 落点与上/右/下/左四格逐格生成（同格已有火墙则跳过），每格
+            // `ExpireTime = now + (10 + value/2)*1000`、`TickSpeed = 2000`。
+            let (x, y, damage, cast_id) = (*x, *y, *damage, *cast_id);
+            grant_level_for_pending(guard, pending, direct);
+            let Some(caster) = snapshot_caster(guard, pending.caster_session) else { return };
+            let duration = ((10 + damage / 2).max(0) as u64) * 1000;
+            let mut cells = vec![(x, y)];
+            for i in 0..4u8 {
+                cells.push(point_move(x, y, (i * 2) % 8));
+            }
+            for (cx, cy) in cells {
+                if !cell_valid(guard, cx, cy) {
+                    continue;
+                }
+                let exists = guard.spell_objects.iter().any(|s| {
+                    s.map == pending.map && s.x == cx && s.y == cy
+                        && s.spell == spell::FIRE_WALL
+                });
+                if exists {
+                    continue;
+                }
+                spawn_spell_object(
+                    guard, &caster, spell::FIRE_WALL, cx, cy, cx, cy, 0, false,
+                    damage, 2000, 0, duration, true, 0, cast_id, broadcast,
+                );
+            }
+            logs.push(format!(
+                "[技能] 火墙在 ({x},{y}) 生成，伤害 {damage}，持续 {duration}ms"
+            ));
+        }
+        PendingMagicKind::MagicShield { value } => {
+            // C# `HumanObject.cs:6252-6259`：已有 MagicShield 直接返回（不训练、不重加）；
+            // 否则 `LevelMagic` 并加 Buff：时长 `Settings.Second * value`，
+            // 属性 `DamageReductionPercent = (Level + 2) * 10`（下标为 0 的等级）。
+            let value = *value;
+            let has = get_character(guard, pending.caster_session)
+                .map(|c| c.buffs.iter().any(|b| b.buff_type == buff_type::MAGIC_SHIELD))
+                .unwrap_or(false);
+            if has {
+                return;
+            }
+            let level = pending.level as i32;
+            let stats = vec![(stat::DAMAGE_REDUCTION_PERCENT, (level + 2) * 10)];
+            let caster_name = caster_display_name(guard, pending);
+            add_buff_player(
+                guard, &pending.caster_account, pending.caster_index, &caster_name,
+                pending.caster_object_id, buff_type::MAGIC_SHIELD,
+                (value as i64) * 1000, stats, Vec::new(), direct, broadcast,
+            );
+            grant_level_for_pending(guard, pending, direct);
+        }
+        _ => {}
+    }
+}
+
+/// C# `HumanObject.FireWall` + `TryReplaceOldestFireWallCast`（`HumanObject.cs:4200-4259`）：
+/// 当地图 `FIREWALLLIMIT && FireWallCount > 0` 且自己在该图的活动火墙批次数（空集按 1 计）
+/// `>= FireWallCount` 时回收 `CastInstanceId` 最小的那一批（0 视为最小，同 `int.MinValue`）。
+/// 返回 `true` 表示无法回收（C# 直接 return，调用方提示“无法回收现有火墙，请稍候。”）。
+fn fire_wall_limit_abort(
+    guard: &mut RuntimeState,
+    snap: &CasterSnapshot,
+    broadcast: &mut Vec<ServerMessage>,
+) -> bool {
+    let Some(entry) = guard.maps.iter().find(|m| m.file == snap.map) else { return false };
+    if !entry.fire_wall_limit || entry.fire_wall_count <= 0 {
+        return false;
+    }
+    let active: Vec<(u32, u32)> = guard.spell_objects.iter()
+        .filter(|so| so.map == snap.map && so.spell == spell::FIRE_WALL
+            && so.caster_session == snap.session_id)
+        .map(|so| (so.cast_instance_id, so.object_id))
+        .collect();
+    // `.Select(CastInstanceId).DefaultIfEmpty(0).Distinct().Count()`
+    let active_casts = if active.is_empty() {
+        1
+    } else {
+        let mut ids: Vec<u32> = active.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    };
+    if active_casts < entry.fire_wall_count as usize {
+        return false;
+    }
+    // `.GroupBy(CastInstanceId).OrderBy(g => g.Key == 0 ? int.MinValue : g.Key).First()`
+    let Some(oldest) = active.iter().map(|(id, _)| *id)
+        .min_by_key(|id| if *id == 0 { i64::MIN } else { *id as i64 })
+    else {
+        return true;
+    };
+    let removed: Vec<u32> = active.iter()
+        .filter(|(id, _)| *id == oldest).map(|(_, oid)| *oid).collect();
+    guard.spell_objects.retain(|so| !removed.contains(&so.object_id));
+    for object_id in removed {
+        broadcast.push(ServerMessage::ObjectRemove { object_id });
+    }
+    false
 }
 
 /// 道士技能延时结算（`HumanObject.CompleteMagic` / `Map.CompleteMagic` 对应分支）。
@@ -3291,7 +3453,7 @@ fn complete_taoist_magic(
                     }
                     spawn_spell_object(
                         guard, &caster, spell::POISON_CLOUD, cx, cy, x, y, 0, false,
-                        damage, 1000, bonus as i32, 6000, show, 0, broadcast,
+                        damage, 1000, bonus as i32, 6000, show, 0, 0, broadcast,
                     );
                     show = false;
                 }
@@ -3369,7 +3531,7 @@ fn complete_taoist_magic(
                     }
                     spawn_spell_object(
                         guard, &caster, spell::TRAP_HEXAGON, sp.0, sp.1, x, y, 0, false,
-                        0, 100, 0, value.max(0) as u64, false, center_target, broadcast,
+                        0, 100, 0, value.max(0) as u64, false, center_target, 0, broadcast,
                     );
                 }
             }
@@ -3566,7 +3728,7 @@ fn complete_taoist_magic(
                     }
                     spawn_spell_object(
                         guard, &caster, spell::HEALING_CIRCLE, cx, cy, x, y, 0, false,
-                        damage, 400, 0, 10_000 + 5_000 * level as u64, show, 0, broadcast,
+                        damage, 400, 0, 10_000 + 5_000 * level as u64, show, 0, 0, broadcast,
                     );
                     show = false;
                 }
@@ -4215,7 +4377,7 @@ fn cast_taoist_spell(
                             spawn_spell_object(
                                 guard, &caster, spell::REINCARNATION, snap.x, snap.y,
                                 snap.x, snap.y, snap.direction, false, 0, 1000, 0,
-                                cast_time, true, 0, broadcast,
+                                cast_time, true, 0, 0, broadcast,
                             );
                             let target_name = get_character(guard, tid)
                                 .map(|c| c.name.clone())
@@ -4569,6 +4731,50 @@ fn apply_magic_damage_monster(
 
 /// `target.Attacked(this, damage, DefenceType.MAC, false)` → `HumanObject.Attacked`（玩家目标）。
 #[allow(clippy::too_many_arguments)]
+/// C# `HumanObject.Attacked` / `Struck`：玩家实际受击后按 `(damage - armour) * 60ms`
+/// 缩短 MagicShield / ElementalBarrier 的剩余时长（`AddBuff(type, this, duration, null)`）。
+pub(crate) fn decay_shield_on_hit(
+    guard: &mut RuntimeState,
+    victim_session: u64,
+    damage_after_armour: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    if damage_after_armour <= 0 {
+        return;
+    }
+    let Some((account, index)) = guard.sessions.get(&victim_session)
+        .and_then(|s| s.account.clone().zip(s.char_index))
+    else {
+        return;
+    };
+    let shields: Vec<(u8, i64)> = match guard.accounts.get(&account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == index))
+    {
+        Some(c) => c.buffs.iter()
+            .filter(|b| b.buff_type == buff_type::MAGIC_SHIELD
+                || b.buff_type == buff_type::ELEMENTAL_BARRIER)
+            .map(|b| (b.buff_type, b.expire_time_ms))
+            .collect(),
+        None => return,
+    };
+    if shields.is_empty() {
+        return;
+    }
+    let caster_name = guard.accounts.get(&account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == index))
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let object_id = guard.sessions.get(&victim_session).map(|s| s.object_id).unwrap_or(0);
+    for (shield_type, remain) in shields {
+        let duration = remain.saturating_sub((damage_after_armour as i64) * 60);
+        add_buff_player(
+            guard, &account, index, &caster_name, object_id, shield_type,
+            duration, Vec::new(), Vec::new(), direct, broadcast,
+        );
+    }
+}
+
 fn apply_magic_damage_player(
     guard: &mut RuntimeState,
     pending: &PendingMagic,
@@ -4611,6 +4817,10 @@ fn apply_magic_damage_player(
     };
     let armour = (armour as f32 * victim_armour_rate) as i32;
     let damage = (damage as f32 * victim_damage_rate) as i32;
+    // C# `HumanObject.cs:7338-7342`：MagicShield/ElementalBarrier 的 DamageReductionPercent
+    // 在护甲比较与暴击之前结算。
+    let dr = victim_stats.damage_reduction_percent;
+    let damage = if dr != 0 { damage - (damage * dr) / 100 } else { damage };
     if armour >= damage {
         broadcast.push(ServerMessage::DamageIndicator { damage: 0, kind: 1, object_id: victim_oid });
         return 0;
@@ -4623,6 +4833,8 @@ fn apply_magic_damage_player(
         broadcast.push(object_effect(victim_oid, spell_effect::CRITICAL));
     }
     let dealt = final_damage - armour;
+    // C# `HumanObject.cs:7257-7266`：每次实际命中缩短魔法盾/元素屏障剩余时长。
+    decay_shield_on_hit(guard, victim_sid, dealt, direct, broadcast);
     // C# `HumanObject.Attacked`：EnergyShield 概率回血在扣血前结算。
     apply_energy_shield_heal(guard, victim_sid);
 

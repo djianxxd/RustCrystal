@@ -1,8 +1,8 @@
 # RustCrystal
 
-用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关与原生界面编辑器 GuiEdit。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
+用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关与原生界面编辑器 GuiEdit。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口，浅色界面按 C# `SMain` 对齐（顶部菜单/工具栏、日志/调试日志/聊天日志/在线玩家/行会分页、底部状态栏），并提供独立的系统级「服务端设置」窗体（打开自动读取 `Setup.ini`、关闭自动保存）；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。原有各 crate 共 280 项测试已通过（client 83、common 50、server 105、tools 13、microgateway 29）；新增 `guiedit` 24 项测试全部通过（含真实 `LoginScene` 渲染与 headless 桌面循环）。服务端端到端测试请串行运行，默认并行会因多个真实世界实例争抢 CPU 导致 PK 等时序用例长时间等待。
+> 当前状态：可运行纵切版本。workspace 共 361 项测试通过（client 101、common 55、server 137、tools 14、microgateway 30、guiedit 24，含真实 `LoginScene` 渲染与 headless 桌面循环）。服务端端到端测试请串行运行；PK 等依赖逻辑时钟与闪避掷骰的用例已固定逻辑时钟并按原版命中规则重试。
 
 ## 目录结构
 
@@ -73,8 +73,8 @@ cargo run -p rustcrystal-server -- \
   --port  7000
 ```
 
-在服务端窗口点击「加载数据」读取 `Configs/Setup.ini`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/Drops` 与 `Maps/*.map`，再点击「启动服务」。
-服务端默认允许进游戏且不校验客户端版本；首次登录不会自动建号，请在客户端登录框点 Account 注册（服务端控制台仍可手动开启“首次登录自动建号（演示）”，账号保存在 `data/accounts.txt`）。
+服务端窗体打开后会自动读取 `Configs/Setup.ini`、`Envir/GameData.db`、`Envir/MapInfo.txt`、`Envir/Drops` 与 `Maps/*.map`；配置 `[Server] AutoStartServer=True` 时会自动启动，否则点击工具栏「▶ 启动」。停服后可从「重载」菜单或「重载数据」按钮重新读取数据。点击「设置」或「配置 → 服务器」打开独立的服务端设置窗体：打开时自动读取 `Configs/Setup.ini`，点「保存」写盘不关窗，点「关闭」或标题栏关闭时自动校验并保存；「重新加载」放弃未保存修改。设置写入会保留原 INI 注释与未知键，未接入 Rust 运行时的原版参数仅做配置兼容。
+服务端默认允许进游戏且不校验客户端版本；首次登录不会自动建号，请在客户端登录框点 Account 注册（服务端控制台的「账号」菜单仍可手动开启“首次登录自动建号（演示）”，账号保存在 `data/accounts.txt`）。「权限 → 账号注册」即时控制新账号注册；聊天日志页底部的「全服公告」会向所有已进入游戏世界的角色发送原版 Announcement 聊天包。
 
 可选参数：`--accounts <路径>` 指定账号库文件。
 
@@ -164,6 +164,8 @@ cargo run -p rustcrystal-guiedit -- --selftest --scene F:\code\Mir2\Crystal\Buil
 | 28 | 微端资源网关（独立 crate `microgateway`）：用 Rust/Axum 重写 C# `MicroGateway`——`/api/file` 静态下载与 Range、预压缩 JSON gzip 协商、`.Lib` v2/v3 头/单帧/批量帧协议、路径穿越三层校验、访问码与 CORS、并发限流/人工延迟、每日访问日志、资源包索引（增量 SHA-256 缓存、分片清单、`.gz`、zip 与 sidecar）、INI 配置与 egui 桌面管理界面；CLI 参数与原版对齐，索引字段/摘要/缓存经原版可执行文件对照验证 |
 | 29 | 登录/选角/开门动画与 NPC 对话/商店重做：登录握手门控、Account/Pass/ViewKey/Close/OK 全功能（8 字段注册、改密协议、软键盘、校验框、镜像风格提示、19 帧×100ms 开门）；选角排序/最后在线/渐显/16 帧×250ms、完整创建人物（5 职业×2 性别）、删除二确认、开始游戏转圈；NPC 原版 384/385 对话框、行内按钮/命名颜色/大按钮、8 行商品（去重/包装子列表/滚轮/数量框）、出售/普通修理/特殊修理面板、买回、`Price()/RepairPrice()` 原版计价、`DataRange` 校验、真实 `GameData.db` 与 `Envir/NPCs` 集成测试 |
 | 30 | 道士技能、中毒/复生与召唤宠物（仅服务端，阶段 36）：把剩余 21 个道士技能从 `legacy_effect` 替换为真实实现（EnergyRepulsor 72、Poisoning 63、SummonSkeleton 65/SummonShinsu 78/SummonHolyDeva 80、Hiding 67/MassHiding 68/SoulShield 69/BlessedArmour 71、Purification 74、Revelation 70、PoisonCloud 83、TrapHexagon 73、Reincarnation 79、Hallucination 76、EnergyShield 84、UltimateEnhancer 77、Plague 82、Curse 81、PetEnhancer 85、HealingCircle 86）；新增真实 `PoisonList` 中毒位掩码/速率/SLOW 减速恢复与 `S.Poisoned(96)`/`S.ObjectPoisoned(97)`、`MonsterBuff` 与 `player_blocked_move`/`player_blocked_cast`/`monster_incapacitated`、`GetAmulet/GetPoison/ConsumeItem` 14 槽道具读取、真实 `Monsters` 表召唤宠物与 `RecallPet`/`NoPets` 地图限制、PoisonCloud/HealingCircle/TrapHexagon/Reincarnation 的 `SpellObject` 分支与复生全流程（108/109/147/207/208 协议、半血原地复活 `ObjectRevived`、取消/超时清理）；`attempt_cast` 修正召唤朝向格快照；新增 12 项 magic 单测与 2 项协议布局测试 |
+| 31 | 客户端 P0 断点与设置持久化：`Ctrl + H` / `Ctrl + A` 原版键位循环切换攻击/宠物模式并显示原版提示；`S.Death` 后 Die→Dead 动画结束弹 DiedTip 城镇复活确认（Yes 发 `C.TownRevive`）、死亡期间禁移动/攻击/施法；`S.RequestReincarnation` 复生确认（Yes 发 `C.AcceptReincarnation`）与 `S.CancelReincarnation` 关闭；`S.Revived` / `S.ObjectRevived` 复活动作与 `Magic2/1220` 光效；`S.ColourChanged` / `S.ObjectColourChanged` 名字颜色与 `S.ObjectHidden` 半透明隐身（服务端进游戏补发自身 `ColourChanged`、视野同步补发其他玩家 `ObjectColourChanged`）；`client/src/config.rs` 读写 `Mir2Config.ini`（`DoorAnimation`、音量、游戏与聊天过滤开关、`UIScalePercent`，保留注释/未知键/BOM/CRLF，账号密码与 `[Network]` 只读，退出与切换缩放时保存），`AccountID/Password` 非空时握手后自动登录，`[Network] UseConfig=True` 可覆盖未显式传入的 host/port |
+| 32 | 法师技能补齐与客户端施法落点：**火墙(39)** 按 C# `HumanObject.FireWall`/`Map.CompleteMagic`——伤害 `GetDamage(MC)`、批次号 `_fireWallCastSeq`、+500ms 后在落点与上/右/下/左生成 5 格 `SpellObject`（`TickSpeed=2000`、`ExpireTime=now+(10+value/2)*1000`、同格已有火墙跳过）、`FIREWALLLIMIT`+`FIREWALLCOUNT(n)` 回收最旧批次（`CastInstanceId` 最小，空集按 1 批，无法回收提示“无法回收现有火墙，请稍候。”）；**魔法盾(43)** 按 C# `HumanObject.cs:3640,6252`——+500ms 加 `MagicShield` Buff，时长 `GetPower(GetAttackPower(MinMC,MaxMC)+15)` 秒、`DamageReductionPercent=(Level+2)*10`，已有盾不重加不刷新；玩家受击伤害（玩家近战 `player_melee_damage`、法术 `apply_magic_damage_player`、怪物普攻）在护甲比较与暴击前套用 `CharacterDerived.damage_reduction_percent`，命中后按 `(damage-armour)*60ms` 缩短 `MagicShield`/`ElementalBarrier` 剩余时长；`MapInfoEntry` 新增 `fire_wall_limit/fire_wall_count` 解析。**SDL3 客户端** `cast_slot`/`cast_bar_slot` 按 C# `GameScene.UseSpell` 发送 `Location = 锁定目标格 或 鼠标所在格`、`Direction = 目标方向/鼠标方向`（修复地面技能固定发 (0,0) 落到地图左上角） |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)；对照原版 C# 服务端/客户端的已完成与未完成矩阵见 [DOC/PARITY_AUDIT.md](DOC/PARITY_AUDIT.md)。
 本轮 NPC/商店与登录选角工作交接见 [DOC/HANDOFF_NPC.md](DOC/HANDOFF_NPC.md)。
@@ -174,13 +176,16 @@ cargo run -p rustcrystal-guiedit -- --selftest --scene F:\code\Mir2\Crystal\Buil
 - 普通攻击：空格；点击怪物锁定目标后连续攻击（远距自动寻路靠近，目标死亡/离开范围自动解除），服务端 540ms 攻击冷却
 - 交互：点击 NPC 对话，点击地面物品/金币拾取
 - 面板快捷键：`B` 背包、`C` 人物、`N` 技能页、`F12`/`O` 设置、`R` 技能栏、`H` 帮助、`F` 好友、`P` 组队、`L` 婚姻、`G` 行会、`T` 师徒、`V` 大地图、`M` 邮件（原版大地图为 `B`，本客户端 `B` 已用于背包）；`Esc` 逐层关闭最上层窗口
+- 攻击/宠物模式：`Ctrl + H` 按 和平→队伍→公会→敌对公会→红名/棕名→攻击所有 循环切换（300ms 节流），`Ctrl + A` 按 攻击并移动→不攻击→不移动→不攻击也不移动→集中主人目标 循环切换（500ms 节流），原版默认键位，回包提示写入聊天栏
+- 死亡/复活：死亡后播放 Die→Dead 动画，动画结束弹出「你已经死亡，是否要在城镇复活？」确认框（Yes 发出回城复活，红名进 PK 监狱）；道士复生术就绪时弹出「你想要复活吗？」确认框（Yes 原地半血复活）；死亡期间无法移动、攻击或施法
 - 聊天命令：`@createguild` 申请创建行会；`@allowtrade` 切换是否允许他人向自己发起交易；小地图底栏邮件/大地图按钮与主菜单也可打开邮件/大地图/帮助/社交面板
 - 交易：与目标玩家相邻 1 格且互相面对，点击聊天控制条的交易按钮发起；对方在确认框同意后弹出双方交易窗口：左键选中背包物品再点自己交易栏格子放入（右键背包物品也可直接放入首个空格），右键交易栏物品取回，点击金币标签输入要放入的金币数；点确认按钮锁定（再点解锁），双方锁定后自动校验并交换物品与金币；关闭按钮或 `Esc` 取消并归还物品金币（背包满时邮件退回）；对方断线、离开范围或不再面对时自动取消
 - 大地图：左键在当前地图自动寻路（A*，逐格走并在地图显示路径点）；右键坐标传送需佩戴传送戒指（服务端校验可走格与 1 秒冷却），任意手动移动会中断自动寻路
 - 背包：`B` 键开关；背包内可使用、装备、丢弃；装备栏可卸下
-- PK（服务端已按 C# 对齐，客户端模式切换按钮/死亡界面未接入）：默认和平模式不可攻击其他玩家；可用协议 `C.ChangeAMode` 切换六模式（Peace/Group/Guild/EnemyGuild/RedBrown/All），安全区与 `NOFIGHT` 地图禁止战斗；击杀玩家 +100 PK 点（每 12 秒衰减 1 点），PK≥200 为红名并会被守卫攻击；死亡后按普通或红名规则掉落，回城复活发 `C.TownRevive`，红名会被送往 `[PKTown]` 地图 3 的 `(848,677)`
+- PK（服务端已按 C# 对齐，客户端已接入模式切换与死亡/复活交互）：默认和平模式不可攻击其他玩家；`C.ChangeAMode` 六模式（Peace/Group/Guild/EnemyGuild/RedBrown/All），客户端 `Ctrl + H` 按原版顺序循环切换（300ms 节流）、`Ctrl + A` 循环宠物模式（Both/MoveOnly/AttackOnly/None/FocusMasterTarget，500ms 节流），服务端 `S.ChangeAMode`/`S.ChangePMode` 回包写原版模式提示；安全区与 `NOFIGHT` 地图禁止战斗；击杀玩家 +100 PK 点（每 12 秒衰减 1 点），PK≥200 为红名并会被守卫攻击；死亡后按普通或红名规则掉落，回城复活发 `C.TownRevive`，红名会被送往 `[PKTown]` 地图 3 的 `(848,677)`。客户端收到 `S.Death` 后播放 Die→Dead 动画，动画结束弹出原版「你已经死亡，是否要在城镇复活？」确认框（Yes 发 `C.TownRevive`），死亡期间禁止移动/攻击/施法；`S.Revived`/`S.ObjectRevived` 恢复站立或播放 Revive 动作与 `Magic2/1220` 复活光效/音效；道士复生术到达时弹出「你想要复活吗？」确认框（Yes 发 `C.AcceptReincarnation`，`S.CancelReincarnation` 关闭）；`S.ColourChanged`/`S.ObjectColourChanged` 更新名字颜色，`S.ObjectHidden` 按原版 0.5 不透明度绘制隐身对象，服务端视野同步时补发 `S.ObjectColourChanged` 保证红名玩家进入视野即正确着色
 - 技能：数字键 `1`–`8` 施放；技能栏 `F1`–`F8`（第二栏默认 `Ctrl+F1`–`F8`，可在设置中切换为按住 `~` + `F1`–`F8`）
 - 系统设置：主界面设置按钮或 `F12` / `O`（技能模式、技能栏/特效/掉落名/角色名/HP 文本开关、音量条、窗口缩放）
+- 配置文件：启动读取当前工作目录的 `Mir2Config.ini`（与 C# `Client/Settings.cs` 同名同键）；`[Graphics] DoorAnimation`（默认 `False` 不播开门动画）、`[Sound] Volume/Music`、`[Game] SkillMode/SkillBar/Effect/DropView/NameView/HPMPView/TransparentChat/NewMove/UIScalePercent`、`[Filter] Filter*Chat` 生效；`[Game] AccountID/Password` 非空且在原版长度规则内时，握手成功后自动登录；`[Network] UseConfig=True` 时命令行未显式给的 `--host/--port` 取 `IPAddress/Port`（命令行优先）。切换窗口缩放立即保存，退出时保存可写项；注释、未知键与账号密码/Network 只读项原样保留
 - 主菜单：主界面菜单按钮（退出游戏 / 登出）
 - NPC 对话：点击 NPC 打开原版样式对话框；点击 `<文字/@KEY>` / 大按钮跳转脚本页，`@exit` 关闭。商店页点击「购买」打开商品面板，单击选中、双击或购买按钮购买（堆叠商品在数量框输入数量）；出售/修理页从背包或腰带点选物品后确认，Hold 按钮可连续确认；`@BuyBack` 页可买回刚卖出的物品（保留原耐久）
 
@@ -198,15 +203,18 @@ cargo run -p rustcrystal-guiedit -- --selftest --scene F:\code\Mir2\Crystal\Buil
 - `Maps/*.map`：地图格子数据，支持 v0/v1/v6/v7
 - 客户端资源：`Data/ChrSel.Lib`、`Data/Title.Lib`、`Data/Prguse*.Lib`、界面图库 `Data/Items.Lib`、`Data/StateItem.Lib`、`Data/MagIcon.Lib`、`Data/MagIcon2.Lib`、`Data/MMap.Lib`、`Data/UI_32bit.Lib`、`Data/Magic.Lib`、`Data/Magic2.Lib`、`Data/Magic3.Lib`、`Data/Monster/*.Lib`、`Data/NPC/*.Lib`、`Data/DNItems.Lib`（以及 `Flag/Gate/Siege/Pet/Dragon.Lib`）、纸娃娃图库 `Data/CArmour/`、`Data/CHair/`、`Data/CWeapon/`、`Data/CWeaponEffect/`、`Data/CHumEffect/`（以及 `AArmour/ARArmour/AHair/ARHair/AWeapon/ARWeapon`）、`Data/Map/WemadeMir2/`、`Sound/`、`Fonts/simhei.ttf`，全部取自 C# 客户端数据目录（`Build/ClientData`）并复制到 `dist/client`
 
+- 客户端配置：`Mir2Config.ini`（当前工作目录；与 C# `Client/Settings.cs` 同名同键，发布脚本从原版客户端目录复制模板）。见「操作说明 → 配置文件」；`AccountID/Password` 与 `[Network]` 只读不写回，注释/未知键/BOM/CRLF 原样保留
+
 ## 已知边界
 
 - 登录、选人界面、游戏内地图、NPC、怪物、尸体、地面物品/金币以及玩家自己与其他玩家的纸娃娃均使用原版 `.Lib` 帧与动画；音效已按原版 `SoundList.lst` + `.wav` 接入（脚步/挥砍/受击/拾取/死亡/施法及服务端 `PlaySound`）；施法动作与施法瞬间特效已按 C# `PlayerObject` 施法分支接入 `Magic`/`Magic2`/`Magic3`（含地图格特效、延迟与方向偏移），但施法后的常驻状态光效（魔法盾、元素屏障、护盾等重复播放特效）与投掷物飞行轨迹尚未接入；骑乘/垂钓/弓箭专属动作段尚未接入，刺客/弓手专属图库稀疏缺号时回退到普通 `CArmour`。
 - 技能脚本按 Spell 值分类的纵切实现；召唤兽无独立技能。
 - 装备专属效果依赖名称关键词与属性列，未覆盖完整 Crystal 装备特效表。
-- NPC 基础对话、商品购买/数量框、出售、普通/特殊修理和买回已按原版接通；尚未支持 `#INSERT/#INCLUDE`、Lua、任务系统、`NPCRequestInput/NPCConfirmInput`、`[MONSTER/NPC/ITEM]` 富链接悬浮提示、二手商品/珍珠商店、限购补货、合成/精炼/觉醒/仓库/寄售/任务等特殊页和全部脚本变量/复杂指令。
+- NPC 基础对话、商品购买/数量框、出售、普通/特殊修理、买回、输入页（`NPCRequestInput`/`NPCConfirmInput`）、`[MONSTER/NPC/ITEM]` 富链接悬浮提示与 `@STORAGE` 仓库已按原版接通；尚未支持 `#INSERT/#INCLUDE`、Lua、任务系统、限购补货、合成/精炼/觉醒/寄售/任务等特殊页和全部脚本变量/复杂指令。
 - 刷怪点按 C# `MapRespawn` 全量生成并逐点计时补刷；`ROUTE[...]` 巡逻路线行走（含路线点停留延时、8 方向逐格靠近）、`TICKS(n)` 全局波次补刷（`Envir/SpawnTick.txt` 玩家数倍率）与 `SAVETIME` 跨重启进度（`Configs/RespawnSaves.txt`）均已接入；进图/换图/移动按 `Globals.DataRange`（±16 格）增量同步怪物/NPC/掉落/其他玩家并移除视野外对象；怪物稀有度（`Configs/MonsterRarity.ini`）与 `SpawnMultiplier` 已生效。非实体事件包（移动/受击等）仍广播给同图全部玩家，客户端忽略未知 object_id；当前 MapInfo 数据未配置 `TICKS`/`SAVETIME` 刷怪点（功能由测试覆盖）。
 - 多地图通过「活动世界切换」保存状态，单线程事件下可用，不是按地图并行锁的架构。
-- 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内互换/合并格子的 `MoveItem/MergeItem` 服务端已实现，客户端界面未接入（需先取回再重新放入）。
-- 背包与交易栏格子操作按 C# `PlayerObject` 在服务端完成（定长 86 格、交换、合并、拆分、整理、全量刷新）；穿戴/卸下已按 C# 对齐 `EquipItem`/`RemoveItem`、`S.RefreshItem`、腕力/负重、鉴定、装备绑定、诅咒与神水解锁及 `BindMode` 保护；客户端尚未接入拖拽交互，`Storage`/`HeroInventory`/`Fishing`/`Refine` 网格与 `EquipSlotItem` 未实现。玩家存档向后兼容旧紧凑背包格式。
+- 玩家交易已覆盖面对面 1 格发起、10 格交易栏、金币、锁定交换、取消/断线与背包满邮件退回；`C.ChangeTrade` 仅由 `@allowtrade` 聊天命令驱动，尚未提供图形开关；交易栏内左键点选换位、同模板未满堆叠合并已在客户端接入（`C.MoveItem`/`C.MergeItem`），并镜像 `S.MoveItem`/`S.MergeItem` 回包。
+- 背包与交易栏格子操作按 C# `PlayerObject` 实现（定长 86 格、交换、合并、拆分、整理、全量刷新、丢弃）；穿戴/卸下已按 C# 对齐 `EquipItem`/`RemoveItem`、`S.RefreshItem`、腕力/负重、鉴定、装备绑定、诅咒与神水解锁及 `BindMode` 保护；客户端以点选格子实现移动/合并/拆分/整理/丢弃并消费 `MoveItem/MergeItem/SplitItem/SplitItem1/InventoryRefresh/UseItem` 回包，真·拖拽悬停图标、`HeroInventory`/`Fishing`/`Refine` 网格与 `EquipSlotItem` 未实现。玩家存档向后兼容旧紧凑背包格式。
 - 学习技能与物品使用前置校验在服务端按 C# 对齐（`IsHeroBook` 前置拦截、`CanUseItem` 性别/职业/需要条件与真实中文文案、技能书不查重并回 `S.UseItem`、`GIVESKILL`/`REMOVESKILL`/`CHANGECLASS`、`MagicClassRules` 与 `S.RemoveMagic`）；其他物品使用（药品/卷轴等）仍为旧纵切实现，未统一 `S.UseItem` 回包与 `CanUseItem` 全量校验；GM `@DELSKILL` 与英雄系统未实现。
-- 攻击模式、PK 与死亡复活在服务端按 C# 对齐（六分支目标判定、玩家近战伤害、PK 点/棕黄红名/12 秒衰减、安全区与 `NOFIGHT`、`DeathDrop`/`RedDeathDrop`、`TownRevive` 与红名监狱及 `DontDeathdrop`/`BreakOnDeath`/`WeddingRing` 保护）；客户端未提供切换模式按钮与死亡界面，行会敌对/宠物模式 AI、武器诅咒与祝福油数值机制、租赁/封印保护、掉落归属与组队分配均未实现。
+- 攻击模式、PK 与死亡复活在服务端按 C# 对齐（六分支目标判定、玩家近战伤害、PK 点/棕黄红名/12 秒衰减、安全区与 `NOFIGHT`、`DeathDrop`/`RedDeathDrop`、`TownRevive` 与红名监狱及 `DontDeathdrop`/`BreakOnDeath`/`WeddingRing` 保护）；客户端已接入 `Ctrl + H` 攻击模式、`Ctrl + A` 宠物模式循环切换与提示、死亡 DiedTip 城镇复活确认、复生术接受/取消确认、名字颜色与隐身半透明渲染（帮助页同步列出快捷键）；行会敌对/宠物模式 AI、武器诅咒与祝福油数值机制、租赁/封印保护、掉落归属与组队分配均未实现。
+- 客户端设置：`Mir2Config.ini` 已按 C# `Client/Settings.cs` 读写本客户端已实现的键（开门动画、音量、游戏开关、聊天过滤、窗口缩放、账号自动填充/自动登录、`[Network] UseConfig`）；`KeyboardLayoutDialog`、GraphicsDialog 完整分页（全屏/ScaleMode/文字后端/后处理）、辅助设置（自动吃药/拾取/回收）与 `AssistWinForm` 对应项未实现，配置文件里这些键保持原样不读写。

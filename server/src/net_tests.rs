@@ -286,6 +286,7 @@
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::ColourChanged { .. } | ServerMessage::ObjectColourChanged { .. }
                 | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 ServerMessage::EquipItem { .. } | ServerMessage::RemoveItem { .. } | ServerMessage::RefreshItem { .. }
@@ -507,6 +508,121 @@
     }
 
     #[test]
+    fn console_online_view_guild_view_and_global_announcement() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join(format!(
+            "rustcrystal-console-view-{}.txt", std::process::id()
+        ));
+        let _ = std::fs::remove_file(&accounts);
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), true)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_map = "0".to_string();
+            guard.start_pos = (288, 616);
+            guard.maps_dir = root.join("Maps");
+            guard.world = crate::state::GameWorld::default();
+        }
+        let maps: Vec<MapInfoEntry> = rustcrystal_common::data::parse_map_info(
+            &root.join("Envir").join("MapInfo.txt")
+        ).unwrap().into_iter().filter(|m| m.file == "0").collect();
+        let mut runtime = Runtime::new(state.clone(), logs.clone(), maps);
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let (mut peer, character_index) = login_and_enter(port, "viewuser", "视图角色", 0);
+        let (players, guilds_before) = {
+            let guard = state.lock().unwrap();
+            (guard.online_player_views(), guard.guild_views())
+        };
+        assert_eq!(players.len(), 1, "进入游戏世界后在线玩家页应出现该角色");
+        assert_eq!(players[0].index, character_index);
+        assert_eq!(players[0].name, "视图角色");
+        assert_eq!(players[0].class_id, 0);
+        assert!(guilds_before.is_empty());
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.guilds.push(crate::state::GuildRecord {
+                name: "视图行会".to_string(),
+                level: 2,
+                gold: 5000,
+                members: vec![
+                    crate::state::GuildMemberRecord {
+                        name: "视图角色".to_string(), rank: 0, ..Default::default()
+                    },
+                    crate::state::GuildMemberRecord {
+                        name: "第二名成员".to_string(), rank: 1, ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+        }
+        let guilds = state.lock().unwrap().guild_views();
+        assert_eq!(guilds.len(), 1);
+        assert_eq!(guilds[0].name, "视图行会");
+        assert_eq!(guilds[0].leader, "视图角色");
+        assert_eq!(guilds[0].members, 2);
+        assert_eq!(guilds[0].level, 2);
+        assert_eq!(guilds[0].gold, 5000);
+
+        let sent = send_announcement(&state, &logs, "全服公告测试");
+        assert_eq!(sent, 1, "公告应只发送给已进入游戏世界的会话");
+        match peer.recv_where(|m| matches!(m, ServerMessage::Chat { .. })) {
+            ServerMessage::Chat { message, chat_type } => {
+                assert_eq!(message, "全服公告测试");
+                assert_eq!(chat_type, 4, "全服公告使用原版 ChatType.Announcement(4)");
+            }
+            other => panic!("期望 Chat，收到 {other:?}"),
+        }
+        assert!(logs.lock().unwrap().iter()
+            .any(|line| line == "[聊天] [全服公告] 全服公告测试"));
+
+        drop(peer);
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
+    fn registration_permission_switch_returns_result_zero() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+            .join("Crystal").join("Build").join("Server").join("Release");
+        let accounts = PathBuf::from("target").join(format!(
+            "rustcrystal-console-register-{}.txt", std::process::id()
+        ));
+        let _ = std::fs::remove_file(&accounts);
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(RuntimeState::new(&root, accounts.clone(), false)));
+        state.lock().unwrap().allow_registration = false;
+        let mut runtime = Runtime::new(state.clone(), logs, Vec::new());
+        let addr = runtime.start("127.0.0.1", 0).unwrap();
+        let port = addr.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        let mut peer = Peer::connect(port);
+        let _nonce = match peer.recv() {
+            ServerMessage::Connected { nonce } => nonce,
+            other => panic!("期望 Connected，收到 {other:?}"),
+        };
+        peer.send(ClientMessage::NewAccount {
+            account: "blocked_register".into(),
+            password: "123456".into(),
+            birth_date: 0,
+            user_name: "Blocked".into(),
+            secret_question: String::new(),
+            secret_answer: String::new(),
+            email: String::new(),
+        });
+        assert!(matches!(peer.recv(), ServerMessage::NewAccount { result: 0 }));
+        assert!(!state.lock().unwrap().accounts.contains_key("blocked_register"),
+            "关闭账号注册后不应写入新账号");
+
+        drop(peer);
+        runtime.stop();
+        let _ = std::fs::remove_file(&accounts);
+    }
+
+    #[test]
     fn login_is_single_session_and_only_allowed_from_login_stage() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
             .join("Crystal").join("Build").join("Server").join("Release");
@@ -663,6 +779,7 @@
                 ServerMessage::ObjectMonster(_) | ServerMessage::ObjectNpc(_)
                 | ServerMessage::ObjectWalk { .. } | ServerMessage::ObjectTurn { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::ColourChanged { .. } | ServerMessage::ObjectColourChanged { .. }
                 | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => { done = true; }
                 other => panic!("期望进图包，收到 {other:?}"),
@@ -842,6 +959,7 @@
                 | ServerMessage::PauseBuff { .. } | ServerMessage::ObjectSpell { .. }
                 | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::ColourChanged { .. } | ServerMessage::ObjectColourChanged { .. }
                 | ServerMessage::UpdateIntelligentCreatureList { .. }
                 | ServerMessage::KeepAlive { .. } => {}
                 other => panic!("期望进图包，收到 {other:?}"),
@@ -1123,7 +1241,7 @@
         }
         assert!(stats_after_unequip, "装备变化应刷新 CharacterStats");
 
-        // 阶段 35：魔法盾(43，纵切回退) 走真实 Buff 系统：本人收 S.AddBuff（带 AC 加成），
+        // 魔法盾(43，C# `HumanObject.cs:6252`) 走真实 Buff 系统：本人收 S.AddBuff（带伤害减免属性），
         // 广播 S.ObjectEffect{MagicShieldUp}；到期后收 S.RemoveBuff 并广播 S.ObjectEffect{MagicShieldDown}。
         let (player_object_id, shield_buff_type) = {
             let mut guard = state.lock().unwrap();
@@ -1150,6 +1268,7 @@
         let mut shield_cast = false;
         let mut shield_buff = false;
         let mut shield_up = false;
+        let mut shield_expire = 0i64;
         for _ in 0..400 {
             match peer.recv() {
                 ServerMessage::Magic { spell: 43, cast, .. } => {
@@ -1159,14 +1278,14 @@
                 ServerMessage::AddBuff(b)
                     if b.buff_type == shield_buff_type && b.object_id == player_object_id =>
                 {
-                    assert_eq!(b.expire_time, 30_000, "魔法盾默认持续 30 秒");
+                    // C# `HumanObject.cs:3640,6257`：时长 = `GetPower(GetAttackPower(MinMC, MaxMC) + 15)` 秒；
+                    // 1 级道士 MC=0 → Round(15/4 * (1+1) + 0) = 8 秒；减伤 = (Level+2)*10% = 30%。
+                    assert_eq!(b.expire_time, 8_000, "魔法盾时长应为 GetPower(MC+15) 秒");
+                    shield_expire = b.expire_time;
                     assert_eq!(
                         b.stats,
-                        vec![
-                            (rustcrystal_common::data::stat::MIN_AC, 4),
-                            (rustcrystal_common::data::stat::MAX_AC, 4),
-                        ],
-                        "魔法盾 Buff 应带 AC +4（按 Stat 升序）",
+                        vec![(rustcrystal_common::data::stat::DAMAGE_REDUCTION_PERCENT, 30)],
+                        "魔法盾 Buff 应带 (Level+2)*10% 伤害减免",
                     );
                     shield_buff = true;
                 }
@@ -1200,10 +1319,10 @@
         assert!(shield_buff, "施放魔法盾应给本人下发 S.AddBuff");
         assert!(shield_up, "施放魔法盾应广播 S.ObjectEffect{{MagicShieldUp}}");
 
-        // 推进 31 秒模拟时间：Buff 到期后本人收 S.RemoveBuff，广播 S.ObjectEffect{MagicShieldDown}。
+        // 推进超过 Buff 剩余时长：到期后本人收 S.RemoveBuff，广播 S.ObjectEffect{MagicShieldDown}。
         {
             let mut guard = state.lock().unwrap();
-            guard.time_ms += 31_000;
+            guard.time_ms += shield_expire as u64 + 1_000;
         }
         let mut shield_removed = false;
         let mut shield_down = false;
@@ -1708,6 +1827,7 @@
                 | ServerMessage::EquippedItem { .. } | ServerMessage::PlayerUpdate { .. }
                 | ServerMessage::CharacterStats(_) | ServerMessage::KeepAlive { .. }
                 | ServerMessage::ChangeAMode { .. } | ServerMessage::ChangePMode { .. }
+                | ServerMessage::ColourChanged { .. } | ServerMessage::ObjectColourChanged { .. }
                 | ServerMessage::SwitchGroup { .. } | ServerMessage::WorldMapSetupInfo { .. }
                 | ServerMessage::GuildStatus(_) | ServerMessage::GuildNoticeChange { .. }
                 | ServerMessage::GuildMemberChange { .. } | ServerMessage::LoverUpdate { .. }
@@ -2798,6 +2918,12 @@
         // 2. 放到非安全区相邻可走格；清空乙的防御与装备，确保甲方必定命中。
         let setup = {
             let mut guard = state.lock().unwrap();
+            // Envir.Time 由 world tick 每 250ms 推进：测试起手可能早于首个 tick（time_ms==0），
+            // 会让 `now > brown_until_ms(0)` 的棕名判定落空，这里把逻辑时钟推进到非零值。
+            guard.time_ms = guard.time_ms.max(1_000);
+            // 清掉附近游荡的怪物：乙被设为 1 HP，若在步骤 1 等待期间被怪物打死，
+            // 乙收到的 Death 就不是甲方造成的（看门犬式偶发超时）。
+            guard.world.monsters.clear();
             let grid = guard.grid.clone().unwrap();
             assert!(grid.is_walkable(288, 616) && grid.is_walkable(289, 616), "测试格应可走");
             assert!(!crate::pk::in_safe_zone(&guard, "0", 288, 616), "测试格应在安全区外");
@@ -2815,11 +2941,39 @@
              guard.sessions.values().find(|s| s.account.as_deref() == Some("pk_b")).unwrap().id)
         };
         let (a_sid, b_sid) = setup;
+        // 玩家普攻带 C# ACAgility 闪避（`Random.Next(Agility + 1) > Accuracy`）：
+        // 单次 Attack 可能 Miss，循环重试直到目标 dead，避免测试随机失败。
+        let attack_until_dead = |state: &Arc<Mutex<RuntimeState>>, attacker_sid: u64,
+                                 attacker: &mut Peer, victim_account: &str,
+                                 victim_index: i32, direction: u8| {
+            for _ in 0..200 {
+                {
+                    let mut guard = state.lock().unwrap();
+                    if let Some(session) = guard.sessions.get_mut(&attacker_sid) {
+                        session.next_attack_at = None;
+                    }
+                }
+                attacker.send(ClientMessage::Attack { direction, spell: 0 });
+                for _ in 0..100 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let dead = {
+                        let guard = state.lock().unwrap();
+                        guard.accounts.get(victim_account)
+                            .and_then(|a| a.characters.iter().find(|c| c.index == victim_index))
+                            .map(|c| c.dead).unwrap_or(false)
+                    };
+                    if dead { return; }
+                }
+            }
+            panic!("多次攻击后仍未击杀目标（可能一直被敏捷闪避）");
+        };
         // 3. 首次击杀：乙收到 S.Death，甲获得棕名（C# GetNameColour 中棕名优先于 100 PK 黄名）。
-        a.send(ClientMessage::Attack { direction: 2, spell: 0 });
+        attack_until_dead(&state, a_sid, &mut a, "pk_b", b_index, 2);
         assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
                          ServerMessage::Death { x: 289, y: 616, .. }));
-        let colour = a.recv_where(|m| matches!(m, ServerMessage::ColourChanged { .. }));
+        // 进游戏时服务端会先补发自己的初始颜色（白），这里按 SADDLE_BROWN 精确匹配。
+        let colour = a.recv_where(|m| matches!(m,
+            ServerMessage::ColourChanged { name_colour } if *name_colour == crate::pk::name_colour::SADDLE_BROWN));
         assert!(matches!(colour, ServerMessage::ColourChanged { name_colour: crate::pk::name_colour::SADDLE_BROWN }),
             "C# GetNameColour 中棕名优先于 100 PK 黄名");
         {
@@ -2850,7 +3004,7 @@
             // 跳过 C# 的 BrownTime 灰名保护窗口，验证连续击杀的 PK 累计。
             cb.brown_until_ms = 0;
         }
-        a.send(ClientMessage::Attack { direction: 2, spell: 0 });
+        attack_until_dead(&state, a_sid, &mut a, "pk_b", b_index, 2);
         assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
                          ServerMessage::Death { .. }));
         let red = a.recv_where(|m| matches!(m, ServerMessage::ColourChanged { name_colour: crate::pk::name_colour::RED }));
@@ -2860,6 +3014,10 @@
             let ca = guard.accounts.get("pk_a").unwrap().characters.iter().find(|c| c.index == a_index).unwrap();
             assert_eq!(ca.pk_points, 200, "两次击杀后应为红名");
         }
+        // 乙在上一步再次被击杀，反杀前必须先回城复活（Dead 状态服务端不允许攻击）。
+        b.send(ClientMessage::TownRevive);
+        assert!(matches!(b.recv_where(|m| matches!(m, ServerMessage::Revived)),
+                         ServerMessage::Revived));
         // 6. 乙切 All 反杀红名甲（PK > 200）：验证 RedDeathDrop 背包全掉与红名 PK 监狱复活。
         b.send(ClientMessage::ChangeAMode { mode: crate::pk::attack_mode::ALL });
         assert!(matches!(
@@ -2886,13 +3044,17 @@
             for (slot, item) in items.into_iter().enumerate() {
                 ca.inventory[crate::state::BELT_SIZE + slot] = Some(item);
             }
+            // 乙在第 2 步被清空装备（初始匕首一并丢失）；1 级法师基础 DC 为 0，
+            // 必须补回一把武器，否则乙对甲永远打不出伤害。
+            let dagger = guard.make_item(222, 1);
             let cb = guard.accounts.get_mut("pk_b").unwrap()
                 .characters.iter_mut().find(|c| c.index == b_index).unwrap();
             cb.x = 289;
             cb.y = 616;
             cb.equipment = vec![None; 14];
+            cb.equipment[0] = dagger;
         }
-        b.send(ClientMessage::Attack { direction: 6, spell: 0 });
+        attack_until_dead(&state, b_sid, &mut b, "pk_a", a_index, 6);
         assert!(matches!(a.recv_where(|m| matches!(m, ServerMessage::Death { .. })),
                          ServerMessage::Death { x: 288, y: 616, .. }));
         {

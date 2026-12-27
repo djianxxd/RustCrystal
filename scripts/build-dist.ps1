@@ -56,6 +56,11 @@ Copy-Item (Join-Path $workspace "guiedit\README.md") (Join-Path $guiDir "README.
 Copy-Item (Join-Path $workspace "microgateway\MicroGateway.ini") (Join-Path $gatewayDir "MicroGateway.ini") -Force
 Copy-Item (Join-Path $workspace "microgateway\README.md") (Join-Path $gatewayDir "README.md") -Force
 Copy-Item (Join-Path $workspace "client\native\SDL3.dll") (Join-Path $clientDir "SDL3.dll") -Force
+# 客户端配置模板：与 C# `Client/Settings.cs` 同名的 Mir2Config.ini（AccountID/Password/按键与画面开关）。
+$clientIni = Join-Path $CrystalRoot "Mir2Config.ini"
+if (Test-Path $clientIni) {
+    Copy-Item $clientIni (Join-Path $clientDir "Mir2Config.ini") -Force
+}
 
 $srcData = Join-Path $CrystalRoot "Data"
 $buildDir = Split-Path -Parent (Split-Path -Parent $CrystalRoot)
