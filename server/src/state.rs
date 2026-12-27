@@ -268,6 +268,11 @@ pub enum PendingMagicKind {
     FireWall { x: i32, y: i32, damage: i32, cast_id: u32 },
     /// MagicShield：延时 500ms 给自身加魔法盾 Buff（C# `HumanObject.cs:6252`）。
     MagicShield { value: i32 },
+    /// MagicBooster：延时 500ms 给自身加魔力强化 Buff（C# `HumanObject.cs:6282-6294,4396-4401`）。
+    MagicBooster { bonus: i32 },
+    /// IceThrust：+1500ms 后在正前 3×3 区域结算近/远两档伤害并概率附 SLOW/FROZEN
+    /// （C# `HumanObject.cs:4382-4394`、`Map.cs:1561-1636`）。
+    IceThrust { x: i32, y: i32, direction: u8, near: i32, far: i32 },
     /// Blizzard：5×5 逐格生成冰系地面法术（C# `Map.cs:1696-1751`）。
     Blizzard { x: i32, y: i32, damage: i32 },
     /// MeteorStrike：5×5 逐格生成流星地面法术（C# `Map.cs:1757-1812`）。
@@ -1820,6 +1825,8 @@ impl RuntimeState {
         let (mut hp_pct, mut mp_pct, mut ac_pct, mut mac_pct) = (0, 0, 0, 0);
         let (mut dc_pct, mut mc_pct, mut sc_pct, mut as_pct) = (0, 0, 0, 0);
         let mut damage_reduction_percent = 0;
+        let mut mana_penalty_percent = 0;
+        let mut teleport_mana_penalty_percent = 0;
 
         for item in bag_items(&character.inventory) {
             if let Some(info) = self.entities.items.get(&item.item_index) {
@@ -1925,12 +1932,18 @@ impl RuntimeState {
                     stat::HP_RATE_PERCENT => hp_pct += value,
                     stat::MP_RATE_PERCENT => mp_pct += value,
                     stat::DAMAGE_REDUCTION_PERCENT => damage_reduction_percent += value,
+                    stat::MANA_PENALTY_PERCENT => mana_penalty_percent += value,
+                    stat::TELEPORT_MANA_PENALTY_PERCENT => {
+                        teleport_mana_penalty_percent += value;
+                    }
                     // 其余键（掉落/经验/能量盾等）由调用方按状态读取，暂未接入。
                     _ => {}
                 }
             }
         }
         d.damage_reduction_percent = damage_reduction_percent;
+        d.mana_penalty_percent = mana_penalty_percent;
+        d.teleport_mana_penalty_percent = teleport_mana_penalty_percent;
 
         // 百分比加成（C# RefreshStats 尾部）。
         d.max_hp += d.max_hp * hp_pct / 100;

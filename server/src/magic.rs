@@ -55,6 +55,8 @@ pub mod spell {
     pub const LIGHTNING: u8 = 40;
     pub const THUNDER_STORM: u8 = 42;
     pub const MAGIC_SHIELD: u8 = 43;
+    pub const MAGIC_BOOSTER: u8 = 51;
+    pub const ICE_THRUST: u8 = 53;
     pub const ICE_STORM: u8 = 46;
     pub const FLAME_DISRUPTOR: u8 = 47;
     pub const FLAME_FIELD: u8 = 49;
@@ -2384,6 +2386,22 @@ fn attempt_cast(
                 kind: PendingMagicKind::MagicShield { value },
             });
         }
+        spell::MAGIC_BOOSTER => {
+            // C# `HumanObject.MagicBooster`（`HumanObject.cs:4396-4401`）：
+            // `bonus = 6 + magic.Level * 6`，+500ms 由 `CompleteMagic` 加 Buff。
+            let bonus = 6 + level as i32 * 6;
+            guard.pending_magic.push(PendingMagic {
+                due_ms: now + 500,
+                map: snap.map.clone(),
+                caster_session: session_id,
+                caster_account: snap.account.clone(),
+                caster_index: snap.char_index,
+                caster_object_id: snap.object_id,
+                spell: req.spell,
+                level,
+                kind: PendingMagicKind::MagicBooster { bonus },
+            });
+        }
         spell::BLIZZARD | spell::METEOR_STRIKE => {
             // C# `HumanObject.Blizzard` / `MeteorStrike`（`HumanObject.cs:4357-4380`）：
             // `ActiveBlizzard = true`、伤害 `GetDamage(MC)`，+500ms 后在落点 5×5 逐格生成
@@ -2476,6 +2494,37 @@ fn attempt_cast(
                     dir: req.direction % 8,
                     steps: 6,
                     damage,
+                },
+            });
+        }
+        spell::ICE_THRUST => {
+            // C# `HumanObject.IceThrust`（`HumanObject.cs:4382-4394`）：
+            // 基础 `GetAttackPower(MinMC,MaxMC)`，`Random.Next(100) < 1+Luck` 时翻倍，
+            // 再 `magic.GetDamage(...)`；+1500ms 在正前 3×3 结算，远排伤害为 `(int)(damage*0.6)`。
+            let damage_base = get_attack_power(
+                guard, stats.min_mc, stats.max_mc, stats.luck,
+            );
+            let damage_base = if next_int(guard, 100) < 1 + stats.luck {
+                damage_base.saturating_mul(2)
+            } else {
+                damage_base
+            };
+            let damage = magic_damage(guard, &info, level, damage_base);
+            let dir = req.direction % 8;
+            let (cx, cy) = point_move(snap.x, snap.y, dir);
+            guard.pending_magic.push(PendingMagic {
+                due_ms: now + 1_500,
+                map: snap.map.clone(),
+                caster_session: session_id,
+                caster_account: snap.account.clone(),
+                caster_index: snap.char_index,
+                caster_object_id: snap.object_id,
+                spell: req.spell,
+                level,
+                kind: PendingMagicKind::IceThrust {
+                    x: cx, y: cy, direction: dir,
+                    near: damage,
+                    far: (damage as f64 * 0.6) as i32,
                 },
             });
         }
@@ -3143,6 +3192,8 @@ fn complete_magic(
         }
         PendingMagicKind::FireWall { .. }
         | PendingMagicKind::MagicShield { .. }
+        | PendingMagicKind::MagicBooster { .. }
+        | PendingMagicKind::IceThrust { .. }
         | PendingMagicKind::Blizzard { .. }
         | PendingMagicKind::MeteorStrike { .. } => {
             complete_wizard_magic(guard, pending, direct, broadcast, logs);
@@ -3229,6 +3280,157 @@ fn complete_wizard_magic(
                 (value as i64) * 1000, stats, Vec::new(), direct, broadcast,
             );
             grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::MagicBooster { bonus } => {
+            // C# `HumanObject.cs:6282-6294`：`MinMC = MaxMC = data[1]`、
+            // `ManaPenaltyPercent = 6 + magic.Level`，持续 60 秒、`visible=true`。
+            let level = pending.level as i32;
+            let stats = vec![
+                (stat::MIN_MC, *bonus),
+                (stat::MAX_MC, *bonus),
+                (stat::MANA_PENALTY_PERCENT, 6 + level),
+            ];
+            let caster_name = caster_display_name(guard, pending);
+            add_buff_player(
+                guard, &pending.caster_account, pending.caster_index, &caster_name,
+                pending.caster_object_id, buff_type::MAGIC_BOOSTER,
+                60_000, stats, Vec::new(), direct, broadcast,
+            );
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::IceThrust { x, y, direction, near, far } => {
+            // C# `Map.cs:1561-1636`：以 `location`（施法前一格）为基准，
+            // `loc[0/1/2] = PointMove(location, PreviousDir/Dir/NextDir, 1)`，
+            // 每列再沿 Dir 推 3 格；第 1/2 排近伤害、第 3 排远伤害。
+            // 命中的目标按等级与技能等级判定 SLOW（玩家 4 回合、怪物 5+Next(5)）
+            // 与 FROZEN（玩家 2 回合、怪物 5+Next(Freezing)），tick=1000ms。
+            let (x, y, direction, near, far) =
+                (*x, *y, *direction % 8, *near, *far);
+            let prev = (direction + 7) % 8;
+            let next = (direction + 1) % 8;
+            let starts = [
+                point_move(x, y, prev),
+                point_move(x, y, direction),
+                point_move(x, y, next),
+            ];
+            let mut train = false;
+            for start in starts {
+                // C# `Functions.PointMove(startPoint, direction, j)`：j=0 为 startPoint 本身，
+                // j=1 前进一步，j=2 前进两步（不是从 startPoint 先走一步再累加）。
+                let (s1x, s1y) = point_move(start.0, start.1, direction);
+                let (s2x, s2y) = point_move(s1x, s1y, direction);
+                let row = [(start.0, start.1), (s1x, s1y), (s2x, s2y)];
+                for j in 0..3i32 {
+                    let (hx, hy) = row[j as usize];
+                    if !cell_valid(guard, hx, hy) {
+                        continue;
+                    }
+                    let value = if j <= 1 { near } else { far };
+                    for target in cell_targets(guard, hx, hy) {
+                        if !is_attack_target(guard, pending.caster_session, target) {
+                            continue;
+                        }
+                        let dealt = apply_magic_damage_target(
+                            guard, pending, target, hx, hy, value, direct, broadcast, logs,
+                        );
+                        if dealt <= 0 {
+                            continue;
+                        }
+                        train = true;
+                        let is_player = matches!(target, MagicTargetRef::Player(_));
+                        let caster_level = get_character(guard, pending.caster_session)
+                            .map(|c| c.level as i32).unwrap_or(0);
+                        let target_level = match target {
+                            MagicTargetRef::Monster(id) => guard.world.monsters.get(&id)
+                                .map(|m| m.level as i32).unwrap_or(0),
+                            MagicTargetRef::Player(sid) => get_character(guard, sid)
+                                .map(|c| c.level as i32).unwrap_or(0),
+                        };
+                        if caster_level + if is_player { 2 } else { 10 } < target_level {
+                            continue;
+                        }
+                        // SLOW：玩家 1/100、怪物 1/20 概率，`Random.Next(bound) <= magic.Level`。
+                        if next_int(guard, if is_player { 100 } else { 20 })
+                            <= pending.level as i32
+                        {
+                            let duration = if is_player {
+                                4
+                            } else {
+                                5 + next_int(guard, 5) as i64
+                            };
+                            let slow = Poison {
+                                owner_session: Some(pending.caster_session),
+                                owner_object_id: pending.caster_object_id,
+                                ptype: poison_type::SLOW,
+                                value: 0,
+                                duration,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 1000,
+                            };
+                            match target {
+                                MagicTargetRef::Monster(id) => {
+                                    apply_poison_monster(
+                                        guard, id, slow, Some(pending.caster_session),
+                                        false, true, broadcast,
+                                    );
+                                }
+                                MagicTargetRef::Player(sid) => {
+                                    apply_poison_player(
+                                        guard, sid, slow, Some(pending.caster_session),
+                                        false, true, broadcast,
+                                    );
+                                }
+                            }
+                            reset_operate_time(guard, target);
+                        }
+                        // FROZEN：玩家 1/100、怪物 1/40 概率。
+                        if next_int(guard, if is_player { 100 } else { 40 })
+                            <= pending.level as i32
+                        {
+                            let freezing = get_character(guard, pending.caster_session)
+                                .map(|c| guard.derived_stats(c).freezing)
+                                .unwrap_or(0);
+                            let duration = if is_player {
+                                2
+                            } else {
+                                5 + next_int(guard, freezing.max(0)) as i64
+                            };
+                            let frozen = Poison {
+                                owner_session: Some(pending.caster_session),
+                                owner_object_id: pending.caster_object_id,
+                                ptype: poison_type::FROZEN,
+                                value: 0,
+                                duration,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 1000,
+                            };
+                            match target {
+                                MagicTargetRef::Monster(id) => {
+                                    apply_poison_monster(
+                                        guard, id, frozen, Some(pending.caster_session),
+                                        false, true, broadcast,
+                                    );
+                                }
+                                MagicTargetRef::Player(sid) => {
+                                    apply_poison_player(
+                                        guard, sid, frozen, Some(pending.caster_session),
+                                        false, true, broadcast,
+                                    );
+                                }
+                            }
+                            reset_operate_time(guard, target);
+                        }
+                    }
+                }
+            }
+            if train {
+                grant_level(
+                    guard, &pending.caster_account, pending.caster_index,
+                    pending.caster_object_id, pending.caster_session, pending.spell, direct,
+                );
+            }
         }
         PendingMagicKind::Blizzard { x, y, damage }
         | PendingMagicKind::MeteorStrike { x, y, damage } => {

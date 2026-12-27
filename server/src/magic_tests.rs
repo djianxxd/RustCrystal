@@ -4188,3 +4188,209 @@
             assert_eq!(guard.spell_objects.iter().filter(|s| s.show).count(), 1);
         }
     }
+
+    /// 魔力强化(51)：C# `HumanObject.MagicBooster`（`HumanObject.cs:4396-4401`）与
+    /// `CompleteMagic`（`HumanObject.cs:6282-6294`）：+500ms 加 60 秒可见 Buff，
+    /// `MinMC/MaxMC += 6 + 6*Level`、`ManaPenaltyPercent = 6 + Level`。
+    #[test]
+    fn magic_booster_adds_visible_mc_buff_and_mana_penalty_and_resets_duration() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        let before_mc;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "强化", 1, 40, 10, 20);
+            c.mp = 5_000;
+            c.magics.push(learned(51, 2));
+            before_mc = guard.derived_stats(&c);
+            rx = add_character(&mut guard, "booster", c, 1, 7);
+            guard.world.monsters.clear();
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 51, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 51, cast: true, .. })),
+            "应回 S.Magic(51, cast=true): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 5_500);
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::MagicBooster { bonus: 18 }),
+                "2 级 bonus = 6 + 2*6 = 18: {:?}", guard.pending_magic[0].kind);
+        }
+        let (direct, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::AddBuff(b) if b.buff_type == buff_type::MAGIC_BOOSTER
+                && b.expire_time == 60_000
+                && b.stats == vec![
+                    (stat::MIN_MC, 18), (stat::MAX_MC, 18),
+                    (stat::MANA_PENALTY_PERCENT, 8),
+                ])),
+            "本人应收到 S.AddBuff(MagicBooster): {direct:?}");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::AddBuff(b) if b.buff_type == buff_type::MAGIC_BOOSTER)),
+            "MagicBooster 的 BuffInfo.Visible=true，应广播 S.AddBuff: {broadcast:?}");
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("booster").unwrap().characters[0];
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::MAGIC_BOOSTER)
+                .expect("魔力强化 Buff");
+            assert_eq!(buff.expire_time_ms, 60_000);
+            assert_eq!(buff.stats, vec![
+                (stat::MIN_MC, 18), (stat::MAX_MC, 18), (stat::MANA_PENALTY_PERCENT, 8),
+            ]);
+            let after = guard.derived_stats(ch);
+            assert_eq!(after.min_mc, before_mc.min_mc + 18, "MinMC 应 +18");
+            assert_eq!(after.max_mc, before_mc.max_mc + 18, "MaxMC 应 +18");
+            assert_eq!(after.mana_penalty_percent, 8, "2 级蓝耗惩罚 = 6+2 = 8%");
+            // C# `HumanObject.MagicCost`：蓝耗 = 基础 + 等级追加，再按 ManaPenaltyPercent 追加。
+            let fireball = guard.entities.magics.get(&31).expect("真实火球技能数据");
+            let base = magic_cost(fireball, 0, 31, &before_mc);
+            let boosted = magic_cost(fireball, 0, 31, &after);
+            assert_eq!(boosted, base + (base * 8) / 100,
+                "魔力强化的 8% 蓝耗惩罚应作用于其他技能");
+        }
+
+        // 再次施放（3 级 bonus=24）：`BuffStackType.ResetDuration` 只刷新时长，
+        // 属性仍沿用第一次的 18/8（C# `MapObject.AddBuff` `ResetDuration` 分支）。
+        {
+            let mut guard = state.lock().unwrap();
+            // 按 1 秒步进模拟正常 Buff 计时，使 LastTime 推进到 9500；
+            // 否则一次性跳到 10500 会把 5 秒经过时间在刷新后的 Buff 上一次性扣除。
+            for now in [6_500, 7_500, 8_500, 9_500] {
+                let _ = pump(&mut guard, now);
+            }
+            let ch = &mut guard.accounts.get_mut("booster").unwrap().characters[0];
+            ch.magics[0].level = 3;
+            ch.buffs[0].expire_time_ms = 30_000;
+            guard.time_ms = 10_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 51, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 10_500)
+        };
+        {
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("booster").unwrap().characters[0];
+            let buff = ch.buffs.iter().find(|b| b.buff_type == buff_type::MAGIC_BOOSTER).unwrap();
+            assert_eq!(buff.expire_time_ms, 59_000,
+                "ResetDuration 刷新为 60 秒，结算时扣除施法延迟 500ms 与本次计时步长 1000ms 内的经过时间");
+            assert_eq!(buff.stats, vec![
+                (stat::MIN_MC, 18), (stat::MAX_MC, 18), (stat::MANA_PENALTY_PERCENT, 8),
+            ], "ResetDuration 不替换既有 Stats");
+        }
+    }
+
+    /// 冰刺术(53)：C# `HumanObject.IceThrust`（`HumanObject.cs:4382-4394`）与
+    /// `Map.CompleteMagic`（`Map.cs:1561-1636`）：+1500ms 后正前 3×3 区域结算，
+    /// 前两排近伤害、第三排 `(int)(damage*0.6)` 远伤害，命中后按等级/技能等级概率附 SLOW/FROZEN。
+    #[test]
+    fn ice_thrust_hits_front_3x3_near_far_and_applies_slow_or_frozen() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "冰刺", 1, 40, 10, 20);
+            c.mp = 10_000_000;
+            c.magics.push(learned(53, 3));
+            rx = add_character(&mut guard, "thrust", c, 1, 7);
+            guard.world.monsters.clear();
+            // 方向 2（右）：location=(11,20)，三列起点为 (12,19)/(12,20)/(12,21)，
+            // 各列向右延伸 3 格 → x=12,13（近）与 x=14（远）。
+            guard.world.monsters.insert(700, test_monster(700, 12, 20, 10_000_000, 0));
+            guard.world.monsters.insert(701, test_monster(701, 14, 20, 10_000_000, 0));
+            // location 本身与射程外一格都不在 3×3 内。
+            guard.world.monsters.insert(702, test_monster(702, 11, 20, 10_000_000, 0));
+            guard.world.monsters.insert(703, test_monster(703, 15, 20, 10_000_000, 0));
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 53, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 53, cast: true, .. })),
+            "应回 S.Magic(53, cast=true): {msgs:?}");
+        let (near, far);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 6_500);
+            match guard.pending_magic[0].kind {
+                PendingMagicKind::IceThrust { near: n, far: f, .. } => {
+                    near = n;
+                    far = f;
+                    assert_eq!(far, (near as f64 * 0.6) as i32,
+                        "远排伤害应为 damage * 0.6 截断");
+                }
+                ref other => panic!("应为 IceThrust: {other:?}"),
+            }
+        }
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 6_500)
+        };
+        {
+            let guard = state.lock().unwrap();
+            let hp = |id: u32| guard.world.monsters.get(&id).map(|m| m.hp).unwrap_or(0);
+            assert_eq!(hp(700), 10_000_000 - near, "第一排近伤害应命中中心列");
+            assert_eq!(hp(701), 10_000_000 - far, "第三排应按 0.6 倍远伤害结算");
+            assert_eq!(hp(702), 10_000_000, "location 前一格不应命中");
+            assert_eq!(hp(703), 10_000_000, "3×3 之外不应命中");
+        }
+
+        // 技能 3 级：怪物 SLOW 概率 4/20、FROZEN 4/40。多次施放直到两种毒都出现
+        // （高血量怪物不会死亡，每次施放间隔 2000ms 满足 1800ms 冷却）。
+        let mut saw_slow = false;
+        let mut saw_frozen = false;
+        for step in 0..120u64 {
+            let now = 7_000 + step * 2_000;
+            {
+                let mut guard = state.lock().unwrap();
+                guard.time_ms = now;
+                let ch = &mut guard.accounts.get_mut("thrust").unwrap().characters[0];
+                ch.mp = 10_000_000;
+                ch.action_time_ms = 0;
+                ch.spell_time_ms = 0;
+            }
+            cast_magic(&state, &logs, 1, CastRequest {
+                spell: 53, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+            });
+            let _ = drain(&rx);
+            let _ = {
+                let mut guard = state.lock().unwrap();
+                pump(&mut guard, now + 1_500)
+            };
+            let guard = state.lock().unwrap();
+            let poison = |id: u32, ptype: u16| guard.world.monsters.get(&id)
+                .map(|m| m.poisons.iter().any(|p| p.ptype == ptype)).unwrap_or(false);
+            saw_slow = poison(700, poison_type::SLOW) || poison(701, poison_type::SLOW);
+            saw_frozen = poison(700, poison_type::FROZEN) || poison(701, poison_type::FROZEN);
+            if saw_slow && saw_frozen {
+                break;
+            }
+        }
+        assert!(saw_slow, "冰刺术应按概率施加 SLOW");
+        assert!(saw_frozen, "冰刺术应按概率施加 FROZEN");
+    }

@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 362 项测试全部通过（client 101、common 55、server 138、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 364 项测试全部通过（client 101、common 55、server 140、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -342,3 +342,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
   - `process_spell_objects` 到期分支：两技能对象到期时把施法者 `active_blizzard` 置回 false（`SpellObject.cs:72-75`）；受击清 `active_blizzard` 接入 `apply_magic_damage_player`、`world::player_attack` 玩家近战与怪物普攻扣血路径；`net::teleport_player` 写入新地图处同步清除（`HumanObject.cs:7106`）。
 - `server/src/net_tests.rs`：`npc_checkquest_uses_real_script_and_gm_setquest` 的 `@SETQUEST` 断言加异步轮询（Chat 命令由会话线程处理，原测试发送后立刻读状态存在偶发竞态）。
 - 测试：`magic_tests.rs` 新增 `blizzard_and_meteor_strike_spawn_5x5_and_require_active_blizzard`（25 格、StartTime/ExpireTime/TickSpeed、单一 ObjectSpell、StartTime 前不结算、`active_blizzard=false` 不结算、到期移除并复位 ActiveBlizzard、流星打击 5×5 时序）。全量结果见 README 状态行。
+
+## 魔力强化(51)/冰刺术(53) 与蓝耗惩罚属性（2026-12-27）
+- `common/src/data.rs`：`stat` 新增 `MANA_PENALTY_PERCENT(127)`、`TELEPORT_MANA_PENALTY_PERCENT(128)`（C# `Shared/Data/Stat.cs:151-152`）。
+- `server/src/state.rs`：`PendingMagicKind::{MagicBooster { bonus }, IceThrust { x, y, direction, near, far }}`；`derived_stats` 的 Buff 循环把这两个 stat 累加到 `CharacterDerived.mana_penalty_percent` / `teleport_mana_penalty_percent`（此前字段存在但从未从 Buff 赋值）。
+- `server/src/magic.rs`：
+  - `attempt_cast`：`MAGIC_BOOSTER(51)` → `bonus = 6 + Level*6`，+500ms 入队；`ICE_THRUST(53)` → 基础 `GetAttackPower(MinMC,MaxMC)`，`Random.Next(100) < 1+Luck` 时翻倍，再 `magic_damage`，+1500ms 入队（远排 `(int)(damage*0.6)`）。
+  - `complete_wizard_magic`：
+    - `MagicBooster`：`LevelMagic`（无条件）并加 60 秒 Buff；stats `MinMC/MaxMC = bonus`、`ManaPenaltyPercent = 6+Level`；`MagicBooster` 的 BuffInfo 为 `ResetDuration + Visible`，重施只刷新时长、不替换首次 stats（与 C# `MapObject.AddBuff` 一致）。
+    - `IceThrust`：按 `Map.cs:1561-1636` 从 `location`（施法前一格）取 `PreviousDir/Dir/NextDir` 三列，每列沿 Dir 推 3 格；第 1/2 排近伤害、第 3 排远伤害；命中且 `Level + (玩家2/怪物10) >= target.Level` 时按 `Random.Next(玩家100/怪物20) <= Level` 附 SLOW、按 `Random.Next(玩家100/怪物40) <= Level` 附 FROZEN（玩家 4/2，怪物 `5+Random.Next(5)` / `5+Random.Next(Freezing)`，`TickSpeed=1000`），并 `reset_operate_time`；至少命中一个目标才 `LevelMagic`。
+- `server/src/magic_tests.rs`：新增 `magic_booster_adds_visible_mc_buff_and_mana_penalty_and_resets_duration`（+500ms、S.AddBuff 本人与广播、60 秒、Min/MaxMC +18、8% 蓝耗对火球生效、3 级重施仅刷新时长保留原 stats）；`ice_thrust_hits_front_3x3_near_far_and_applies_slow_or_frozen`（3×3 形状、近/远伤害、范围外不命中、多次施放最终出现 SLOW 与 FROZEN）。全量 `cargo test --workspace -- --test-threads=1` 364 项通过（client 101、common 55、server 140、tools 14、microgateway 30、guiedit 24）。
+- 未覆盖/风险：瞬移(37)/魔法盾之外的 `TeleportManaPenaltyPercent` 生产者（TemporalFlux 等）尚未接入；冰刺术玩家目标只验证毒状态，未单独测试玩家眩晕后操作锁；`MagicBooster` 重施按原版 `ResetDuration` 保留首次属性（不是 Bug）。

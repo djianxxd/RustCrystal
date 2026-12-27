@@ -2092,6 +2092,10 @@ pub mod stat {
     pub const GOLD_DROP_RATE_PERCENT: u8 = 102;
     pub const SKILL_GAIN_MULTIPLIER: u8 = 107;
     pub const DAMAGE_REDUCTION_PERCENT: u8 = 124;
+    /// C# `Stat.ManaPenaltyPercent`：全部技能额外蓝耗百分比（MagicBooster/EnergyShield 等 Buff）。
+    pub const MANA_PENALTY_PERCENT: u8 = 127;
+    /// C# `Stat.TeleportManaPenaltyPercent`：传送类技能（Teleport/Blink/StormEscape）额外蓝耗百分比。
+    pub const TELEPORT_MANA_PENALTY_PERCENT: u8 = 128;
     pub const ENERGY_SHIELD_PERCENT: u8 = 125;
     pub const ENERGY_SHIELD_HP_GAIN: u8 = 126;
 }
