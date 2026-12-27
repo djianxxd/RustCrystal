@@ -2,7 +2,7 @@
 
 用 Rust 重写经典《传奇 2》C# 服务端（Crystal）与客户端的纵切实现，并包含独立的微端资源分发网关与原生界面编辑器 GuiEdit。项目从原始数据文件读取配置与游戏数据，复刻登录选人、地图、战斗、技能、装备、掉落、NPC 脚本与地图切换等核心链路。服务端保留 egui 管理窗口，浅色界面按 C# `SMain` 对齐（顶部菜单/工具栏、日志/调试日志/聊天日志/在线玩家/行会分页、底部状态栏），并提供独立的系统级「服务端设置」窗体（打开自动读取 `Setup.ini`、关闭自动保存）；客户端已改为 SDL3，登录/选人界面、游戏内地图、NPC、怪物、尸体、地面物品与玩家纸娃娃均直接读取 C# 原版 `.Lib` 图库与动画帧。
 
-> 当前状态：可运行纵切版本。workspace 共 365 项测试通过（client 101、common 55、server 141、tools 14、microgateway 30、guiedit 24，含真实 `LoginScene` 渲染与 headless 桌面循环）。服务端端到端测试请串行运行；PK 等依赖逻辑时钟与闪避掷骰的用例已固定逻辑时钟并按原版命中规则重试。
+> 当前状态：可运行纵切版本。workspace 共 366 项测试通过（client 101、common 55、server 142、tools 14、microgateway 30、guiedit 24，含真实 `LoginScene` 渲染与 headless 桌面循环）。服务端端到端测试请串行运行；PK 等依赖逻辑时钟与闪避掷骰的用例已固定逻辑时钟并按原版命中规则重试。
 
 ## 目录结构
 
@@ -169,6 +169,7 @@ cargo run -p rustcrystal-guiedit -- --selftest --scene F:\code\Mir2\Crystal\Buil
 | 33 | 天霜冰环(50)/流星打击(52)：按 C# `HumanObject.Blizzard`/`MeteorStrike` 与 `Map.cs:1696-1812`——伤害 `GetDamage(MC)`、施法置 `ActiveBlizzard=true`、+500ms 后落点 5×5 逐格生成 `SpellObject`（`StartTime=now+800`、`ExpireTime=now+3000`、`TickSpeed=440`、`CastLocation=落点`，同格同类去重，仅首格 `Show=true` 广播 `S.ObjectSpell`）；`SpellObject.ProcessSpell` 仅在施法者 `ActiveBlizzard=true` 时结算伤害；天霜冰环对未死亡目标 1/8 概率附 SLOW 毒（`Duration=5+Random.Next(Freezing)`、`TickSpeed=2000`）；受击、传送换图、法术对象到期均清除 `ActiveBlizzard`（`HumanObject.cs:7303/7393/7106`、`SpellObject.cs:72-75`） |
 | 34 | 魔力强化(51)/冰刺术(53)：**魔力强化**按 C# `HumanObject.MagicBooster`（`HumanObject.cs:4396-4401`）与 `CompleteMagic`（`HumanObject.cs:6282-6294`）——+500ms 加 60 秒可见 Buff `MagicBooster`（`MinMC/MaxMC += 6 + 6*Level`、`ManaPenaltyPercent = 6 + Level`，`ResetDuration` 只刷新时长）；补齐 `Stat.ManaPenaltyPercent(127)` / `Stat.TeleportManaPenaltyPercent(128)` 的 Buff 派生统计映射。**冰刺术**按 `HumanObject.IceThrust`（`HumanObject.cs:4382-4394`）与 `Map.CompleteMagic`（`Map.cs:1561-1636`）——基础 `GetAttackPower(MinMC,MaxMC)` 有 `1+Luck`% 概率翻倍后 `GetDamage`，+1500ms 在正前 3×3 区域结算（前两排近伤害、第三排 `(int)(damage*0.6)` 远伤害）；命中且等级满足时按 `Random.Next(玩家100/怪物20) <= Level` 附 SLOW（玩家 4、怪物 `5+Random.Next(5)`）、按 `Random.Next(玩家100/怪物40) <= Level` 附 FROZEN（玩家 2、怪物 `5+Random.Next(Freezing)`），`TickSpeed=1000`、`OperateTime=0`；至少命中一个目标才训练熟练度 |
 | 35 | 瞬息移动(37)：按 C# `HumanObject.cs:3587-3590,6150-6163` 与 `PlayerObject.MagicTeleport`——+200ms 后在 `BindMap` 绑定坐标周围 `Width/(Level+1)`、`Height/(Level+1)` 范围随机 200 次寻可走落点；换图延后到世界 tick 结束后执行（`PendingTeleport` 队列 + `world::process_pending_teleports`），避免在活动地图 tick 中途切换 `world/current_map/grid`；成功后加 30 秒 `TemporalFlux`（`TeleportManaPenaltyPercent=30`）并 `LevelMagic`；`MapInfoEntry.no_teleport` 解析 `NOTELEPORT`，当前地图禁止传送时回本地化提示且不选点/不换图/不加 Buff |
+| 36 | 寒冰掌(41)：按 C# `HumanObject.cs:3553-3554` 复用 `Fireball(target, magic)`（目标合法且 `CanFly` 才排入，延时 `MaxDistance*50+500ms`，伤害 `GetAttackPower(MinMC,MaxMC)` + `GetDamage`）；结算 `HumanObject.cs:6016-6050`——`Attacked(MAC) > 0` 后才按等级/技能等级概率施加 SLOW/FROZEN（与冰刺术共用 `apply_frost_control`：玩家 1/100、怪物 1/20 与 1/40，玩家 4/2 回合、怪物 `5+Next(5)`/`5+Next(Freezing)`，`TickSpeed=1000`、`OperateTime=0`），随后训练；未造成伤害不加控制也不训练 |
 
 详细设计见 [DOC/ARCHITECTURE.md](DOC/ARCHITECTURE.md)、[DOC/PROTOCOL.md](DOC/PROTOCOL.md)、[DOC/GAMEPLAY.md](DOC/GAMEPLAY.md)；对照原版 C# 服务端/客户端的已完成与未完成矩阵见 [DOC/PARITY_AUDIT.md](DOC/PARITY_AUDIT.md)。
 本轮 NPC/商店与登录选角工作交接见 [DOC/HANDOFF_NPC.md](DOC/HANDOFF_NPC.md)。

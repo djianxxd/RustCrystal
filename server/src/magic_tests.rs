@@ -4512,3 +4512,122 @@
         assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
             "NoTeleport 失败不应加 TemporalFlux");
     }
+
+    /// 寒冰掌(41)：C# `HumanObject.cs:3553-3554` 走 `Fireball(target, magic)`（距离×50+500ms），
+    /// 结算 `HumanObject.cs:6016-6050`：`Attacked(MAC) > 0` 后才按等级/技能等级概率附 SLOW/FROZEN，
+    /// 随后训练；未造成伤害时不加控制也不训练。
+    #[test]
+    fn frost_crunch_uses_fireball_delay_and_applies_slow_or_frozen_only_on_damage() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "寒冰", 1, 40, 10, 20);
+            c.mp = 10_000_000;
+            c.magics.push(learned(41, 3));
+            rx = add_character(&mut guard, "frost", c, 1, 7);
+            guard.world.monsters.clear();
+            guard.world.monsters.insert(800, test_monster(800, 14, 20, 10_000_000, 0));
+            // 高 MAC 目标：Attacked(MAC) 返回 0，用来验证不会附 SLOW/FROZEN。
+            let mut armored = test_monster(801, 12, 24, 1_000, 0);
+            armored.min_mac = 1_000_000;
+            armored.max_mac = 1_000_000;
+            guard.world.monsters.insert(801, armored);
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 41, direction: 2, target_id: 800, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 41, cast: true, .. })),
+            "应回 S.Magic(41, cast=true): {msgs:?}");
+        let (damage, due) = {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            let pending = &guard.pending_magic[0];
+            assert_eq!(pending.spell, 41);
+            assert_eq!(pending.due_ms, 5_700, "距离 4 → 4*50+500=700ms");
+            match pending.kind {
+                PendingMagicKind::SingleDamage { target: MagicTargetRef::Monster(800), damage: d, .. } => {
+                    assert!(d > 0);
+                    (d, pending.due_ms)
+                }
+                ref other => panic!("应为目标 800 的 SingleDamage: {other:?}"),
+            }
+        };
+        assert_eq!(due, 5_700);
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_700)
+        };
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&800).unwrap().hp, 10_000_000 - damage,
+                "寒冰掌应按火球单体伤害结算");
+        }
+
+        // 高 MAC 目标：伤害 0 → 不应进入毒判定，也不应训练。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = 8_000;
+            let ch = &mut guard.accounts.get_mut("frost").unwrap().characters[0];
+            ch.action_time_ms = 0;
+            ch.spell_time_ms = 0;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 41, direction: 3, target_id: 801, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1, "高 MAC 目标仍应排入伤害结算");
+        }
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 8_700)
+        };
+        {
+            let guard = state.lock().unwrap();
+            let armored = guard.world.monsters.get(&801).unwrap();
+            assert_eq!(armored.hp, 1_000, "MAC 高于伤害时不应掉血");
+            assert!(armored.poisons.is_empty(), "未造成伤害不应附 SLOW/FROZEN");
+        }
+
+        // 技能 3 级：怪物 SLOW 4/20、FROZEN 4/40。重复施放直到两种控制都出现。
+        let mut saw_slow = false;
+        let mut saw_frozen = false;
+        for step in 0..120u64 {
+            let now = 12_000 + step * 2_000;
+            {
+                let mut guard = state.lock().unwrap();
+                guard.time_ms = now;
+                let ch = &mut guard.accounts.get_mut("frost").unwrap().characters[0];
+                ch.mp = 10_000_000;
+                ch.action_time_ms = 0;
+                ch.spell_time_ms = 0;
+            }
+            cast_magic(&state, &logs, 1, CastRequest {
+                spell: 41, direction: 2, target_id: 800, x: 0, y: 0, spell_target_lock: false,
+            });
+            let _ = drain(&rx);
+            let _ = {
+                let mut guard = state.lock().unwrap();
+                pump(&mut guard, now + 700)
+            };
+            let guard = state.lock().unwrap();
+            let monster = guard.world.monsters.get(&800).unwrap();
+            saw_slow = monster.poisons.iter().any(|p| p.ptype == poison_type::SLOW);
+            saw_frozen = monster.poisons.iter().any(|p| p.ptype == poison_type::FROZEN);
+            if saw_slow && saw_frozen {
+                break;
+            }
+        }
+        assert!(saw_slow, "寒冰掌命中后应按概率施加 SLOW");
+        assert!(saw_frozen, "寒冰掌命中后应按概率施加 FROZEN");
+    }

@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 365 项测试全部通过（client 101、common 55、server 141、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 366 项测试全部通过（client 101、common 55、server 142、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -363,3 +363,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - `server/src/world.rs`：`tick()` 在所有活动地图 `tick_active` 完成后调用 `process_pending_teleports`；对每项调用既有 `net::teleport_player` 完成 `MapChanged`、新图视野同步与 `ActiveBlizzard` 清理，成功后 `add_buff_player(TemporalFlux, 30s, TeleportManaPenaltyPercent=30)` 并 `grant_level`（C# `HumanObject.cs:6160-6161`）。
 - `server/src/magic_tests.rs`：新增 `teleport_uses_bind_map_queues_map_switch_adds_temporal_flux_and_respects_no_teleport`（+200ms、队列延迟、绑定范围与可走落点、成功换图/30 秒 Buff/派生蓝耗、`NOTELEPORT` 提示且不移动不加 Buff）。全量 `cargo test --workspace -- --test-threads=1` 365 项通过（client 101、common 55、server 141、tools 14、microgateway 30、guiedit 24）。
 - 未覆盖/风险：`Blink(151)`/`StormEscape(55)` 未接入同一队列；`Teleport` 的 `NoTeleport` 判定使用施法地图 `pending.map`（若 200ms 内被其他效果换图，C# 使用 `CurrentMap`，存在极窄边界差异）；`teleport_player` 的 `RequiredGroup` 等地图准入规则仍未实现。
+
+## 寒冰掌(41) 与共享冰冻控制（2026-12-27）
+- `server/src/magic.rs`：
+  - `spell::FROST_CRUNCH=41`；`DamageKind::FrostCrunch`；`attempt_cast` 把 `FrostCrunch` 与 `Fireball/GreatFireBall` 同组（C# `HumanObject.cs:3553-3554`），`build_single_damage` 中同样执行 `CanFly`、`MaxDistance*50+500ms` 延迟与 MC 伤害，非法目标仍把 `targetID` 置 0。
+  - `PendingMagicKind::SingleDamage` 结算：`applied > 0` 且 `pending.spell == FROST_CRUNCH` 时调用 `apply_frost_control`，随后 `LevelMagic`（C# `HumanObject.cs:6022-6048` 先判定毒再训练）；未造成伤害时不加控制也不训练。
+  - 新增 `apply_frost_control` 抽出冰刺术/寒冰掌共用的命中后控制：等级门槛 `Level + (玩家2/怪物10) >= target.Level`；SLOW 概率 `Random.Next(玩家100/怪物20) <= magic.Level`（玩家 4 回合、怪物 `5+Next(5)`），FROZEN 概率 `Random.Next(玩家100/怪物40) <= magic.Level`（玩家 2 回合、怪物 `5+Next(Freezing)`），`TickSpeed=1000`、`OperateTime=0`；冰刺术原有重复逻辑改为复用该函数。
+- `server/src/magic_tests.rs`：新增 `frost_crunch_uses_fireball_delay_and_applies_slow_or_frozen_only_on_damage`（火球飞行延迟 700ms、单体伤害、高 MAC 未破防不附毒、多次施放最终出现 SLOW/FROZEN）。全量 `cargo test --workspace -- --test-threads=1` 366 项通过（client 101、common 55、server 142、tools 14、microgateway 30、guiedit 24）。
+- 未覆盖/风险：寒冰掌对玩家目标的控制只复用同一 helper，测试仍以怪物目标为主；`apply_frost_control` 的毒抗/替换逻辑沿用既有 `apply_poison_*`，未单独逐字段验证。

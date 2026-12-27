@@ -48,6 +48,7 @@ pub mod spell {
     pub const SHOULDER_DASH: u8 = 5;
     pub const FIREBALL: u8 = 31;
     pub const TELEPORT: u8 = 37;
+    pub const FROST_CRUNCH: u8 = 41;
     pub const GREAT_FIREBALL: u8 = 34;
     pub const HELL_FIRE: u8 = 35;
     pub const THUNDERBOLT: u8 = 36;
@@ -2237,11 +2238,16 @@ fn attempt_cast(
     let level = magic.level;
 
     match req.spell {
-        spell::FIREBALL | spell::GREAT_FIREBALL => {
+        spell::FIREBALL | spell::GREAT_FIREBALL | spell::FROST_CRUNCH => {
             // Fireball(target, magic)：目标非法或不可飞行 → targetID = 0（cast 仍为 true）。
+            let kind = if req.spell == spell::FROST_CRUNCH {
+                DamageKind::FrostCrunch
+            } else {
+                DamageKind::Fireball
+            };
             match build_single_damage(
                 guard, &snap, &info, level, &stats, target,
-                DamageKind::Fireball,
+                kind,
             ) {
                 Some(pending) => guard.pending_magic.push(pending),
                 None => target_id = 0,
@@ -2645,6 +2651,7 @@ fn snap_magic(guard: &RuntimeState, snap: &CasterSnapshot, spell: u8) -> Option<
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DamageKind {
     Fireball,
+    FrostCrunch,
     ThunderBolt,
     FlameDisruptor,
     SoulFireBall,
@@ -2670,7 +2677,7 @@ fn build_single_damage(
         return None;
     }
     // Fireball / SoulFireball 需要 CanFly；ThunderBolt / FlameDisruptor 不检查飞行路径。
-    if matches!(kind, DamageKind::Fireball | DamageKind::SoulFireBall)
+    if matches!(kind, DamageKind::Fireball | DamageKind::FrostCrunch | DamageKind::SoulFireBall)
         && !can_fly(guard, snap.x, snap.y, tx, ty)
     {
         return None;
@@ -2699,7 +2706,7 @@ fn build_single_damage(
         _ => {}
     }
     let delay = match kind {
-        DamageKind::Fireball | DamageKind::SoulFireBall => {
+        DamageKind::Fireball | DamageKind::FrostCrunch | DamageKind::SoulFireBall => {
             max_distance(snap.x, snap.y, tx, ty) as u64 * 50 + 500
         }
         _ => 500,
@@ -2713,6 +2720,7 @@ fn build_single_damage(
         caster_object_id: snap.object_id,
         spell: match kind {
             DamageKind::Fireball => spell::FIREBALL,
+            DamageKind::FrostCrunch => spell::FROST_CRUNCH,
             DamageKind::ThunderBolt => spell::THUNDERBOLT,
             DamageKind::FlameDisruptor => spell::FLAME_DISRUPTOR,
             DamageKind::SoulFireBall => spell::SOUL_FIREBALL,
@@ -3012,6 +3020,11 @@ fn complete_magic(
                 ),
             };
             if applied > 0 {
+                // C# `HumanObject.cs:6022-6048`：寒冰掌命中 (`Attacked > 0`) 后才判定
+                // SLOW/FROZEN（等级与概率同冰刺术），随后 `LevelMagic`。
+                if pending.spell == spell::FROST_CRUNCH {
+                    apply_frost_control(guard, pending, *target, broadcast);
+                }
                 grant_level(
                     guard, &pending.caster_account, pending.caster_index,
                     pending.caster_object_id, pending.caster_session, pending.spell, direct,
@@ -3413,91 +3426,7 @@ fn complete_wizard_magic(
                             continue;
                         }
                         train = true;
-                        let is_player = matches!(target, MagicTargetRef::Player(_));
-                        let caster_level = get_character(guard, pending.caster_session)
-                            .map(|c| c.level as i32).unwrap_or(0);
-                        let target_level = match target {
-                            MagicTargetRef::Monster(id) => guard.world.monsters.get(&id)
-                                .map(|m| m.level as i32).unwrap_or(0),
-                            MagicTargetRef::Player(sid) => get_character(guard, sid)
-                                .map(|c| c.level as i32).unwrap_or(0),
-                        };
-                        if caster_level + if is_player { 2 } else { 10 } < target_level {
-                            continue;
-                        }
-                        // SLOW：玩家 1/100、怪物 1/20 概率，`Random.Next(bound) <= magic.Level`。
-                        if next_int(guard, if is_player { 100 } else { 20 })
-                            <= pending.level as i32
-                        {
-                            let duration = if is_player {
-                                4
-                            } else {
-                                5 + next_int(guard, 5) as i64
-                            };
-                            let slow = Poison {
-                                owner_session: Some(pending.caster_session),
-                                owner_object_id: pending.caster_object_id,
-                                ptype: poison_type::SLOW,
-                                value: 0,
-                                duration,
-                                time: 0,
-                                tick_time: 0,
-                                tick_speed: 1000,
-                            };
-                            match target {
-                                MagicTargetRef::Monster(id) => {
-                                    apply_poison_monster(
-                                        guard, id, slow, Some(pending.caster_session),
-                                        false, true, broadcast,
-                                    );
-                                }
-                                MagicTargetRef::Player(sid) => {
-                                    apply_poison_player(
-                                        guard, sid, slow, Some(pending.caster_session),
-                                        false, true, broadcast,
-                                    );
-                                }
-                            }
-                            reset_operate_time(guard, target);
-                        }
-                        // FROZEN：玩家 1/100、怪物 1/40 概率。
-                        if next_int(guard, if is_player { 100 } else { 40 })
-                            <= pending.level as i32
-                        {
-                            let freezing = get_character(guard, pending.caster_session)
-                                .map(|c| guard.derived_stats(c).freezing)
-                                .unwrap_or(0);
-                            let duration = if is_player {
-                                2
-                            } else {
-                                5 + next_int(guard, freezing.max(0)) as i64
-                            };
-                            let frozen = Poison {
-                                owner_session: Some(pending.caster_session),
-                                owner_object_id: pending.caster_object_id,
-                                ptype: poison_type::FROZEN,
-                                value: 0,
-                                duration,
-                                time: 0,
-                                tick_time: 0,
-                                tick_speed: 1000,
-                            };
-                            match target {
-                                MagicTargetRef::Monster(id) => {
-                                    apply_poison_monster(
-                                        guard, id, frozen, Some(pending.caster_session),
-                                        false, true, broadcast,
-                                    );
-                                }
-                                MagicTargetRef::Player(sid) => {
-                                    apply_poison_player(
-                                        guard, sid, frozen, Some(pending.caster_session),
-                                        false, true, broadcast,
-                                    );
-                                }
-                            }
-                            reset_operate_time(guard, target);
-                        }
+                        apply_frost_control(guard, pending, target, broadcast);
                     }
                 }
             }
@@ -4229,6 +4158,89 @@ fn target_level(guard: &RuntimeState, target: MagicTargetRef) -> i32 {
     match target {
         MagicTargetRef::Player(sid) => get_character(guard, sid).map(|c| c.level as i32).unwrap_or(0),
         MagicTargetRef::Monster(id) => guard.world.monsters.get(&id).map(|m| m.level as i32).unwrap_or(0),
+    }
+}
+
+/// 冰刺术(53) 与寒冰掌(41) 共用的命中后控制（C# `Map.cs:1602-1624` / `HumanObject.cs:6024-6046`）：
+/// `Level + (玩家2/怪物10) >= target.Level` 时，
+/// SLOW 概率 `Random.Next(玩家100/怪物20) <= magic.Level`（玩家 4、怪物 `5+Next(5)` 回合），
+/// FROZEN 概率 `Random.Next(玩家100/怪物40) <= magic.Level`（玩家 2、怪物 `5+Next(Freezing)` 回合），
+/// 两者 `TickSpeed=1000`，施加后 `OperateTime=0`。调用方负责确认本次伤害 >0。
+fn apply_frost_control(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    target: MagicTargetRef,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let is_player = matches!(target, MagicTargetRef::Player(_));
+    let caster_level = get_character(guard, pending.caster_session)
+        .map(|c| c.level as i32)
+        .unwrap_or(0);
+    if caster_level + if is_player { 2 } else { 10 } < target_level(guard, target) {
+        return;
+    }
+    if next_int(guard, if is_player { 100 } else { 20 }) <= pending.level as i32 {
+        let duration = if is_player {
+            4
+        } else {
+            5 + next_int(guard, 5) as i64
+        };
+        let slow = Poison {
+            owner_session: Some(pending.caster_session),
+            owner_object_id: pending.caster_object_id,
+            ptype: poison_type::SLOW,
+            value: 0,
+            duration,
+            time: 0,
+            tick_time: 0,
+            tick_speed: 1000,
+        };
+        match target {
+            MagicTargetRef::Monster(id) => {
+                apply_poison_monster(
+                    guard, id, slow, Some(pending.caster_session), false, true, broadcast,
+                );
+            }
+            MagicTargetRef::Player(sid) => {
+                apply_poison_player(
+                    guard, sid, slow, Some(pending.caster_session), false, true, broadcast,
+                );
+            }
+        }
+        reset_operate_time(guard, target);
+    }
+    if next_int(guard, if is_player { 100 } else { 40 }) <= pending.level as i32 {
+        let freezing = get_character(guard, pending.caster_session)
+            .map(|c| guard.derived_stats(c).freezing)
+            .unwrap_or(0);
+        let duration = if is_player {
+            2
+        } else {
+            5 + next_int(guard, freezing.max(0)) as i64
+        };
+        let frozen = Poison {
+            owner_session: Some(pending.caster_session),
+            owner_object_id: pending.caster_object_id,
+            ptype: poison_type::FROZEN,
+            value: 0,
+            duration,
+            time: 0,
+            tick_time: 0,
+            tick_speed: 1000,
+        };
+        match target {
+            MagicTargetRef::Monster(id) => {
+                apply_poison_monster(
+                    guard, id, frozen, Some(pending.caster_session), false, true, broadcast,
+                );
+            }
+            MagicTargetRef::Player(sid) => {
+                apply_poison_player(
+                    guard, sid, frozen, Some(pending.caster_session), false, true, broadcast,
+                );
+            }
+        }
+        reset_operate_time(guard, target);
     }
 }
 
