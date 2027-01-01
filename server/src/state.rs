@@ -369,6 +369,13 @@ pub enum PendingMagicKind {
     /// 武器技能追加一击：DoubleSlash / TwinDrakeBlade 的 +400ms 二段伤害
     /// （C# `HumanObject.cs:3203-3237`；`TwinDrakeBlade` 命中后追加麻痹判定）。
     WeaponFinalHit { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 弓手远程普攻延时弹道：+`distance*50+550`ms 后按 `ACAgility`、损耗武器结算伤害
+    /// （C# `HumanObject.RangeAttack:2880-2882` 的 `DelayedType.Damage`，
+    /// 由 `CompleteAttack:6829-6887` 结算：`FatalSword` 转 Agility、命中训练剑术、扣武器持久）。
+    RangedDamage { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 弓手远程普攻未命中的延时 Miss 飘字（C# `DelayedType.DamageIndicator` →
+    /// `CompleteDamageIndicator:6915-6922`：目标有效才广播 `DamageType.Miss`）。
+    RangedMiss { target: MagicTargetRef, x: i32, y: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。

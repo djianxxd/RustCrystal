@@ -5217,6 +5217,8 @@ fn complete_magic(
         | PendingMagicKind::ExplosiveTrap { .. }
         | PendingMagicKind::Portal { .. }
         | PendingMagicKind::CounterAttack { .. }
+        | PendingMagicKind::RangedDamage { .. }
+        | PendingMagicKind::RangedMiss { .. }
         | PendingMagicKind::WeaponFinalHit { .. } => {
             complete_warrior_magic(guard, pending, direct, broadcast, logs);
         }
@@ -7403,6 +7405,51 @@ fn complete_warrior_magic(
                 guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
             );
         }
+        PendingMagicKind::RangedDamage { target, x, y, damage } => {
+            // C# `HumanObject.CompleteAttack:6829-6887`：`FatalSword` 激活时防御按 Agility，
+            // 结算 `Attacked(this, damage, DefenceType.ACAgility, damageWeapon=true)`；
+            // 命中（dealt > 0）才训练剑术并扣武器持久，未命中只清 `FatalSword` 标记。
+            let target = *target;
+            let _ = (x, y);
+            if !pending_target_valid(guard, pending, target) {
+                return;
+            }
+            let fatal_hit = guard.player_skills.get(&pending.caster_session)
+                .map(|s| s.fatal_sword).unwrap_or(false);
+            let defence = if fatal_hit { DefenceKind::Agility } else { DefenceKind::AcAgility };
+            let dealt = hit_target(
+                guard, pending, target, *damage, defence, direct, broadcast, logs,
+            );
+            let hit = dealt > 0;
+            confirm_weapon_hit(guard, pending.caster_session, target, fatal_hit, hit, direct, broadcast);
+            if hit {
+                // C# `MapObject.Attacked` 的 `damageWeapon`：命中扣一件武器持久。
+                if let Some((message, stats)) =
+                    crate::items::damage_weapon(guard, &pending.caster_account, pending.caster_index)
+                {
+                    direct.push((pending.caster_session, message));
+                    if let Some(stats) = stats {
+                        direct.push((pending.caster_session, stats));
+                    }
+                }
+            }
+        }
+        PendingMagicKind::RangedMiss { target, x, y } => {
+            // C# `HumanObject.CompleteDamageIndicator:6915-6922`：
+            // 目标有效（可攻击/同图/存活）才广播 `DamageIndicator(DamageType.Miss)`。
+            let target = *target;
+            let _ = (x, y);
+            if pending_target_valid(guard, pending, target) {
+                let oid = match target {
+                    MagicTargetRef::Monster(id) => id,
+                    MagicTargetRef::Player(sid) => guard.sessions.get(&sid)
+                        .map(|s| s.object_id).unwrap_or(0),
+                };
+                broadcast.push(ServerMessage::DamageIndicator {
+                    damage: 0, kind: 1, object_id: oid,
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -8689,7 +8736,7 @@ pub(crate) fn ranged_target_reachable(
 
 /// 取角色当前冥想术等级（没有冥想术技能返回 0，用于元素球相关判定）。
 /// C# `HumanObject.GetRangeAttackPower(min, max, range)`（`MapObject.cs:262`）。
-fn range_attack_power(
+pub(crate) fn range_attack_power(
     guard: &mut RuntimeState,
     min: i32,
     max: i32,

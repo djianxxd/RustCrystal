@@ -1544,7 +1544,7 @@ pub fn player_attack(
 #[allow(clippy::too_many_arguments)]
 pub fn player_range_attack(
     state: &SharedState,
-    logs: &SharedLog,
+    _logs: &SharedLog,
     session_id: u64,
     direction: u8,
     _x: i32,
@@ -1556,7 +1556,6 @@ pub fn player_range_attack(
     if direction >= 8 { return; }
     let mut to_session: Vec<(u64, ServerMessage)> = Vec::new();
     let mut broadcast: Vec<ServerMessage> = Vec::new();
-    let mut kill_line = None;
 
     {
         let mut guard = state.lock_recover();
@@ -1567,7 +1566,7 @@ pub fn player_range_attack(
             if !session.next_attack_at.map(|at| now >= at).unwrap_or(true) { return; }
             (session.object_id, session.account.clone(), session.char_index)
         };
-        let (px, py, level, min_dc, max_dc, luck, crit, attack_speed_ms) = {
+        let (px, py, min_dc, max_dc, luck, attack_speed_ms) = {
             let Some(character) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
@@ -1580,17 +1579,14 @@ pub fn player_range_attack(
                 .unwrap_or(false);
             if !bow { return; }
             let d = guard.derived_stats(character);
-            (character.x, character.y, character.level, d.min_dc, d.max_dc,
-             d.luck, d.crit, d.attack_speed_ms)
+            (character.x, character.y, d.min_dc, d.max_dc,
+             d.luck, d.attack_speed_ms)
         };
 
-        let (mx, my, monster_dir, defence, monster_level, monster_rarity, armour_rate, damage_rate) = {
+        let (mx, my) = {
             let Some(monster) = guard.world.monsters.get(&target_id) else { return };
             if is_invulnerable_guard_ai(monster.ai) { return; }
-            (monster.x, monster.y, monster.direction,
-             monster.min_ac.max(0).min(30), monster.level, monster.rarity,
-             crate::magic::monster_armour_rate(&monster.poisons),
-             crate::magic::monster_damage_rate(&monster.poisons))
+            (monster.x, monster.y)
         };
         let distance = (mx - px).abs().max((my - py).abs());
         if distance > MAX_ATTACK_RANGE { return; }
@@ -1608,25 +1604,21 @@ pub fn player_range_attack(
         {
             character.direction = direction;
         }
-        // 伤害：min -= floor(min / 9 * (9 - distance))，再掷 [min, max]。
-        // C# `HumanObject.RangeAttack`（`HumanObject.cs:2850-2877`）：先判专注（Focus），
-        // 伤害经 `ApplyArcherState`（战斗模式），再按命中率掷骰（未命中只发飘字不扣血）。
+        // C# `HumanObject.RangeAttack`（`HumanObject.cs:2850-2884`）延时弹道两段式：
+        // `damage = GetRangeAttackPower(MinDC, MaxDC, distance)`（`MapObject.cs:262`：
+        //   min -= floor(min / MaxAttackRange * (MaxAttackRange - distance)) 后 `GetAttackPower`）
+        // → `ApplyArcherState`（战斗模式）→ 命中率掷骰（Focus 命中率 ×2）。
         let focus = crate::magic::range_focus_roll(&mut guard, session_id, &mut to_session);
-        let min_dc = min_dc - ((min_dc.max(0) as f32 / MAX_ATTACK_RANGE as f32)
-            * (MAX_ATTACK_RANGE - distance) as f32).floor() as i32;
-        let hit = if max_dc > min_dc && max_dc < 500 {
-            guard.rand_between(min_dc, max_dc)
-        } else { min_dc.max(1) };
-        let defence = (defence as f32 * armour_rate) as i32;
-        let mut damage = (hit + 2 + level as i32 * 2 + guard.rand_between(0, 3) - defence).max(1);
-        damage = (damage as f32 * damage_rate) as i32;
-        if crit > 0 && guard.rand() as i32 % 100 < crit { damage *= 2; }
-        let _ = luck;
-        if let (Some(acc), Some(idx)) = (account.as_deref(), char_index) {
-            damage = crate::magic::apply_archer_state(
+        // C# `GetRangeAttackPower`（`MapObject.cs:262`）：
+        // min -= floor(min / MaxAttackRange * (MaxAttackRange - distance)) 后 `GetAttackPower`。
+        let damage = crate::magic::range_attack_power(&mut guard, min_dc, max_dc, luck, distance);
+        let damage = if let (Some(acc), Some(idx)) = (account.as_deref(), char_index) {
+            crate::magic::apply_archer_state(
                 &mut guard, acc, idx, object_id, session_id, damage, &mut to_session,
-            );
-        }
+            )
+        } else {
+            damage
+        };
         // `chanceToHit = (100 + RangeAccuracyBonus - (100 / MaxAttackRange) * distance) * (focus ? 2 : 1)`
         //（`RangeAccuracyBonus` 缺省 0）。
         let mut chance_to_hit = (100 - (100 / MAX_ATTACK_RANGE) * distance)
@@ -1640,74 +1632,33 @@ pub fn player_range_attack(
             object_id, x: px, y: py, direction: dir,
             target_id, target_x: mx, target_y: my, spell: attack_spell,
         });
-        let (monster_hp, dead, monster_name, exp_gain) = {
-            let Some(monster) = guard.world.monsters.get_mut(&target_id) else { return };
-            if landed {
-                monster.hp = (monster.hp - damage).max(0);
+        // C# `delay = distance * 50 + 500 + 50`（每步 50ms）：命中排
+        // `DelayedType.Damage`（`DefenceType.ACAgility` + damageWeapon=true，
+        // 由 `CompleteAttack` 结算），未命中排 `DelayedType.DamageIndicator`（Miss 飘字）。
+        let kind = if landed {
+            crate::state::PendingMagicKind::RangedDamage {
+                target: crate::state::MagicTargetRef::Monster(target_id),
+                x: mx, y: my, damage,
             }
-            let dead = landed && monster.hp <= 0;
-            (monster.hp, dead, monster.name.clone(), if dead { monster.exp } else { 0 })
+        } else {
+            crate::state::PendingMagicKind::RangedMiss {
+                target: crate::state::MagicTargetRef::Monster(target_id),
+                x: mx, y: my,
+            }
         };
-        if landed {
-            if !dead {
-                let max_hp = guard.world.monsters.get(&target_id).map(|m| m.max_hp).unwrap_or(1);
-                broadcast.push(ServerMessage::ObjectHealth {
-                    object_id: target_id,
-                    percent: (monster_hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
-                    expire: 0,
-                });
-            }
-            broadcast.push(ServerMessage::ObjectStruck {
-                object_id: target_id, attacker_id: object_id, x: mx, y: my, direction: dir,
-            });
-            broadcast.push(ServerMessage::DamageIndicator {
-                damage, kind: 0, object_id: target_id,
-            });
-        } else {
-            // C# `DelayedAction(DamageIndicator, ..., target, DamageType.Miss)`。
-            broadcast.push(ServerMessage::DamageIndicator {
-                damage: 0, kind: 1, object_id: target_id,
-            });
-            to_session.push((session_id, ServerMessage::Chat {
-                message: format!("远程攻击未命中 {monster_name}"),
-                chat_type: 1,
-            }));
-        }
-        if dead {
-            remove_monster(&mut guard, target_id);
-            broadcast.push(ServerMessage::ObjectDied {
-                object_id: target_id, x: mx, y: my, direction: monster_dir, kind: 0,
-            });
-            broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
-            crate::items::roll_drops(&mut guard, &monster_name, mx, my, luck, monster_level,
-                monster_rarity, &mut broadcast);
-            if exp_gain > 0 {
-                if let Some(acc) = account.as_deref() {
-                    let outcome = crate::items::grant_exp(
-                        &mut guard, acc, char_index.unwrap_or(0), object_id, exp_gain,
-                    );
-                    for message in outcome.messages {
-                        to_session.push((session_id, message));
-                    }
-                    broadcast.extend(outcome.broadcast);
-                }
-            }
-            let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
-            kill_line = Some(format!("[战斗] {player_name} 远程击杀了 {monster_name}，获得 {exp_gain} 经验"));
-        } else {
-            to_session.push((session_id, ServerMessage::Chat {
-                message: format!("远程命中 {monster_name}，造成 {damage} 伤害（剩余 {monster_hp}）"),
-                chat_type: 1,
-            }));
-        }
-        if let Some(acc) = account.as_deref() {
-            if let Some((message, stats)) = crate::items::damage_weapon(&mut guard, acc, char_index.unwrap_or(0)) {
-                to_session.push((session_id, message));
-                if let Some(stats) = stats {
-                    to_session.push((session_id, stats));
-                }
-            }
-        }
+        let due_ms = guard.time_ms + distance as u64 * 50 + 550;
+        let map = guard.current_map.clone();
+        guard.pending_magic.push(crate::state::PendingMagic {
+            due_ms,
+            map,
+            caster_session: session_id,
+            caster_account: account.clone().unwrap_or_default(),
+            caster_index: char_index.unwrap_or(0),
+            caster_object_id: object_id,
+            spell: attack_spell,
+            level: 0,
+            kind,
+        });
         broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
@@ -1716,7 +1667,6 @@ pub fn player_range_attack(
             if let Some(session) = guard.sessions.get(&id) { let _ = session.tx.send(message.encode()); }
         }
     }
-    if let Some(line) = kill_line { push_log(logs, line); }
 }
 
 /// 怪物 AI 与刷怪循环：只处理有在线玩家的地图（对应 C# 无玩家地图短路），

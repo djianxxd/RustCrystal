@@ -439,3 +439,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - `common/src/data.rs`：`MonsterInfo` 新增 `cool_eye: u8` 并读取 `Monsters."反隐"` 列（C# `GameDataSqliteStore` 的 `MonsterCoolEye = "反隐"`）。
 - 测试：`magic_tests.rs` 新增 5 项（`battle_cry_uses_level_threshold_and_skips_cool_eye_monsters`、`portal_creates_spell_objects_and_pairs_teleport`、`counter_attack_strikes_back_when_player_is_hit`、`focus_and_meditation_roll_from_real_skills`、`fast_move_is_a_no_op_cast`）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **382** 项（client 102、common 56、guiedit 24、microgateway 30、server 156、tools 14）；`cargo check --workspace --tests` 无新增警告（仅既有 `Session.ip` 未读）。
 - 边界：`BattleCry` 的 `target.Target = player` 未建模；`player_range_attack` 仍为旧纵切伤害公式（未改 300ms 延时弹道）；召唤兽 `AliveTime`/同名 `Recall` 未落地；弓手箭矢 Buff（`VampireShot`/`PoisonShot`/`CrippleShot`）未接入远程普攻；客户端无武器技能开关 UI。
+
+## 远程普攻延时弹道与箭矢 Buff 核对（2027-01-01 续二）
+
+- `server/src/state.rs`：`PendingMagicKind` 新增 `RangedDamage { target, x, y, damage }`（C# `RangeAttack:2880-2882` 的 `DelayedType.Damage`，`DefenceType.ACAgility` + damageWeapon=true）与 `RangedMiss { target, x, y }`（`DelayedType.DamageIndicator` → `CompleteDamageIndicator:6915-6922`）。
+- `server/src/world.rs` `player_range_attack` 重写为 C# 延时弹道两段式：
+  - 伤害改用 `magic::range_attack_power`（即 C# `GetRangeAttackPower`：`min -= floor(min/9*(9-distance))` 后 `GetAttackPower` 幸运掷骰）→ `apply_archer_state`（战斗模式伤害系数，内部 `LevelMagic(MentalState)`）；
+  - 命中率掷骰不变（`(100 - (100/9)*distance) * (focus?2:1)`，Focus 由 `range_focus_roll` 判定）；
+  - 命中排 `due_ms = time + distance*50 + 550` 的 `RangedDamage`，未命中排同延时的 `RangedMiss`；不再即时扣血/掉落/给经验，死亡掉落与经验改由延时结算的 `apply_magic_damage_monster_with` 完成；
+  - 武器持久从"每次攻击立即扣"改为 `CompleteAttack` 命中（dealt > 0）后按 `damage_weapon` 1/7 概率扣（对齐 C# `damageWeapon=true`）。
+- `server/src/magic.rs`：
+  - `range_attack_power` 改为 `pub(crate)` 供 world 复用；
+  - `complete_warrior_magic` 新增 `RangedDamage` 分支（`CompleteAttack` 对齐：目标有效校验、`FatalSword` 激活时 `DefenceKind::Agility` 否则 `AcAgility`、`confirm_weapon_hit` 处理 FatalSword 特效/清标记与 `Fencing/SpiritSword` 训练、命中后扣武器持久）与 `RangedMiss` 分支（目标有效才广播 `DamageIndicator{0, kind:1}`）。
+- 箭矢 Buff 链路核对：阶段 40 已实现的 `VampireShot(133)`/`PoisonShot(135)`（命中后 `Next(20)>=8` 即 40% 上 `VampireShot/PoisonShot` Buff，时长 `5+5*Level` 秒）、`CrippleShot(136)`（3×3 消耗 Buff：吸血 Buff 追加 MAC 伤害 + `VampAmount` 回复、绿毒 Buff 对 3×3 施加 `Duration=(value*2)+(Level+1)*7` 绿毒）、`OneWithNature(139)`（5×5 消耗 Buff 后 1 秒过期）均与 C# `HumanObject.CompleteMagic:6605-6712` / `Map.cs:2162-2240` 一致，无代码改动；C# 远程普攻本体不消费箭矢 Buff（仅上述技能消费），故 `player_range_attack` 无需接入。
+- 测试：`magic_tests.rs` 新增 3 项——`ranged_attack_queues_two_stage_delayed_damage`（真实弓装备，排 `distance*50+550` 延时、命中前无 `ObjectStruck`）、`ranged_delayed_damage_resolves_with_ac_agility`（pump 后扣血 + `ObjectStruck`/`DamageIndicator`）、`ranged_miss_resolves_as_delayed_indicator`（Miss 飘字且不扣血）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **385** 项（client 102、common 56、guiedit 24、microgateway 30、server 159、tools 14）。
+- 边界：近战普攻本体仍为旧纵切伤害公式（未改 300ms `DelayedType.Damage` 两段式）；延时分辨率受世界 tick 250ms 粒度限制；`RangedDamage` 的 `damageWeapon` 扣持久沿用 `damage_weapon` 的 1/7 随机（与近战共用）。

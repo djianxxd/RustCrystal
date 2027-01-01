@@ -35,8 +35,8 @@
 | 客户端场景源码 | `Client/MirScenes` 46 文件 / 42,367 行 | `client/src/main.rs` + `ui.rs` + `gfx.rs` + `audio.rs` | C# `GameScene.cs` 单文件 13,509 行 |
 | 客户端对话框 | `Client/MirScenes/Dialogs` 39 文件 / 25,445 行 | 约 18 个区域有对应绘制函数 | 很多是简化面板 |
 | 协议消息类型 | `ClientPacketIds` 165 / `ServerPacketIds` 287 | `ClientMessage` 77 / `ServerMessage` 122 | Rust 含扩展包，不是 1:1 同名映射 |
-| 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 全部原版可玩法术均有显式对齐分支或显式空处理（2027-01-01）；`legacy_effect` 仅作未知技能兜底 | 无已知技能落入 `legacy_effect`；远程普攻命中率/延时弹道仍为简化公式 |
-| 自动化测试 | 原版独立测试项目 | workspace 382 项串行通过（client 102、common 56、guiedit 24、microgateway 30、server 156、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
+| 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 全部原版可玩法术均有显式对齐分支或显式空处理（2027-01-01）；`legacy_effect` 仅作未知技能兜底 | 无已知技能落入 `legacy_effect`；远程普攻已按 C# `RangeAttack` 改为延时弹道（2027-01-01 续二），近战普攻仍为旧纵切伤害公式 |
+| 自动化测试 | 原版独立测试项目 | workspace 385 项串行通过（client 102、common 56、guiedit 24、microgateway 30、server 159、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
 
 协议数量只能说明“消息覆盖面”，不能等同于功能完成度。例如 Rust 实现了 78 种入站消息，但其中 `BuyItemBack` 是空处理；反之一个复杂系统也可能只复用少数消息。
 
@@ -49,7 +49,7 @@
 | 地图、移动、传送、视野 | ◐ | 走路/跑步、格子可达性、换图、NPC 传送、大地图搜索/坐标传送、`DataRange=16`、视野增量同步、空间桶 tick 同步 | 地图门/机关 `Opendoor`、地震/天气/昼夜、地图事件脚本、全部 `MapInfo` 属性尚未生效 |
 | 刷怪、巡逻、波次、稀有度 | ✅ | `RESPAWN`、路线巡逻、`ROUTE`、`TICKS`、`SAVETIME` 跨重启、`RespawnSaves`、玩家数波次倍率、`SpawnMultiplier`、稀有度缩放 | 特殊怪物自身 AI 不在此项；部分高级刷怪限制未覆盖 |
 | 怪物 AI、宠物 AI | ◐ | 通用近战/远程、守卫、出生保护、移动/攻击冷却、巡逻、基础召唤兽随主人/攻击、部分 Buff/中毒 | 原版 212 个怪物类文件的特殊阶段、召唤、反伤、分裂、麻痹、冰冻、遁地、陷阱、攻城怪等绝大多数未移植；智能宠物系统未实现 |
-| 普攻、远程、升级、耐久 | ◐ | 近战/弓手远程、武器技能（刺杀/半月/十字半月/攻杀/双刀/双龙斩/烈火通过 `Attack.spell` 解析与 `C.SpellToggle` 开关，2027-01-01）、近战被动（`FatalSword`/`MPEater`/`Hemorrhage`/`Fencing`/`SpiritSword`）与剑术范围清扫、`RefreshSkills` 属性加成、命中/防御/暴击/吸血、装备耐久、经验与多级升级、背包/装备属性汇总 | 普攻本体仍是旧纵切伤害公式（未改为 C# 300ms 延时 `DelayedType.Damage` 与 `CompleteAttack` 两段式）；`CounterAttack` 被击反击、弓手 `Focus` 专注与命中率判定、`Meditation` 命中收集元素球已接入（2027-01-01）；完整属性表与全部装备专属效果未对齐 |
+| 普攻、远程、升级、耐久 | ◐ | 近战/弓手远程（远程已按 C# `RangeAttack` 改为延时弹道：`GetRangeAttackPower`/`ApplyArcherState`/命中率掷骰（Focus ×2）+ `distance*50+550ms` 的 `DelayedType.Damage`（`ACAgility`、damageWeapon=true）与延时 Miss 飘字，由 `CompleteAttack` 结算：`FatalSword` 转 Agility、命中训练剑术并扣武器持久，2027-01-01 续二）、武器技能（刺杀/半月/十字半月/攻杀/双刀/双龙斩/烈火通过 `Attack.spell` 解析与 `C.SpellToggle` 开关，2027-01-01）、近战被动（`FatalSword`/`MPEater`/`Hemorrhage`/`Fencing`/`SpiritSword`）与剑术范围清扫、`RefreshSkills` 属性加成、命中/防御/暴击/吸血、装备耐久、经验与多级升级、背包/装备属性汇总 | 近战普攻本体仍是旧纵切伤害公式（未改为 C# 300ms 延时 `DelayedType.Damage` 与 `CompleteAttack` 两段式）；`CounterAttack` 被击反击、弓手 `Focus` 专注与命中率判定、`Meditation` 命中收集元素球已接入（2027-01-01）；完整属性表与全部装备专属效果未对齐 |
 | 施法系统 | ◐ | 死亡/时间锁/重试队列、冷却、MP 消耗、射程、熟练度升级、`S.Magic`/`ObjectMagic`；13 个基础/群攻技能 + 火墙(39)/寒冰掌(41)/魔法盾(43)/魔力强化(51)/冰刺术(53)/天霜冰环(50)/流星打击(52)/风暴逃脱(55)/瞬息移动(37)/圣言术(44)/吸血术(45)/抗拒火环(32)/诱惑之光(33)/分身术(48)（2027-01-01）+ 约 21 个道士分支显式实现；`Teleport` 支持 `NOTELEPORT`、绑定地图随机落点与延后换图队列；寒冰掌与冰刺术共用命中后 SLOW/FROZEN；StormEscape 复用延后换图并广播 `SpellEffect(23)`；吸血术 `VampAmount` 每 500ms 最多 10 点转入生命回复；抗拒火环复用 `Repulsion` 并读取 `MonsterInfo.CanPush`；诱惑之光按 `CanTame`/`IsBoss` 驯服为宠物；分身术按 `CloneName` 生成/解散宠物分身；2027-01-01 补齐战士(1-17)/刺客(91-107)/弓手(121-141)全部施法分支与 `complete_warrior_magic` 延时结算（野蛮冲撞/移形换位/后撤/逐日剑法/陷阱/爆炸陷阱/束缚箭/召唤/元素球/战斗模式），新增 11 个服务端包（`S.SpellToggle` 及冲刺/后撤/瞬步/`RemoveDelayedExplosion`/`SetBindingShot`）与 `C.SpellToggle` 开关 | 2027-01-01 续作补齐剩余 5 项：`FastMove(54)` 按 C# `default: cast=false` 显式空处理、`Focus(121)` 接入远程普攻（触发时命中率翻倍/广播 `Spell=Focus`/`LevelMagic`）、`Meditation(126)` 命中后 `GatherElement` 收集元素球、`Portal(152)` 双传送门 `SpellObject` 配对传送（`TickSpeed=2000`、`Value` 次数递减、Despawn 联动）、`BattleCry(153)` 5×5 阈值判定（`MonsterInfo.CoolEye` 取数据库反隐列，`==100` 免疫）；战士 `CounterAttack` 被击反击（`counter_attack_cast`，怪物/玩家命中触发、延时到 `AttackTime` 结算 AC 伤害）已接入；剩余缺口：麻痹/冰冻/眩晕禁止施法未完整建模；诱惑之光 `RageTime`/`TameTime` 与宠物名 `S.ObjectName` 广播未建模；`BattleCry` 的 `target.Target = player` 未建模（Rust 怪物逐帧按最近玩家选目标）；弓手召唤兽存活时限（`AliveTime`）只计算未落到怪物状态、同名召唤兽 `Recall` 语义未实现；技能音效/特效表未全接（客户端只接 `SpellToggle` 状态与攻击技能选择，无武器技能开关 UI） |
 | Buff/中毒/SpellObject | ◐ | 59 项 `BuffInfo`、叠层/时长/安全区暂停、属性合并、`AddBuff/RemoveBuff/PauseBuff`；毒/绿毒/麻痹等基础；火墙/毒云/治疗圈等地面法术对象和 tick 框架 | 多数 Buff 仍只在少数技能中接入；常驻循环特效、完整投射物轨迹、全部状态图标/持续时间与客户端同步不足 |
 | 背包、装备、物品格操作 | ◐ | 86 格定长背包、交换/合并/拆分/整理/刷新、穿戴/卸下、条件/腕力/负重、鉴定、绑定、诅咒、婚戒、持久、修理、拾取/丢弃、交易栏格操作 | 仓库/随身仓库未实现；英雄背包、鱼竿、精炼、镶嵌、装备强化/觉醒/降级/重置/合成、租赁、限时/过期、自动回收、任务背包未实现；客户端拖拽未接入 |
@@ -210,7 +210,8 @@ RequestHeroSkills / UpdateHeroSkills
 ### P1：服务端功能缺口
 
 - [x] 剩余 `FastMove(54)`、`Focus(121)`、`Meditation(126)`、`Portal(152)`、`BattleCry(153)` 的逐技能对齐（2027-01-01：原版可玩法术已无技能落入 `legacy_effect`）。
-- [~] 普攻本体改为 C# `HumanObject.Attack` 原版流程：`CounterAttack` 被击反击、远程 `Focus` 专注与命中率判定、命中 `GatherElement` 已接入（2027-01-01）；`DelayedType.Damage` 300ms 延时结算与 `CompleteAttack` 两段式仍未改，弓手箭矢技能未走独立箭矢 Buff 链路。
+- [x] 远程普攻延时弹道：`GetRangeAttackPower` + `ApplyArcherState` + 命中率掷骰（Focus ×2）+ `distance*50+550ms` 的 `DelayedType.Damage`（`ACAgility`、damageWeapon=true）/`DamageIndicator`（Miss），由 `CompleteAttack` 结算（`FatalSword` 转 Agility、命中训练剑术并扣武器持久）（2027-01-01 续二）；弓手箭矢 Buff 链路已核对与 C# 一致（`VampireShot`/`PoisonShot` 命中 40% 上 Buff、`CrippleShot` 3×3 消耗 Buff 追加吸血/绿毒、`OneWithNature` 消耗 Buff 施加吸血/绿毒后 1 秒过期）。
+- [~] 普攻本体改为 C# `HumanObject.Attack` 原版流程：`CounterAttack` 被击反击、远程 `Focus` 专注与命中率判定、命中 `GatherElement` 已接入（2027-01-01）；近战 `DelayedType.Damage` 300ms 延时结算与 `CompleteAttack` 两段式仍未改。
 - [ ] 200+ 怪物类特殊 AI（阶段、召唤、反伤、分裂、麻痹、冰冻、陷阱、攻城怪等）。
 - [ ] 仓库、精炼、合成、觉醒、分解、镶嵌、租赁、时装/翅膀/变身。
 - [ ] NPC 脚本完整命令/条件/变量/任务接口/输入框。

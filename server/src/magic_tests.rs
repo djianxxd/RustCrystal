@@ -5804,3 +5804,120 @@
         assert!(guard.pending_magic.is_empty(), "快速移动不应排入任何延时动作");
         assert_eq!(guard.world.monsters.get(&2101).unwrap().hp, 500, "快速移动不应造成伤害");
     }
+
+    #[test]
+    fn ranged_attack_queues_two_stage_delayed_damage() {
+        // C# `HumanObject.RangeAttack:2880-2884`：命中排 `DelayedType.Damage`
+        // （delay = distance*50 + 550，`ACAgility` + damageWeapon=true），
+        // 未命中排 `DelayedType.DamageIndicator`（Miss）。
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut c = base_character(1, "弓手", 4, 30, 20, 20);
+            // 从真实物品表找一把弓（Shape / 100 == 2）装备到武器槽。
+            let bow = guard.entities.items.values()
+                .find(|i| i.shape / 100 == 2)
+                .map(|i| (i.id, i.shape))
+                .expect("物品表应包含弓类武器");
+            c.equipment = vec![Some(crate::state::CharacterItem {
+                unique_id: 1, item_index: bow.0, count: 1, current_dura: 1000, max_dura: 1000,
+                soul_bound_id: -1, identified: true, cursed: false, wedding_ring: -1,
+                buyback_expiry_date_ms: 0,
+            })];
+            rx = add_character(&mut guard, "archer", c, 1, 7);
+            guard.world.monsters.insert(2101, test_monster(2101, 20, 23, 5000, 0));
+            guard.time_ms = 10_000;
+        }
+        crate::world::player_range_attack(&state, &logs, 1, 4, 0, 0, 2101, 20, 23);
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.pending_magic.len(), 1, "远程普攻应排入一条延时弹道");
+        let pending = &guard.pending_magic[0];
+        let distance = 3;
+        assert_eq!(pending.due_ms, 10_000 + distance as u64 * 50 + 550,
+            "延时弹道应为 distance*50 + 550（C# 每 50ms/步 + 500 + 50）");
+        assert_eq!(pending.map, "0", "延时动作应挂在施法地图");
+        assert!(matches!(pending.kind,
+            crate::state::PendingMagicKind::RangedDamage { .. }
+            | crate::state::PendingMagicKind::RangedMiss { .. }),
+            "应排入 RangedDamage/RangedMiss，实际 {:?}", pending.kind);
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::ObjectRangeAttack { spell, .. }
+            if *spell == 0 || *spell == spell::FOCUS)), "应广播 ObjectRangeAttack: {msgs:?}");
+        assert!(msgs.iter().all(|m| !matches!(m, ServerMessage::ObjectStruck { .. })),
+            "命中结算前不应广播受击");
+    }
+
+    #[test]
+    fn ranged_delayed_damage_resolves_with_ac_agility() {
+        // C# `HumanObject.CompleteAttack:6829-6887`：`Attacked(damage, ACAgility, damageWeapon=true)`。
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let mut c = base_character(1, "弓手", 4, 30, 20, 20);
+        c.equipment = vec![Some(crate::state::CharacterItem {
+            unique_id: 1, item_index: 1, count: 1, current_dura: 1000, max_dura: 1000,
+            soul_bound_id: -1, identified: true, cursed: false, wedding_ring: -1,
+            buyback_expiry_date_ms: 0,
+        })];
+        let _rx = add_character(&mut guard, "archer", c, 1, 7);
+        guard.world.monsters.insert(2101, test_monster(2101, 20, 21, 5000, 0));
+        guard.time_ms = 10_000;
+        guard.pending_magic.push(crate::state::PendingMagic {
+            due_ms: 10_500,
+            map: "0".into(),
+            caster_session: 1,
+            caster_account: "archer".into(),
+            caster_index: 1,
+            caster_object_id: 7,
+            spell: 0,
+            level: 0,
+            kind: crate::state::PendingMagicKind::RangedDamage {
+                target: crate::state::MagicTargetRef::Monster(2101),
+                x: 20, y: 21, damage: 100,
+            },
+        });
+        let (direct, broadcast) = pump(&mut guard, 10_600);
+        assert!(guard.world.monsters.get(&2101).map(|m| m.hp).unwrap_or(5000) < 5000,
+            "延时弹道命中应造成伤害");
+        assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectStruck { object_id: 2101, .. })),
+            "命中应广播 ObjectStruck");
+        assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::DamageIndicator { object_id: 2101, kind: 0, .. })),
+            "命中应广播伤害飘字");
+        assert!(direct.is_empty() || direct.iter().all(|(sid, _)| *sid == 1),
+            "武器持久消息只发给施法者本人");
+        // 武器持久：C# damageWeapon=true 命中后按 1/7 概率扣持久（`damage_weapon`）。
+        // 这里不做确定性断言（随机），只验证不 panic。
+    }
+
+    #[test]
+    fn ranged_miss_resolves_as_delayed_indicator() {
+        // C# `HumanObject.CompleteDamageIndicator:6915-6922`：目标有效才广播 Miss 飘字。
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let c = base_character(1, "弓手", 4, 30, 20, 20);
+        let _rx = add_character(&mut guard, "archer", c, 1, 7);
+        guard.world.monsters.insert(2101, test_monster(2101, 20, 21, 5000, 0));
+        guard.time_ms = 10_000;
+        guard.pending_magic.push(crate::state::PendingMagic {
+            due_ms: 10_500,
+            map: "0".into(),
+            caster_session: 1,
+            caster_account: "archer".into(),
+            caster_index: 1,
+            caster_object_id: 7,
+            spell: 0,
+            level: 0,
+            kind: crate::state::PendingMagicKind::RangedMiss {
+                target: crate::state::MagicTargetRef::Monster(2101),
+                x: 20, y: 21,
+            },
+        });
+        let (_, broadcast) = pump(&mut guard, 10_600);
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::DamageIndicator { object_id: 2101, kind: 1, damage: 0 })),
+            "未命中应延时广播 Miss 飘字");
+        assert_eq!(guard.world.monsters.get(&2101).unwrap().hp, 5000,
+            "未命中不应造成伤害");
+    }
