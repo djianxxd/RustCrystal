@@ -891,38 +891,8 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             deliver(state, session_id, to_session);
             return;
         }
-        // C# `PlayerObject.cs:6645..6654`：神秘水（ItemType.Potion.Shape == 2）解锁一次诅咒装备卸下。
-        if info.kind == 13 && info.shape == 2 {
-            let already = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
-            if already {
-                to_session.push(ServerMessage::Chat {
-                    message: guard.text("CanAlreadyUnequipCursedItem"),
-                    chat_type: 3,
-                });
-                to_session.push(fail());
-                drop(guard);
-                deliver(state, session_id, to_session);
-                return;
-            }
-            to_session.push(ServerMessage::Chat {
-                message: guard.text("CanNowUnequipCursedItem"),
-                chat_type: 3,
-            });
-            if let Some(s) = guard.sessions.get_mut(&session_id) {
-                s.unlock_curse = true;
-            }
-            if let Some(character) = account.as_ref()
-                .and_then(|name| guard.accounts.get_mut(name))
-                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-            {
-                bag_consume_one(&mut character.inventory, pos);
-            }
-            to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            guard.save_session(session_id);
-            drop(guard);
-            deliver(state, session_id, to_session);
-            return;
-        }
+        // C# `switch (item.Info.Type)`（`PlayerObject.cs:6626-7213`）按 ItemType 分发；
+        // 未提前 `return` 的分支统一走尾部：扣 1 件 + `S.DeleteItem` + `UseItem{Success=true}`。
         let (max_hp, max_mp) = {
             let Some(c) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
@@ -931,30 +901,330 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
             let derived = guard.derived_stats(c);
             (derived.max_hp, derived.max_mp)
         };
-        let Some(character) = account.as_ref()
-            .and_then(|name| guard.accounts.get_mut(name))
-            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
-        else { return };
-        let is_hp = info.name.contains("金创药") || info.hp > 0;
-        let is_mp = info.name.contains("魔法药") || info.mp > 0;
-        if is_hp || is_mp {
-            let heal = if is_hp { info.hp.max(1) } else { 0 };
-            let mana = if is_mp { info.mp.max(1) } else { 0 };
-            character.hp = (character.hp + heal).min(max_hp);
-            character.mp = (character.mp + mana).min(max_mp);
-            // 消耗一个（堆叠则数量 -1，否则清空槽位）。
-            bag_consume_one(&mut character.inventory, pos);
+        let mut success = false;
+        let mut buff_broadcast: Vec<ServerMessage> = Vec::new();
+        let mut buff_direct: Vec<(u64, ServerMessage)> = Vec::new();
+        match info.kind {
+            13 => match info.shape { // `ItemType.Potion`
+                0 => {
+                    // C# PlayerObject.cs:6634-6639：普通药入 `PotHealthAmount`/`PotManaAmount`
+                    // 缓冲，由 `ProcessRegen` 按 PotDelay(200ms) 平滑消耗，不立即回血。
+                    let hp_gain = info.hp.clamp(0, u16::MAX as i32) as u16;
+                    let mp_gain = info.mp.clamp(0, u16::MAX as i32) as u16;
+                    if let Some(s) = guard.sessions.get_mut(&session_id) {
+                        s.pot_health_amount = s.pot_health_amount.saturating_add(hp_gain);
+                        s.pot_mana_amount = s.pot_mana_amount.saturating_add(mp_gain);
+                    }
+                    success = true;
+                }
+                1 => {
+                    // C# PlayerObject.cs:6641：太阳水 `ChangeHP/ChangeMP` 立即恢复。
+                    if let Some(character) = account.as_ref()
+                        .and_then(|name| guard.accounts.get_mut(name))
+                        .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                    {
+                        character.hp = (character.hp + info.hp.max(0)).min(max_hp);
+                        character.mp = (character.mp + info.mp.max(0)).min(max_mp);
+                        let (hp, mp) = (character.hp, character.mp);
+                        to_session.push(ServerMessage::HealthChanged { hp, mp });
+                    }
+                    success = true;
+                }
+                2 => {
+                    // C# PlayerObject.cs:6643-6654：神秘水解锁一次诅咒装备卸下。
+                    let already = guard.sessions.get(&session_id).map(|s| s.unlock_curse).unwrap_or(false);
+                    if already {
+                        to_session.push(ServerMessage::Chat {
+                            message: guard.text("CanAlreadyUnequipCursedItem"),
+                            chat_type: 3, // ChatType.Hint
+                        });
+                        to_session.push(fail());
+                        guard.save_session(session_id);
+                        drop(guard);
+                        deliver(state, session_id, to_session);
+                        return;
+                    }
+                    to_session.push(ServerMessage::Chat {
+                        message: guard.text("CanNowUnequipCursedItem"),
+                        chat_type: 3,
+                    });
+                    if let Some(s) = guard.sessions.get_mut(&session_id) {
+                        s.unlock_curse = true;
+                    }
+                    success = true;
+                }
+                3 => {
+                    // C# PlayerObject.cs:6656-6693：混合 Buff 药——按物品属性加对应 Buff，
+                    // 时长 `Durability` 分钟。（Rust 未建模物品附加属性，取模板 Stats。）
+                    let duration_ms = info.durability as i64 * 60_000;
+                    let buff_groups: [(u8, u8, i32, u8); 9] = [
+                        (rustcrystal_common::data::buff_type::IMPACT, rustcrystal_common::data::stat::MAX_DC, info.max_dc, rustcrystal_common::data::stat::MIN_DC),
+                        (rustcrystal_common::data::buff_type::MAGIC, rustcrystal_common::data::stat::MAX_MC, info.max_mc, rustcrystal_common::data::stat::MIN_MC),
+                        (rustcrystal_common::data::buff_type::TAOIST, rustcrystal_common::data::stat::MAX_SC, info.max_sc, rustcrystal_common::data::stat::MIN_SC),
+                        (rustcrystal_common::data::buff_type::STORM, rustcrystal_common::data::stat::ATTACK_SPEED, info.attack_speed, 0),
+                        (rustcrystal_common::data::buff_type::HEALTH_AID, rustcrystal_common::data::stat::HP, info.hp, 0),
+                        (rustcrystal_common::data::buff_type::MANA_AID, rustcrystal_common::data::stat::MP, info.mp, 0),
+                        (rustcrystal_common::data::buff_type::DEFENCE, rustcrystal_common::data::stat::MAX_AC, info.max_ac, rustcrystal_common::data::stat::MIN_AC),
+                        (rustcrystal_common::data::buff_type::MAGIC_DEFENCE, rustcrystal_common::data::stat::MAX_MAC, info.max_mac, rustcrystal_common::data::stat::MIN_MAC),
+                        (rustcrystal_common::data::buff_type::BAG_WEIGHT, rustcrystal_common::data::stat::BAG_WEIGHT, info.bag_weight, 0),
+                    ];
+                    let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+                    let caster_name = character.name.clone();
+                    for (kind, key_a, value_a, key_b) in buff_groups {
+                        if value_a <= 0 { continue; }
+                        let mut stats = vec![(key_a, value_a)];
+                        if key_b != 0 {
+                            let value_b = match key_b {
+                                rustcrystal_common::data::stat::MIN_DC => info.min_dc,
+                                rustcrystal_common::data::stat::MIN_MC => info.min_mc,
+                                rustcrystal_common::data::stat::MIN_SC => info.min_sc,
+                                rustcrystal_common::data::stat::MIN_AC => info.min_ac,
+                                rustcrystal_common::data::stat::MIN_MAC => info.min_mac,
+                                _ => 0,
+                            };
+                            if value_b != 0 { stats.push((key_b, value_b)); }
+                        }
+                        crate::magic::add_buff_player(
+                            &mut guard, account.as_deref().unwrap_or(""), index.unwrap_or(0),
+                            &caster_name, object_id, kind, duration_ms, stats, vec![],
+                            &mut buff_direct, &mut buff_broadcast);
+                    }
+                    success = true;
+                }
+                4 => {
+                    // C# PlayerObject.cs:6695-6700：经验卷 Buff——`ExpRatePercent = Luck`。
+                    let duration_ms = info.durability as i64 * 60_000;
+                    let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+                    crate::magic::add_buff_player(
+                        &mut guard, account.as_deref().unwrap_or(""), index.unwrap_or(0),
+                        &character.name, object_id, rustcrystal_common::data::buff_type::EXP, duration_ms,
+                        vec![(rustcrystal_common::data::stat::EXP_RATE_PERCENT, info.luck)], vec![],
+                        &mut buff_direct, &mut buff_broadcast);
+                    success = true;
+                }
+                5 => {
+                    // C# PlayerObject.cs:6702-6707：掉落卷 Buff——`ItemDropRatePercent = Luck`。
+                    let duration_ms = info.durability as i64 * 60_000;
+                    let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+                    crate::magic::add_buff_player(
+                        &mut guard, account.as_deref().unwrap_or(""), index.unwrap_or(0),
+                        &character.name, object_id, rustcrystal_common::data::buff_type::DROP, duration_ms,
+                        vec![(rustcrystal_common::data::stat::ITEM_DROP_RATE_PERCENT, info.luck)], vec![],
+                        &mut buff_direct, &mut buff_broadcast);
+                    success = true;
+                }
+                _ => {
+                    // C# 其余 Potion Shape 无内置语义（走脚本，未接入）。
+                    to_session.push(ServerMessage::Chat {
+                        message: format!("{} 暂不可使用", info.name), chat_type: 1,
+                    });
+                }
+            },
+            17 => match info.shape { // `ItemType.Scroll`
+                0 | 1 | 2 => {
+                    // C# PlayerObject.cs:6697-6729：传送类卷轴——DE 随机逃生（C# 本分叉
+                    // `TeleportEscape:5230-5243` 实际取绑定点 ±100、20 次尝试）、
+                    // TT 回城（绑定点）、RT 随机传送（全图随机可走格，`TeleportRandom`）。
+                    let (bind_map, bx, by) = (character.bind_map.clone(), character.bind_x, character.bind_y);
+                    let (cur_map, cx, cy) = (character.map.clone(), character.x, character.y);
+                    let _ = (cx, cy);
+                    let dest: Option<(String, i32, i32)> = match info.shape {
+                        0 => match guard.grid_for_map(&bind_map) {
+                            Some(grid) => {
+                                let mut found = None;
+                                for _ in 0..20 {
+                                    let x = bx + (guard.rand() % 200) as i32 - 100;
+                                    let y = by + (guard.rand() % 200) as i32 - 100;
+                                    if grid.is_walkable(x, y) {
+                                        found = Some((bind_map.clone(), x, y));
+                                        break;
+                                    }
+                                }
+                                found
+                            }
+                            None => None,
+                        },
+                        1 => match guard.grid_for_map(&bind_map) {
+                            Some(grid) if grid.is_walkable(bx, by) => Some((bind_map.clone(), bx, by)),
+                            _ => None,
+                        },
+                        _ => match guard.grid_for_map(&cur_map) {
+                            Some(grid) => {
+                                let mut found = None;
+                                for _ in 0..200 {
+                                    let x = (guard.rand() % grid.width.max(1) as u32) as i32;
+                                    let y = (guard.rand() % grid.height.max(1) as u32) as i32;
+                                    if grid.is_walkable(x, y) {
+                                        found = Some((cur_map.clone(), x, y));
+                                        break;
+                                    }
+                                }
+                                found
+                            }
+                            None => None,
+                        },
+                    };
+                    let Some((map, x, y)) = dest else {
+                        // C# `if (!Teleport...) { Enqueue(p); return; }`：找不到落点不消耗。
+                        to_session.push(fail());
+                        guard.save_session(session_id);
+                        drop(guard);
+                        deliver(state, session_id, to_session);
+                        return;
+                    };
+                    let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+                    guard.pending_teleports.push(crate::state::PendingTeleport {
+                        session_id,
+                        account: account.clone().unwrap_or_default(),
+                        char_index: index.unwrap_or(0),
+                        object_id, spell: 0, map, x, y,
+                    });
+                    success = true;
+                }
+                4 | 5 => {
+                    // C# PlayerObject.cs:6731-6770：修理油 / 战神油——修复武器并发 `S.ItemRepaired`。
+                    let Some(character) = account.as_ref()
+                        .and_then(|name| guard.accounts.get_mut(name))
+                        .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                    else { return };
+                    let weapon = match character.equipment[0].as_mut() {
+                        Some(w) if w.max_dura != w.current_dura => w,
+                        // C#：无武器 / 持久已满 → `Enqueue(p); return;`（不消耗）。
+                        _ => {
+                            to_session.push(fail());
+                            guard.save_session(session_id);
+                            drop(guard);
+                            deliver(state, session_id, to_session);
+                            return;
+                        }
+                    };
+                    if info.shape == 4 {
+                        // `MaxDura -= Min(5000, MaxDura - CurrentDura) / 30`（部分修理会损上限）。
+                        let gap = (weapon.max_dura - weapon.current_dura) as u32;
+                        let reduce = (5000u32.min(gap) / 30) as u16;
+                        weapon.max_dura = weapon.max_dura.saturating_sub(reduce);
+                        weapon.current_dura = weapon.max_dura.min(weapon.current_dura.saturating_add(5000));
+                        to_session.push(ServerMessage::Chat {
+                            message: "武器部分修理。".into(), chat_type: 3,
+                        });
+                    } else {
+                        weapon.current_dura = weapon.max_dura;
+                        to_session.push(ServerMessage::Chat {
+                            message: "武器完全修理。".into(), chat_type: 3,
+                        });
+                    }
+                    to_session.push(ServerMessage::ItemRepaired {
+                        unique_id: weapon.unique_id,
+                        max_dura: weapon.max_dura,
+                        current_dura: weapon.current_dura,
+                    });
+                    success = true;
+                }
+                6 => {
+                    // C# PlayerObject.cs:6772-6783：复活卷轴——禁复活地图提示；
+                    // 死亡时原地满血满蓝复活（`Revive(MaxHealth, true)`）。
+                    let cur_map = character.map.clone();
+                    let no_reincarnation = guard.maps.iter()
+                        .find(|m| m.file == cur_map || m.title == cur_map
+                            || m.index.to_string() == cur_map)
+                        .map(|m| m.no_reincarnation).unwrap_or(false);
+                    if no_reincarnation {
+                        to_session.push(ServerMessage::Chat {
+                            message: guard.text("CannotUseOnMap"), chat_type: 2,
+                        });
+                        to_session.push(fail());
+                        guard.save_session(session_id);
+                        drop(guard);
+                        deliver(state, session_id, to_session);
+                        return;
+                    }
+                    if character.dead {
+                        if let Some(c) = account.as_ref()
+                            .and_then(|name| guard.accounts.get_mut(name))
+                            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                        {
+                            c.dead = false;
+                            c.hp = max_hp;
+                            c.mp = max_mp;
+                            c.last_hitter = 0;
+                        }
+                        let object_id = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+                        to_session.push(ServerMessage::Revived);
+                        crate::world::broadcast_locked(&mut guard, vec![ServerMessage::ObjectRevived {
+                            object_id, effect: true,
+                        }], Some(session_id));
+                    }
+                    // C# 活着使用也落到底部统一扣件（无 else 分支）。
+                    success = true;
+                }
+                12 => {
+                    // C# PlayerObject.cs:6837-6878：彩票按 `Effect` 分级概率发金币
+                    // （`Next(Effect*32)==1` 一等奖 100 万，依次 *16/8/4/2/1）。
+                    let effect = info.effect.max(1) as u32;
+                    let (prize, message) = {
+                        let mut roll = |n: u32| n > 0 && guard.rand() % n == 1;
+                        if roll(effect * 32) {
+                            (1_000_000u32, "恭喜中一等奖：1000000 金币！")
+                        } else if roll(effect * 16) {
+                            (200_000, "恭喜中二等奖：200000 金币！")
+                        } else if roll(effect * 8) {
+                            (100_000, "恭喜中三等奖：100000 金币！")
+                        } else if roll(effect * 4) {
+                            (10_000, "恭喜中四等奖：10000 金币！")
+                        } else if roll(effect * 2) {
+                            (1_000, "恭喜中五等奖：1000 金币！")
+                        } else if roll(effect) {
+                            (500, "恭喜中六等奖：500 金币！")
+                        } else {
+                            (0, "未中奖，谢谢参与。")
+                        }
+                    };
+                    if prize > 0 {
+                        if let Some(c) = account.as_ref()
+                            .and_then(|name| guard.accounts.get_mut(name))
+                            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                        {
+                            c.gold = c.gold.saturating_add(prize);
+                            to_session.push(ServerMessage::GainGold { amount: prize, total: c.gold });
+                        }
+                    }
+                    to_session.push(ServerMessage::Chat { message: message.into(), chat_type: 3 });
+                    success = true;
+                }
+                _ => {
+                    // C# default：`CallDefaultNPC(UseItem, Shape)` 脚本段（未接入）；
+                    // 祝福油（3）需物品附加属性建模，其余（7-11/13-15）依赖英雄/行会/喊话系统。
+                    to_session.push(ServerMessage::Chat {
+                        message: format!("{} 暂不可使用", info.name), chat_type: 1,
+                    });
+                }
+            },
+            _ => {
+                to_session.push(ServerMessage::Chat {
+                    message: format!("{} 暂不可使用", info.name), chat_type: 1,
+                });
+            }
+        }
+        if !buff_broadcast.is_empty() {
+            crate::world::broadcast_locked(&mut guard,
+                std::mem::take(&mut buff_broadcast), Some(session_id));
+        }
+        for (sid, message) in buff_direct {
+            if sid == session_id {
+                to_session.push(message);
+            }
+        }
+        if success {
+            if let Some(character) = account.as_ref()
+                .and_then(|name| guard.accounts.get_mut(name))
+                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+            {
+                bag_consume_one(&mut character.inventory, pos);
+            }
             to_session.push(ServerMessage::DeleteItem { unique_id, count: 1 });
-            to_session.push(ServerMessage::HealthChanged { hp: character.hp, mp: character.mp });
-            to_session.push(ServerMessage::Chat {
-                message: format!("使用 {}，HP+{} MP+{}", info.name, heal, mana), chat_type: 1,
-            });
-            let snapshot = character.clone();
-            to_session.push(ServerMessage::CharacterStats(stats_message(&guard, &snapshot)));
+            to_session.push(ServerMessage::UseItem { unique_id, success: true, grid });
         } else {
-            to_session.push(ServerMessage::Chat {
-                message: format!("{} 暂不可使用", info.name), chat_type: 1,
-            });
+            to_session.push(ServerMessage::UseItem { unique_id, success: false, grid });
         }
         guard.save_session(session_id);
     }
@@ -1157,6 +1427,67 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
+    /// `use_item` 测试环境：建立账号/会话并注入背包物品，返回消息接收端。
+    fn use_item_env(
+        state: &SharedState,
+        item_index: i32,
+        configure: impl FnOnce(&mut Character),
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        let mut guard = state.lock().unwrap();
+        guard.start_map = "0".into();
+        guard.current_map = "0".into();
+        let mut c = character_with(vec![None; 14]);
+        configure(&mut c);
+        c.inventory.push(Some(CharacterItem {
+            unique_id: 11, item_index, count: 1,
+            current_dura: 100, max_dura: 100,
+            ..Default::default()
+        }));
+        guard.accounts.insert("p".into(), crate::state::Account {
+            password_hash: 0, characters: vec![c], ..Default::default()
+        });
+        guard.sessions.insert(1, crate::state::Session {
+            id: 1, ip: "127.0.0.1".into(), nonce: String::new(), stage: crate::state::Stage::Game,
+            account: Some("p".into()), char_index: Some(1), object_id: 1,
+            npc_object_id: None, npc_page: String::new(), npc_input_str: None,
+            allow_group: true, group_invite: None, marriage_invite: None,
+            divorce_invite: None, mentor_invite: None, world_map_setup_sent: false,
+            next_teleport_at: None, next_attack_at: None, visible: Default::default(),
+            world_ready: true, allow_trade: true, trade_invite: None, trade_partner: None,
+            trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None,
+            unlock_curse: false, is_gm: false, gm_login: false,
+            pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
+            tx: crate::state::SessionOutbox::for_test(tx),
+        });
+        rx
+    }
+
+    fn drain(rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<ServerMessage> {
+        use rustcrystal_common::protocol::{decode_server, take_frames};
+        let mut buffer = Vec::new();
+        while let Ok(payload) = rx.try_recv() {
+            buffer.extend_from_slice(&payload);
+        }
+        take_frames(&mut buffer).unwrap().into_iter()
+            .filter_map(|(id, body)| decode_server(id, &body).unwrap())
+            .collect()
+    }
+
+    /// 真实地图 "0" 的第一个可走格（传送类测试的确定性落点）。
+    fn first_walkable(state: &SharedState) -> (i32, i32) {
+        let mut guard = state.lock().unwrap();
+        let grid = guard.grid_for_map("0").expect("测试地图 0");
+        for y in 0..grid.height as i32 {
+            for x in 0..grid.width as i32 {
+                if grid.is_walkable(x, y) {
+                    return (x, y);
+                }
+            }
+        }
+        unreachable!("地图 0 无可走格");
+    }
+
     fn test_state() -> Arc<Mutex<RuntimeState>> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
             .join("Crystal").join("Build").join("Server").join("Release");
@@ -1283,5 +1614,173 @@ mod tests {
         assert_eq!(can_use_item_block(&guard, &c, sword), None);
         // 死亡状态由 use_item 单独检查（C# PlayerObject.cs:6624），不在 CanUseItem 内。
         assert_eq!(can_use_item_block(&guard, &c, book_fencing), None);
+    }
+
+    /// C# `ItemType.Potion.Shape==0`（PlayerObject.cs:6634-6639）：普通药不立即回血，
+    /// 累积进 `PotHealthAmount`/`PotManaAmount`，由 `ProcessRegen` 按 PotDelay 平滑消耗。
+    #[test]
+    fn use_item_potion_shape0_pools_into_regen_buffer() {
+        let state = test_state();
+        // 真实数据：金创药(小) 658（Shape 0）。
+        let (hp_gain, mp_gain) = {
+            let guard = state.lock().unwrap();
+            let info = guard.entities.items.get(&658).expect("金创药(小)");
+            (info.hp.max(0) as u16, info.mp.max(0) as u16)
+        };
+        let rx = use_item_env(&state, 658, |c| {
+            c.hp = 10;
+            c.mp = 10;
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m,
+            ServerMessage::UseItem { success: true, grid: 1, .. })), "UseItem 成功回包：{:?}", messages);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::DeleteItem { unique_id: 11, count: 1 })));
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("p").unwrap().characters[0].clone();
+            assert_eq!(c.hp, 10, "普通药不立即回血");
+            let s = guard.sessions.get(&1).unwrap();
+            assert_eq!(s.pot_health_amount, hp_gain, "HP 入缓冲");
+            assert_eq!(s.pot_mana_amount, mp_gain, "MP 入缓冲");
+            assert!(guard.accounts.get("p").unwrap().characters[0].inventory.iter()
+                .all(|slot| slot.is_none()), "消耗背包物品");
+        }
+        // ProcessRegen：PotDelay(200ms) 后按 `5 + Level/10` 平滑消耗缓冲。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms += 250;
+            let mut direct = Vec::new();
+            let mut broadcast = Vec::new();
+            crate::magic::process_heal_regen(&mut guard, "0", &mut direct, &mut broadcast);
+            let c = guard.accounts.get("p").unwrap().characters[0].clone();
+            let per_tick = 5 + (c.level as i32 / 10);
+            let expect_drain = per_tick.min(hp_gain as i32);
+            assert_eq!(c.hp, 10 + expect_drain, "回血 = 缓冲每跳消耗量");
+            let s = guard.sessions.get(&1).unwrap();
+            assert_eq!(s.pot_health_amount, hp_gain - expect_drain as u16, "缓冲递减");
+        }
+    }
+
+    /// C# `ItemType.Scroll.Shape==1`（回城卷，PlayerObject.cs:6706-6715）：
+    /// 排队传送到绑定点；`Shape==2`（随机传送卷）排队传送到全图随机可走格。
+    #[test]
+    fn use_item_scroll_teleports_queue_pending_teleport() {
+        let state = test_state();
+        let (wx, wy) = first_walkable(&state);
+        // 1) 回城卷 → 绑定点。
+        let rx = use_item_env(&state, 719, |c| {
+            c.bind_x = wx;
+            c.bind_y = wy;
+            c.x = wx + 5;
+            c.y = wy + 5;
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::UseItem { success: true, grid: 1, .. })));
+        {
+            let guard = state.lock().unwrap();
+            let tp = guard.pending_teleports.last().expect("回城卷应排队传送");
+            assert_eq!((tp.map.as_str(), tp.x, tp.y), ("0", wx, wy), "传送到绑定点");
+            assert_eq!(tp.spell, 0, "卷轴传送无 StormEscape 特效");
+        }
+        // 2) 随机传送卷 → 当前地图随机可走格。
+        let rx = use_item_env(&state, 717, |c| {
+            c.bind_x = wx;
+            c.bind_y = wy;
+        });
+        crate::items::use_item(&state, 1, 11);
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            let (tp_map, tp_x, tp_y) = {
+                let tp = guard.pending_teleports.last().expect("随机传送卷应排队传送");
+                (tp.map.clone(), tp.x, tp.y)
+            };
+            assert_eq!(tp_map, "0");
+            let grid = guard.grid_for_map("0").unwrap();
+            assert!(grid.is_walkable(tp_x, tp_y), "落点必须可走");
+        }
+    }
+
+    /// C# `ItemType.Scroll.Shape==4`（修理油，PlayerObject.cs:6741-6754）：
+    /// `MaxDura -= Min(5000, MaxDura - CurrentDura) / 30`、`CurrentDura += 5000`，
+    /// 发 `S.ItemRepaired`；持久已满时不消耗。
+    #[test]
+    fn use_item_repair_oil_partial_repair_and_full_oil() {
+        let state = test_state();
+        // 1) 修理油：部分修理。
+        let rx = use_item_env(&state, 706, |c| {
+            c.equipment[0] = Some(CharacterItem {
+                unique_id: 99, item_index: 1, count: 1,
+                current_dura: 2000, max_dura: 10000,
+                ..Default::default()
+            });
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m,
+            ServerMessage::ItemRepaired { unique_id: 99, max_dura: 9834, current_dura: 7000 })),
+            "部分修理：上限 -min(5000,8000)/30、持久 +5000：{:?}", messages);
+        // 2) 战神油：完全修理（真实数据 707 战神油 Shape 0？C# WarGodOil 为 Shape 5）。
+        let shape5 = {
+            let guard = state.lock().unwrap();
+            guard.entities.items.iter().find(|(_, i)| i.kind == 17 && i.shape == 5)
+                .map(|(id, _)| *id)
+        };
+        if let Some(item_index) = shape5 {
+            let rx = use_item_env(&state, item_index, |c| {
+                c.equipment[0] = Some(CharacterItem {
+                    unique_id: 99, item_index: 1, count: 1,
+                    current_dura: 2000, max_dura: 10000,
+                    ..Default::default()
+                });
+            });
+            crate::items::use_item(&state, 1, 11);
+            let messages = drain(&rx);
+            assert!(messages.iter().any(|m| matches!(m,
+                ServerMessage::ItemRepaired { unique_id: 99, max_dura: 10000, current_dura: 10000 })),
+                "战神油完全修理：{:?}", messages);
+        }
+        // 3) 持久已满：不消耗、回失败（C# `MaxDura == CurrentDura` → return）。
+        let rx = use_item_env(&state, 706, |c| {
+            c.equipment[0] = Some(CharacterItem {
+                unique_id: 99, item_index: 1, count: 1,
+                current_dura: 10000, max_dura: 10000,
+                ..Default::default()
+            });
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::UseItem { success: false, .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.accounts.get("p").unwrap().characters[0].inventory[0].is_some(),
+                "持久已满不消耗修理油");
+        }
+    }
+
+    /// C# `ItemType.Scroll.Shape==6`（复活卷轴，PlayerObject.cs:6772-6783）：
+    /// 死亡时原地满血满蓝复活（`Revive(MaxHealth, true)`），广播 `ObjectRevived`。
+    #[test]
+    fn use_item_resurrection_scroll_revives_in_place() {
+        let state = test_state();
+        let rx = use_item_env(&state, 1286, |c| {
+            c.dead = true;
+            c.hp = 0;
+            c.mp = 0;
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::Revived)), "S.Revived");
+        assert!(messages.iter().any(|m| matches!(m,
+            ServerMessage::UseItem { success: true, grid: 1, .. })));
+        {
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("p").unwrap().characters[0].clone();
+            assert!(!c.dead, "复活");
+            assert!(c.hp > 0 && c.mp > 0, "满血满蓝");
+            assert_eq!(c.map, "0", "原地复活不换图");
+        }
     }
 }

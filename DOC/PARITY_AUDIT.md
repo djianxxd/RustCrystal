@@ -36,7 +36,7 @@
 | 客户端对话框 | `Client/MirScenes/Dialogs` 39 文件 / 25,445 行 | 约 18 个区域有对应绘制函数 | 很多是简化面板 |
 | 协议消息类型 | `ClientPacketIds` 165 / `ServerPacketIds` 287 | `ClientMessage` 77 / `ServerMessage` 122 | Rust 含扩展包，不是 1:1 同名映射 |
 | 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 全部原版可玩法术均有显式对齐分支或显式空处理（2027-01-01）；`legacy_effect` 仅作未知技能兜底 | 无已知技能落入 `legacy_effect`；普攻已按 C# 改为两段式延时结算（近战 +300ms、远程 +`distance*50+550ms` 的 `DelayedType.Damage`，2027-01-01 续二/三） |
-| 自动化测试 | 原版独立测试项目 | workspace 400 项串行通过（client 103、common 58、guiedit 24、microgateway 30、server 171、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
+| 自动化测试 | 原版独立测试项目 | workspace 404 项串行通过（client 103、common 58、guiedit 24、microgateway 30、server 175、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
 
 协议数量只能说明“消息覆盖面”，不能等同于功能完成度。例如 Rust 实现了 78 种入站消息，但其中 `BuyItemBack` 是空处理；反之一个复杂系统也可能只复用少数消息。
 

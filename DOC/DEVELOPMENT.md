@@ -553,3 +553,17 @@ C# 真值源：`MonsterObject.Drop/DropItem/DropGold`（`MonsterObject.cs:1094-1
 - `server/src/world.rs`：世界 tick 清扫过期地面掉落物并广播 `ObjectRemove`。
 - 测试：`drop_ownership_blocks_non_owner_pickup`（路人拦截+提示、同组豁免、过期可拾）、`monster_exp_reduces_by_level_gap_and_shares_with_party`（ReduceExp 670 + 组队 1.3 倍按 45/55 与 10/55 分摊 712/158、远距成员不分摊）、`ground_item_expires_and_is_removed_by_world_tick`；既有圣言术测试因怪物等级参与 TurnUndead 概率与 ReduceExp 调整种子与等级。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **400** 项（client 103、common 58、guiedit 24、microgateway 30、server 171、tools 14）。
+
+### 阶段 40 续十一：药品/卷轴按 `ItemType` Shape 分发（`S.UseItem` + `CanUseItem`）
+
+C# 真值源：`PlayerObject.UseItem`（`PlayerObject.cs:6589-7213`）——失败路径统一 `Enqueue(p); return;`（不消耗），成功路径落到底部统一扣 1 件 + `p.Success = true`；`HumanObject.ProcessRegen:601-625` 药效缓冲每 `PotDelay(200ms)` 按 `5 + Level/10` 平滑转入 healthRegen/manaRegen。
+
+- `server/src/state.rs`：`Session` 新增 `pot_health_amount`/`pot_mana_amount`/`pot_time_ms`（C# 瞬态药效缓冲，不入库）；`CharacterDerived` 新增 `exp_rate_percent`/`item_drop_rate_percent`（Buff 聚合键接入，C# `Stat.ExpRatePercent/ItemDropRatePercent`）。
+- `server/src/items.rs` `use_item` 重写按 `ItemType` 分发（Potion=13 / Scroll=17 / Book=20 早前已接）：
+  - Potion Shape 0：普通药入缓冲（不立即回血）；Shape 1：太阳水立即恢复 + `HealthChanged`；Shape 2：神秘水（保持）；Shape 3：混合 Buff 药（IMPACT/MAGIC/TAOIST/STORM/HEALTH_AID/MANA_AID/DEFENCE/MAGIC_DEFENCE/BAG_WEIGHT 九组，按模板 Stats、时长 `Durability` 分钟——Rust 未建模物品附加属性取模板）；Shape 4/5：经验卷/掉落卷 Buff（`ExpRatePercent`/`ItemDropRatePercent = Luck`）。
+  - Scroll Shape 0（DE 地牢逃脱卷）：绑定点 ±100 随机、20 次尝试（C# `TeleportEscape:5230-5243` 本分叉实际取绑定点）；Shape 1（回城卷）：绑定点直达；Shape 2（随机传送卷）：全图随机可走格（`MapObject.TeleportRandom` 取 `WalkableCells`）；三者经 `PendingTeleport`（`spell=0` 无 StormEscape 特效）下一 tick 结算，找不到落点不消耗。
+  - Scroll Shape 4/5（修理油/战神油）：武器持久修复（部分修理 `MaxDura -= Min(5000, gap)/30`）+ `S.ItemRepaired`；持久已满不消耗。Shape 6（复活卷轴）：禁复活地图提示、死亡时原地满血满蓝复活 + `S.Revived`/`ObjectRevived` 广播。Shape 12（彩票）：`Next(Effect*k)==1` 六级概率发金币。
+  - 其余 Shape（祝福油 3 需物品附加属性、信用/喊话/行会/英雄卷依赖对应系统、default 走 UseItem 脚本段）回「暂不可使用」失败包。
+- `server/src/magic.rs`：`process_heal_regen` 接入药效缓冲消耗；**修正既有偏差**——heal 分支 `regen =` 覆盖改为 `regen +=` 累加（C# `healthRegen += ...` 多来源累加），并补 `HealthChanged` 的 MP 同步。
+- 测试：`use_item_potion_shape0_pools_into_regen_buffer`（不立即回血、入缓冲、ProcessRegen 平滑消耗 7 点）、`use_item_scroll_teleports_queue_pending_teleport`（回城卷到绑定点、随机传送卷落点可走）、`use_item_repair_oil_partial_repair_and_full_oil`（9834/7000 修复、战神油满修、满持久不消耗）、`use_item_resurrection_scroll_revives_in_place`。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **404** 项（client 103、common 58、guiedit 24、microgateway 30、server 175、tools 14）。

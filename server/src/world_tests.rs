@@ -632,7 +632,8 @@
                 next_attack_at: None, visible: HashSet::new(), world_ready: true,
                 allow_trade: true, trade_invite: None, trade_partner: None,
                 trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
-                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false, tx: SessionOutbox::for_test(tx),
+                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+            pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0, tx: SessionOutbox::for_test(tx),
             });
             receivers.push(rx);
         }
@@ -705,7 +706,8 @@
                 next_teleport_at: None, next_attack_at: None, visible: HashSet::new(),
                 world_ready: true, allow_trade: true, trade_invite: None, trade_partner: None,
                 trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
-                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false, tx: SessionOutbox::for_test(tx),
+                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+            pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0, tx: SessionOutbox::for_test(tx),
             });
             receivers.push(rx);
         }
@@ -841,6 +843,7 @@
                 allow_trade: true, trade_invite: None, trade_partner: None,
                 trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
                 next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+            pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
                 tx: SessionOutbox::for_test(tx),
             });
             receivers.push(rx);

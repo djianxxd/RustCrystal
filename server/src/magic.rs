@@ -50,6 +50,8 @@ pub const FLAME_FIELD_SPELL_DELAY: u64 = 2500;
 pub const HEAL_DELAY: u64 = 600;
 /// C# `HumanObject.VampDelay`（`HumanObject.cs:186`）：吸血回复每 500ms 结算一次。
 pub const VAMP_DELAY: u64 = 500;
+/// C# `HumanObject.PotDelay`（`HumanObject.cs:186`）：普通药缓冲每 200ms 消耗一跳。
+pub const POT_DELAY: u64 = 200;
 /// C# `Globals.DataRange`：视野/广播半径（`MapObject.Broadcast` 的 `Functions.InRange`）。
 pub const DATA_RANGE: i32 = 16;
 /// `C.Magic` 的 `Location` 用于范围校验的距离（`FindObject(targetID, 10)`）。
@@ -9475,7 +9477,7 @@ fn pending_map(_guard: &RuntimeState, pending: &PendingMagic) -> String {
 /// `HealTime` 到点后每次结算 `5 + Level/10 + HealAmount/10`，余量不足则全部结算，
 /// 满血清空 `HealAmount`。`ChangeHP` 发 `S.HealthChanged`；治疗飘字（`DamageIndicator`）
 /// 暂不广播以免与现有客户端 `DamageIndicator` 扣血逻辑冲突（见 UNFINISHED）。
-fn process_heal_regen(
+pub(crate) fn process_heal_regen(
     guard: &mut RuntimeState,
     current_map: &str,
     direct: &mut Vec<(u64, ServerMessage)>,
@@ -9503,19 +9505,47 @@ fn process_heal_regen(
             character.heal_amount, character.heal_time_ms,
             character.vamp_amount, character.vamp_time_ms,
         );
+        // C# `HumanObject.ProcessRegen:601-625`：普通药缓冲按 `PotDelay(200ms)` 每跳
+        // `5 + Level/10` 平滑转入 healthRegen / manaRegen（`PotHealthAmount`/`PotManaAmount`）。
+        let (old_pot_health, old_pot_mana, old_pot_time) = guard.sessions.get(&sid)
+            .map(|s| (s.pot_health_amount, s.pot_mana_amount, s.pot_time_ms))
+            .unwrap_or((0, 0, 0));
+        let mut pot_health = old_pot_health;
+        let mut pot_mana = old_pot_mana;
+        let mut new_pot_time = old_pot_time;
+        let mut mana_regen = 0i32;
         let mut heal_amount = old_heal_amount;
         let mut vamp_amount = old_vamp_amount;
         let mut regen = 0i32;
         let mut new_heal_time = old_heal_time;
         let mut new_vamp_time = old_vamp_time;
+        if now > old_pot_time {
+            new_pot_time = now + POT_DELAY;
+            let per_tick = 5 + (level as i32 / 10);
+            if pot_health as i32 > per_tick {
+                regen += per_tick;
+                pot_health -= per_tick as u16;
+            } else {
+                regen += pot_health as i32;
+                pot_health = 0;
+            }
+            if pot_mana as i32 > per_tick {
+                mana_regen += per_tick;
+                pot_mana -= per_tick as u16;
+            } else {
+                mana_regen += pot_mana as i32;
+                pot_mana = 0;
+            }
+        }
         if now > old_heal_time {
             new_heal_time = now + HEAL_DELAY;
             let inc = (level as i32 / 10) + (heal_amount as i32 / 10);
             if heal_amount as i32 > 5 + inc {
-                regen = 5 + inc;
+                // C# `healthRegen += ...`：多来源（药效缓冲/治疗/吸血）累加而非覆盖。
+                regen += 5 + inc;
                 heal_amount = heal_amount.saturating_sub((5 + inc).min(u16::MAX as i32) as u16);
             } else {
-                regen = heal_amount as i32;
+                regen += heal_amount as i32;
                 heal_amount = 0;
             }
         }
@@ -9532,12 +9562,16 @@ fn process_heal_regen(
             }
         }
         let new_hp = if regen > 0 { (hp + regen).min(max_hp) } else { hp };
+        let max_mp = guard.derived_stats(character).max_mp;
+        let new_mp = if mana_regen > 0 { (mp + mana_regen).min(max_mp) } else { mp };
         if new_hp >= max_hp {
             heal_amount = 0;
         }
         if new_heal_time != old_heal_time || heal_amount != old_heal_amount
             || new_vamp_time != old_vamp_time || vamp_amount != old_vamp_amount
-            || new_hp != hp
+            || new_pot_time != old_pot_time || pot_health != old_pot_health
+            || pot_mana != old_pot_mana
+            || new_hp != hp || new_mp != mp
         {
             if let Some(character) = character_mut(guard, &account, index) {
                 character.heal_time_ms = new_heal_time;
@@ -9545,9 +9579,15 @@ fn process_heal_regen(
                 character.vamp_time_ms = new_vamp_time;
                 character.vamp_amount = vamp_amount;
                 character.hp = new_hp;
+                character.mp = new_mp;
             }
-            if new_hp != hp {
-                direct.push((sid, ServerMessage::HealthChanged { hp: new_hp, mp }));
+            if let Some(s) = guard.sessions.get_mut(&sid) {
+                s.pot_health_amount = pot_health;
+                s.pot_mana_amount = pot_mana;
+                s.pot_time_ms = new_pot_time;
+            }
+            if new_hp != hp || new_mp != mp {
+                direct.push((sid, ServerMessage::HealthChanged { hp: new_hp, mp: new_mp }));
             }
         }
     }

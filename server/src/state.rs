@@ -888,6 +888,12 @@ pub struct Session {
     pub is_gm: bool,
     /// 是否已发 `@LOGIN`、正在等待下一条聊天输入 GM 密码（C# `PlayerObject.GMLogin`）。
     pub gm_login: bool,
+    /// 普通药（C# `ItemType.Potion.Shape==0`）累积的回血/回蓝缓冲，`ProcessRegen` 按
+    /// `PotDelay(200ms)`、每跳 `5 + Level/10` 平滑消耗（C# `HumanObject.PotHealthAmount`）。
+    pub pot_health_amount: u16,
+    pub pot_mana_amount: u16,
+    /// 下一次药效缓冲消耗时刻（`RuntimeState.time_ms` 时基，C# `HumanObject.PotTime`）。
+    pub pot_time_ms: u64,
     pub tx: SessionOutbox,
 }
 
@@ -1336,6 +1342,10 @@ pub struct CharacterDerived {
     pub damage_reduction_percent: i32,
     /// C# `Stat.MineRatePercent`：挖矿产出几率加成（装备 + Buff 聚合）。
     pub mine_rate_percent: i32,
+    /// C# `Stat.ExpRatePercent`：经验加成百分比（经验卷 Buff，C# `GainExp` 消费）。
+    pub exp_rate_percent: i32,
+    /// C# `Stat.ItemDropRatePercent`：物品掉落几率加成百分比（掉落卷 Buff）。
+    pub item_drop_rate_percent: i32,
     pub bag_weight: i32,
     pub wear_weight: i32,
     pub hand_weight: i32,
@@ -2032,6 +2042,7 @@ impl RuntimeState {
             holy: 0, freezing: 0, poison_attack: 0,
             teleport_mana_penalty_percent: 0, mana_penalty_percent: 0,
             damage_reduction_percent: 0, mine_rate_percent: 0,
+            exp_rate_percent: 0, item_drop_rate_percent: 0,
             bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
             cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
             max_experience: 0, exp: character.exp,
@@ -2166,6 +2177,8 @@ impl RuntimeState {
                     stat::MP_RATE_PERCENT => mp_pct += value,
                     stat::DAMAGE_REDUCTION_PERCENT => damage_reduction_percent += value,
                     stat::MINE_RATE_PERCENT => d.mine_rate_percent += value,
+                    stat::EXP_RATE_PERCENT => d.exp_rate_percent += value,
+                    stat::ITEM_DROP_RATE_PERCENT => d.item_drop_rate_percent += value,
                     stat::MANA_PENALTY_PERCENT => mana_penalty_percent += value,
                     stat::TELEPORT_MANA_PENALTY_PERCENT => {
                         teleport_mana_penalty_percent += value;

@@ -840,6 +840,7 @@ mod tests {
             visible: std::collections::HashSet::new(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             tx: crate::state::SessionOutbox::for_test(std::sync::mpsc::sync_channel(256).0),
         });
         let mut direct = Vec::new();
@@ -914,6 +915,7 @@ mod tests {
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             tx: crate::state::SessionOutbox::for_test(tx1),
         });
         state.sessions.insert(20, crate::state::Session {
@@ -925,6 +927,7 @@ mod tests {
             visible: Default::default(), world_ready: true,
             allow_trade: true, trade_invite: None, trade_partner: None,
             trade_items: vec![None; 10], trade_gold: 0, trade_locked: false, next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             tx: crate::state::SessionOutbox::for_test(tx2),
         });
         assert!(is_attack_target(&state, 10, 20), "All 模式可攻击野外玩家");

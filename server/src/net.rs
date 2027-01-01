@@ -315,6 +315,7 @@ fn serve_client(
             trade_locked: false,
             next_trade_at: None,
             unlock_curse: false,
+            pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             is_gm: false,
             gm_login: false,
             tx: tx.clone(),
