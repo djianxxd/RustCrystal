@@ -5775,6 +5775,58 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
         }
     }
 
+    /// C# `PlayerObject.IsAttackTarget(MonsterObject)`（`PlayerObject.cs:5297`）：
+    /// 召唤兽按主人 `AMode` 与「主人链」（主人被目标打过 / 主人打过目标 / 已锁定）
+    /// 攻击玩家；主人 AMode=Peace/EnemyGuild 或无主人链时不攻击。
+    #[test]
+    fn pet_attacks_players_per_master_link_and_attack_mode() {
+        let state = test_shared();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut master = base_character(1, "主人", 0, 20, 20, 20);
+            master.a_mode = crate::pk::attack_mode::ALL;
+            let _rx = add_character(&mut guard, "master", master, 1, 7);
+            // 注意 add_character 硬编码 char_index=Some(1)，角色 index 必须为 1 才能进玩家列表。
+            let mut victim = base_character(1, "路人", 0, 20, 22, 20);
+            victim.hp = 10;
+            let _rx2 = add_character(&mut guard, "victim", victim, 2, 8);
+            let mut pet = test_monster(3001, 21, 20, 100, 0);
+            pet.is_pet = true;
+            pet.owner_session = Some(1);
+            pet.min_dc = 5;
+            pet.max_dc = 5;
+            guard.world.monsters.insert(3001, pet);
+            guard.time_ms = 5_000;
+        }
+        // 无主人链：宠物不打玩家（C# `LastHitter` 链不成立且无宠物锁定）。
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.accounts.get("victim").unwrap().characters[0].hp, 10,
+                "无主人链时召唤兽不打玩家");
+        }
+        // 主人被打过（master.last_hitter = 路人 oid 8）→ 宠物攻击路人。
+        {
+            let mut guard = state.lock().unwrap();
+            let now = guard.time_ms;
+            let master = guard.accounts.get_mut("master").unwrap();
+            master.characters[0].last_hitter = 8;
+            // last_hit_at_ms 是击杀者链过期时间（pk.rs: `now >= last_hit_at_ms` 即清零），
+            // 需设在足够远的未来，避免下一 tick 过期清链。
+            master.characters[0].last_hit_at_ms = now + 60_000;
+            guard.world.monsters.get_mut(&3001).unwrap().last_attack = None;
+        }
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            let victim = guard.accounts.get("victim").unwrap().characters[0].clone();
+            assert!(victim.hp < 10, "主人被打后召唤兽应攻击玩家：hp={}", victim.hp);
+            // C#：宠物（MonsterObject）攻击不设棕名/PK 链。
+            assert_eq!(victim.last_hitter, 0, "宠物攻击不写入 PK 击杀者链");
+        }
+    }
+
     #[test]
     fn portal_creates_spell_objects_and_pairs_teleport() {
         let state = test_shared();
@@ -5963,7 +6015,7 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             c.equipment = vec![Some(crate::state::CharacterItem {
                 unique_id: 1, item_index: bow.0, count: 1, current_dura: 1000, max_dura: 1000,
                 soul_bound_id: -1, identified: true, cursed: false, wedding_ring: -1,
-                buyback_expiry_date_ms: 0,
+                buyback_expiry_date_ms: 0, added_stats: Vec::new(),
             })];
             rx = add_character(&mut guard, "archer", c, 1, 7);
             guard.world.monsters.insert(2101, test_monster(2101, 20, 23, 5000, 0));
@@ -5997,7 +6049,7 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
         c.equipment = vec![Some(crate::state::CharacterItem {
             unique_id: 1, item_index: 1, count: 1, current_dura: 1000, max_dura: 1000,
             soul_bound_id: -1, identified: true, cursed: false, wedding_ring: -1,
-            buyback_expiry_date_ms: 0,
+            buyback_expiry_date_ms: 0, added_stats: Vec::new(),
         })];
         let _rx = add_character(&mut guard, "archer", c, 1, 7);
         guard.world.monsters.insert(2101, test_monster(2101, 20, 21, 5000, 0));
@@ -6372,7 +6424,7 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             current_dura: 1000,
             max_dura: 1000,
             soul_bound_id: -1, identified: true, cursed: false,
-            wedding_ring: -1, buyback_expiry_date_ms: 0,
+            wedding_ring: -1, buyback_expiry_date_ms: 0, added_stats: Vec::new(),
         })
     }
 

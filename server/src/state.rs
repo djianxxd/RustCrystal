@@ -48,6 +48,29 @@ pub struct CharacterItem {
     /// C# `UserItem.BuybackExpiryDate` 的时间戳（毫秒，对应 `RuntimeState.time_ms`）。
     /// 到期后由 `npc::process_goods_timers` 转入对应 NPC 的二手商品列表。
     pub buyback_expiry_date_ms: u64,
+    /// C# `UserItem.AddedStats`：物品实例附加属性（祝福油/诅咒等写入，按 key 升序）。
+    pub added_stats: Vec<(u8, i32)>,
+}
+
+impl CharacterItem {
+    /// 读取一项附加属性（C# `AddedStats[Stat]`），缺省 0。
+    pub fn added_stat(&self, key: u8) -> i32 {
+        self.added_stats.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    }
+
+    /// 累加一项附加属性并保持 key 升序（C# `AddedStats[Stat] += value`）。
+    pub fn add_stat(&mut self, key: u8, value: i32) {
+        match self.added_stats.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v += value,
+            None => {
+                self.added_stats.push((key, value));
+                self.added_stats.sort_by_key(|(k, _)| *k);
+            }
+        }
+    }
 }
 
 impl Default for CharacterItem {
@@ -63,6 +86,7 @@ impl Default for CharacterItem {
             cursed: false,
             wedding_ring: -1,
             buyback_expiry_date_ms: 0,
+            added_stats: Vec::new(),
         }
     }
 }
@@ -2129,6 +2153,8 @@ impl RuntimeState {
             if info.special_item_mode & rustcrystal_common::data::special_item_mode::SKILL != 0 {
                 d.skill_gain_multiplier = 3;
             }
+            // C# `Stats.Add(temp.AddedStats)`：物品实例附加属性（祝福油/诅咒只写 Luck）。
+            d.luck += item.added_stat(rustcrystal_common::data::stat::LUCK);
             hp_pct += info.hp_rate_percent;
             mp_pct += info.mp_rate_percent;
             ac_pct += info.ac_rate_percent;
@@ -2630,10 +2656,14 @@ pub fn verify_password(account: &Account, password: &str) -> bool {
 
 /// 物品实例编码：unique_id:item_index:count:current_dura:max_dura。
 fn encode_item(item: &CharacterItem) -> String {
-    format!("{}:{}:{}:{}:{}:{}:{}:{}:{}", item.unique_id, item.item_index,
+    // 第 10 列为附加属性 `key_value,key_value`（C# `AddedStats`；旧档无此列时为空）。
+    let added = item.added_stats.iter()
+        .map(|(k, v)| format!("{k}_{v}"))
+        .collect::<Vec<_>>().join(",");
+    format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", item.unique_id, item.item_index,
         item.count, item.current_dura, item.max_dura,
         item.soul_bound_id, if item.identified { 1 } else { 0 },
-        if item.cursed { 1 } else { 0 }, item.wedding_ring)
+        if item.cursed { 1 } else { 0 }, item.wedding_ring, added)
 }
 
 /// 定长背包存档编码：空格写 `-`，保持槽位下标；兼容旧紧凑档（见 `decode_bag`）。
@@ -2700,6 +2730,18 @@ fn decode_item(raw: &str) -> Option<CharacterItem> {
         cursed: p.get(7).map(|v| *v == "1").unwrap_or(false),
         wedding_ring: p.get(8).and_then(|v| v.parse().ok()).unwrap_or(-1),
         buyback_expiry_date_ms: 0,
+        // 第 10 列：`key_value,key_value` 附加属性；旧档缺列保持为空。
+        added_stats: p.get(9)
+            .map(|raw| raw.split(',')
+                .filter_map(|pair| {
+                    let mut kv = pair.splitn(2, '_');
+                    Some((
+                        kv.next()?.parse::<u8>().ok()?,
+                        kv.next()?.parse::<i32>().ok()?,
+                    ))
+                })
+                .collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -3059,14 +3101,23 @@ mod tests {
             cursed: true,
             wedding_ring: 8,
             buyback_expiry_date_ms: 0,
+            added_stats: vec![(12, 1), (15, 3)],
         };
         let encoded = encode_item(&item);
-        assert_eq!(encoded, "9:1256:1:50:50:3:0:1:8");
+        assert_eq!(encoded, "9:1256:1:50:50:3:0:1:8:12_1,15_3");
         let decoded = decode_item(&encoded).unwrap();
         assert_eq!(decoded.soul_bound_id, 3);
         assert!(!decoded.identified);
         assert!(decoded.cursed);
         assert_eq!(decoded.wedding_ring, 8);
+        // 附加属性按 key 升序存取（C# AddedStats）。
+        assert_eq!(decoded.added_stats, vec![(12, 1), (15, 3)]);
+        assert_eq!(decoded.added_stat(15), 3);
+        assert_eq!(decoded.added_stat(9), 0);
+        // 旧档（9 列）向后兼容：附加属性为空。
+        let legacy_encoded = "9:1256:1:50:50:3:0:1:8";
+        let legacy_decoded = decode_item(legacy_encoded).unwrap();
+        assert!(legacy_decoded.added_stats.is_empty());
 
         // 定长背包存档保留空格位置；旧紧凑档仍按序填入前几格。
         let mut bag = empty_bag();

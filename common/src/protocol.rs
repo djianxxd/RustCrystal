@@ -519,6 +519,18 @@ pub struct UserItemView {
     pub cursed: bool,
     /// 婚礼戒指配对角色编号，-1 为无（C# `UserItem.WeddingRing`）。
     pub wedding_ring: i32,
+    /// 物品实例附加属性（C# `UserItem.AddedStats`，祝福油/诅咒写入；按 key 升序）。
+    pub added_stats: Vec<(u8, i32)>,
+}
+
+impl UserItemView {
+    /// C# `AddedStats[Stat.Luck]`（祝福油/诅咒只写该键）。
+    pub fn luck(&self) -> i32 {
+        self.added_stats.iter()
+            .find(|(k, _)| *k == 15) // C# `Stat.Luck = 15`
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    }
 }
 
 impl Default for UserItemView {
@@ -538,6 +550,7 @@ impl Default for UserItemView {
             identified: false,
             cursed: false,
             wedding_ring: -1,
+            added_stats: Vec::new(),
         }
     }
 }
@@ -597,7 +610,12 @@ pub fn encode_csharp_user_item(item: &UserItemView, slots_len: usize) -> Vec<u8>
         w.bool(true); // Slots[i] == null
     }
     w.u16(0); // GemCount
-    w.i32(0); // Stats.Count
+    // C# `Stats.Save`：`i32 count` + 每项 `u8 key, i32 value`（UserItem.AddedStats）。
+    w.i32(item.added_stats.len() as i32);
+    for (key, value) in &item.added_stats {
+        w.u8(*key);
+        w.i32(*value);
+    }
     w.u8(0); // Awake.Type
     w.i32(0); // Awake.listAwake.Count
     w.u8(0); // RefinedValue
@@ -632,9 +650,14 @@ pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, Str
         }
     }
     let _gem_count = r.u16()?;
+    // C# `Stats(BinaryReader)`：`i32 count` + 每项 `u8 key, i32 value`（UserItem.AddedStats）。
     let stats_count = r.i32()?;
-    if stats_count != 0 {
-        return Err("暂不支持附加属性".into());
+    if !(0..=64).contains(&stats_count) {
+        return Err("UserItem.AddedStats 数量非法".into());
+    }
+    let mut added_stats = Vec::with_capacity(stats_count as usize);
+    for _ in 0..stats_count {
+        added_stats.push((r.u8()?, r.i32()?));
     }
     let _awake_type = r.u8()?;
     let awake_len = r.i32()?;
@@ -663,6 +686,7 @@ pub fn decode_csharp_user_item(r: &mut PacketReader) -> Result<UserItemView, Str
         identified: (bools & 0x01) != 0,
         cursed: (bools & 0x02) != 0,
         wedding_ring,
+        added_stats,
     })
 }
 

@@ -533,6 +533,55 @@ fn monster_attack_damage(min_dc: i32, max_dc: i32, level: u16, ai: u8, rand: u32
     (attack - 1).max(1)
 }
 
+/// C# `PlayerObject.IsAttackTarget(MonsterObject)`（`PlayerObject.cs:5297-5330`）的
+/// 召唤兽打玩家判定：主人链（主人打过我 / 我打过主人 / 宠物已锁定我）+
+/// 主人 `AMode`（Group 不打同组、Guild 恒可打、EnemyGuild/Peace 不可打、RedBrown 只打红棕名）+ 安全区。
+fn pet_player_target(
+    guard: &RuntimeState,
+    pet_id: u32,
+    owner_sid: Option<u64>,
+    players: &[(u64, u32, i32, i32, i32)],
+    hidden_players: &HashSet<u64>,
+) -> Option<(u64, u32, i32, i32, i32)> {
+    let owner_sid = owner_sid?;
+    let owner = crate::magic::get_character(guard, owner_sid)?;
+    let owner_oid = guard.sessions.get(&owner_sid)?.object_id;
+    // C#：`attacker.Master.InSafeZone` → 主人在安全区时宠物不打任何玩家。
+    if crate::pk::in_safe_zone(guard, &owner.map, owner.x, owner.y) {
+        return None;
+    }
+    let owner_mode = owner.a_mode;
+    let owner_last_hitter = owner.last_hitter;
+    let forced = guard.world.monsters.get(&pet_id)?.forced_target_session;
+    players.iter().copied().find(|(sid, oid, _, _, pk)| {
+        if hidden_players.contains(sid) {
+            return false;
+        }
+        let Some(victim) = crate::pk::character_of(guard, *sid) else { return false };
+        if crate::pk::in_safe_zone(guard, &victim.map, victim.x, victim.y) {
+            return false;
+        }
+        // C# LastHitter 链：victim 被 master 打过 / master 被 victim 打过 / 宠物已锁定。
+        let linked = forced == Some(*sid)
+            || victim.last_hitter == owner_oid
+            || owner_last_hitter == *oid;
+        if !linked {
+            return false;
+        }
+        match owner_mode {
+            crate::pk::attack_mode::ALL => true,
+            crate::pk::attack_mode::GROUP => !crate::pk::same_group(guard, owner_sid, *sid),
+            // C#：`case AttackMode.Guild: return true;`（宠物忽略行会关系）。
+            crate::pk::attack_mode::GUILD => true,
+            crate::pk::attack_mode::ENEMY_GUILD | crate::pk::attack_mode::PEACE => false,
+            crate::pk::attack_mode::RED_BROWN => {
+                *pk >= 200 || guard.time_ms < victim.brown_until_ms
+            }
+            _ => true,
+        }
+    })
+}
+
 /// 地面掉落物的实体包（金币用 `ObjectGold`，物品用 `ObjectItem`）。
 pub fn ground_item_packet(item: &GroundItem) -> ServerMessage {
     if item.is_gold {
@@ -1933,6 +1982,84 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             object_id: id, x: nx, y: ny, direction: dir,
                         });
                     }
+                }
+                continue;
+            }
+            // C# `PlayerObject.IsAttackTarget(MonsterObject)`：没有怪物目标时，
+            // 召唤兽按主人 `AMode` 与主人链攻击玩家（`pet_player_target`）。
+            if let Some((vsid, void, vx, vy, _vpk)) =
+                pet_player_target(&guard, id, owner, &players, &hidden_players)
+            {
+                let distance = (vx - px).abs().max((vy - py).abs());
+                let dir = direction_towards(vx - px, vy - py);
+                if distance > 1 {
+                    // 距离不足 1 格：向目标移动一格。
+                    let (dx, dy) = step(dir);
+                    let (nx, ny) = (px + dx, py + dy);
+                    let occupied = guard.monster_cell_taken(nx, ny)
+                        || players.iter().any(|(_, _, x, y, _)| *x == nx && *y == ny);
+                    if grid.is_walkable(nx, ny) && !occupied {
+                        if let Some(pet) = guard.world.monsters.get_mut(&id) {
+                            pet.direction = dir;
+                            pet.x = nx;
+                            pet.y = ny;
+                        }
+                        guard.world.occupancy_move((px, py), (nx, ny));
+                        broadcast.push(ServerMessage::ObjectWalk {
+                            object_id: id, x: nx, y: ny, direction: dir,
+                        });
+                    }
+                    continue;
+                }
+                let ready = last_attack
+                    .map(|last| now.duration_since(last) >= MONSTER_ATTACK_COOLDOWN)
+                    .unwrap_or(true);
+                if !ready { continue; }
+                if let Some(pet) = guard.world.monsters.get_mut(&id) {
+                    pet.direction = dir;
+                    pet.last_attack = Some(now);
+                }
+                let attack = guard.rand_between(min_dc.max(1), max_dc.max(min_dc));
+                broadcast.push(ServerMessage::ObjectAttack {
+                    object_id: id, x: px, y: py, direction: dir, spell: 0, level: 1, kind: 0,
+                });
+                broadcast.push(ServerMessage::ObjectStruck {
+                    object_id: void, attacker_id: id, x: vx, y: vy, direction: dir,
+                });
+                broadcast.push(ServerMessage::DamageIndicator {
+                    damage: attack, kind: 0, object_id: void,
+                });
+                direct.push((vsid, ServerMessage::Struck { attacker_id: id }));
+                // C#：宠物（MonsterObject）攻击不设棕名/PK 链——清空 last_hitter，
+                // 死亡时不走玩家 PK 结算（C# `Die` 只对 `LastHitter is PlayerObject` 结算）。
+                let (acc, idx) = {
+                    guard.sessions.get(&vsid).map(|s| (s.account.clone(), s.char_index))
+                        .unwrap_or((None, None))
+                };
+                let mut died = false;
+                if let Some(character) = acc.as_ref()
+                    .and_then(|name| guard.accounts.get_mut(name))
+                    .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == idx))
+                {
+                    character.hp -= attack;
+                    character.active_blizzard = false;
+                    character.last_hitter = 0;
+                    character.last_hit_at_ms = 0;
+                    died = character.hp <= 0;
+                    if !died {
+                        direct.push((vsid, ServerMessage::HealthChanged {
+                            hp: character.hp, mp: character.mp,
+                        }));
+                    }
+                }
+                crate::magic::decay_shield_on_hit(&mut guard, vsid, attack, &mut direct, &mut broadcast);
+                if died {
+                    crate::pk::handle_player_death(&mut guard, vsid, &mut direct, &mut broadcast, &mut logs);
+                } else {
+                    crate::magic::counter_attack_cast(
+                        &mut guard, vsid, crate::state::MagicTargetRef::Monster(id),
+                        &mut direct, &mut broadcast,
+                    );
                 }
                 continue;
             }

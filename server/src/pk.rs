@@ -14,7 +14,7 @@ use crate::lock_ext::LockExt;
 use crate::net::{push_log, send, send_now, SharedLog, SharedState};
 use crate::state::{Character, CharacterItem, RuntimeState, Stage};
 use rustcrystal_common::data::{bind_mode, IniConfig, MapInfoEntry};
-use rustcrystal_common::protocol::{ClientMessage, ObjectItemPacket, ServerMessage};
+use rustcrystal_common::protocol::{ObjectItemPacket, ServerMessage};
 use std::path::Path;
 
 /// C# `AttackMode`（`Shared/Enums.cs:992`）。
@@ -100,14 +100,14 @@ pub fn map_no_fight(guard: &RuntimeState, map: &str) -> bool {
     map_entry(guard, map).map(|m| m.no_fight).unwrap_or(false)
 }
 
-fn character_of(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
+pub(crate) fn character_of(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
     let session = guard.sessions.get(&session_id)?;
     let account = session.account.as_ref()?;
     guard.accounts.get(account)?
         .characters.iter().find(|c| Some(c.index) == session.char_index)
 }
 
-fn character_of_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Character> {
+pub(crate) fn character_of_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Character> {
     let session = guard.sessions.get(&session_id)?;
     let account = session.account.clone()?;
     let index = session.char_index?;
@@ -181,16 +181,20 @@ pub fn is_attack_target(guard: &RuntimeState, attacker_sid: u64, victim_sid: u64
         attack_mode::ALL => true,
         attack_mode::GROUP => !same_group(guard, attacker_sid, victim_sid),
         attack_mode::GUILD => !same_guild(guard, attacker_sid, victim_sid),
-        attack_mode::ENEMY_GUILD => false, // 无行会敌对关系表
+        // C#：`MyGuild != null && MyGuild.IsEnemy(attacker.MyGuild)`（ victim 行会在战）。
+        attack_mode::ENEMY_GUILD => {
+            let victim_gi = crate::social::session_guild_index(guard, victim_sid);
+            let attacker_gi = crate::social::session_guild_index(guard, attacker_sid);
+            matches!((victim_gi, attacker_gi),
+                (Some(v), Some(a)) if v != a && guard.guild_at_war(v, a))
+        }
         attack_mode::PEACE => false,
         attack_mode::RED_BROWN => victim.pk_points >= 200 || guard.time_ms < victim.brown_until_ms,
         _ => true,
     }
 }
 
-/// C# `PlayerObject.IsFriendlyTarget(HumanObject ally)`（`PlayerObject.cs:5329`）：
-/// 目标（治疗/增益的承受者）与施法者 `ally` 是否友方。行会敌对关系表未接入，
-/// `EnemyGuild` 分支按 `MyGuild != null`（当前无行会系统）恒为 false。
+/// C# `PlayerObject.IsFriendlyTarget(HumanObject ally)`（`PlayerObject.cs:5329`）。
 pub fn is_friendly_target(guard: &RuntimeState, target_sid: u64, ally_sid: u64) -> bool {
     if target_sid == ally_sid {
         return true;
@@ -202,7 +206,17 @@ pub fn is_friendly_target(guard: &RuntimeState, target_sid: u64, ally_sid: u64) 
         attack_mode::GROUP => same_group(guard, target_sid, ally_sid),
         attack_mode::RED_BROWN => target.pk_points < 200 && guard.time_ms > target.brown_until_ms,
         attack_mode::GUILD => same_guild(guard, target_sid, ally_sid),
-        attack_mode::ENEMY_GUILD => false,
+        // C#：`MyGuild != null && !MyGuild.IsEnemy(ally.MyGuild)`（目标行会在且未与施法者行会开战）。
+        attack_mode::ENEMY_GUILD => {
+            let target_gi = crate::social::session_guild_index(guard, target_sid);
+            let ally_gi = crate::social::session_guild_index(guard, ally_sid);
+            match (target_gi, ally_gi) {
+                (Some(t), Some(a)) => t == a || !guard.guild_at_war(t, a),
+                // C# `MyGuild.IsEnemy(null)` 恒 false → 无行会一方视为友方。
+                (Some(_), None) => true,
+                _ => false,
+            }
+        }
         attack_mode::ALL => false,
         attack_mode::PEACE => true,
         _ => true,
@@ -522,6 +536,39 @@ pub fn handle_player_death(
                         killer.pk_points = killer.pk_points.saturating_add(100);
                         killer.pk_point_at_ms = now;
                     }
+                    // C# `Die:679-686`：击杀时 1/4 概率武器诅咒（`AddedStats[Stat.Luck]--`，
+                    // 下限 `Settings.MaxLuck * -1 = -10`）并刷新武器实例。
+                    let curse_roll = guard.rand() % 4;
+                    let cursed_weapon = match character_of_mut(guard, killer_sid) {
+                        Some(killer) => match killer.equipment[0].as_mut() {
+                            Some(w) if w.added_stat(rustcrystal_common::data::stat::LUCK) > -10
+                                && curse_roll == 0 => {
+                                w.add_stat(rustcrystal_common::data::stat::LUCK, -1);
+                                Some(w.unique_id)
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let Some(uid) = cursed_weapon {
+                        let text = guard.text("WeaponHasBeenCursed");
+                        let text = if text == "WeaponHasBeenCursed" {
+                            "你的武器被诅咒了。".to_string()
+                        } else {
+                            text
+                        };
+                        direct.push((killer_sid, ServerMessage::Chat { message: text, chat_type: 1 }));
+                        if let Some(w) = character_of(guard, killer_sid)
+                            .and_then(|c| c.equipment[0].as_ref())
+                            .filter(|w| w.unique_id == uid)
+                        {
+                            let slots_len = guard.entities.items.get(&w.item_index)
+                                .map(|i| i.slots as usize).unwrap_or(0);
+                            direct.push((killer_sid, ServerMessage::RefreshItem {
+                                item: crate::items::item_view(guard, w), slots_len,
+                            }));
+                        }
+                    }
                     let killer_name = character_of(guard, killer_sid).map(|c| c.name.clone()).unwrap_or_default();
                     direct.push((killer_sid, ServerMessage::Chat {
                         message: format!("你杀了 {victim_name}"), chat_type: 1,
@@ -723,6 +770,7 @@ pub fn cancel_reincarnation(state: &SharedState, session_id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustcrystal_common::protocol::ClientMessage;
 
     #[test]
     fn pk_config_loads_crystal_setup_ini() {
@@ -1131,5 +1179,71 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
             ClientMessage::GuildWarReturn { name: "战乙会".into() }, 10, &shared, &logs);
         let guard = shared.lock_recover();
         assert!(guard.guild_at_war(0, 1));
+    }
+
+    /// C# `IsAttackTarget/IsFriendlyTarget` 的 `EnemyGuild` 分支：
+    /// 仅对「宣战中的行会」成员可攻击；交战期间治疗/增益不可及。
+    #[test]
+    fn enemy_guild_mode_targets_only_warring_guilds() {
+        let mut state = war_kill_state(false, false);
+        character_of_mut(&mut state, 10).unwrap().a_mode = attack_mode::ENEMY_GUILD;
+        assert!(!is_attack_target(&state, 10, 20), "未开战时 EnemyGuild 不可攻击对方行会");
+        assert!(is_friendly_target(&state, 20, 10), "未开战时 EnemyGuild 视对方为友方");
+        assert!(state.go_to_war(0, 1, 0), "登记行会战");
+        assert!(is_attack_target(&state, 10, 20), "开战后 EnemyGuild 可攻击对方行会");
+        assert!(!is_friendly_target(&state, 20, 10), "开战后 EnemyGuild 不再视为友方");
+        // 行会战到期 → 恢复未开战状态。
+        let mut guard_state = state;
+        guard_state.time_ms = crate::state::GUILD_WAR_TIME_MS + 1;
+        assert_eq!(guard_state.expire_guild_wars(guard_state.time_ms).len(), 1);
+        assert!(!is_attack_target(&guard_state, 10, 20), "战争到期后不可再攻击");
+        assert!(is_friendly_target(&guard_state, 20, 10));
+    }
+
+    /// C# `Die:679-686`：PK 击杀 1/4 概率武器诅咒（`AddedStats[Stat.Luck]--`，下限 -10）。
+    #[test]
+    fn pk_kill_can_curse_weapon_luck() {
+        let mut state = war_kill_state(false, false);
+        state.time_ms = 1_000;
+        {
+            let k = character_of_mut(&mut state, 10).unwrap();
+            k.equipment[0] = Some(crate::state::CharacterItem {
+                unique_id: 77, item_index: 1, count: 1,
+                current_dura: 1000, max_dura: 1000, ..Default::default()
+            });
+        }
+        let mut cursed = false;
+        for _ in 0..60 {
+            {
+                // 重置受害者：棕名/PK 保护会让诅咒结算整段跳过（与 C# 一致）。
+                let now = state.time_ms;
+                let v = character_of_mut(&mut state, 20).unwrap();
+                v.dead = false;
+                v.hp = 100;
+                v.brown_until_ms = 0;
+                v.pk_points = 0;
+                v.last_hitter = 100;
+                v.last_hit_at_ms = now + 1;
+            }
+            let mut direct = Vec::new();
+            let mut broadcast = Vec::new();
+            let mut logs = Vec::new();
+            handle_player_death(&mut state, 20, &mut direct, &mut broadcast, &mut logs);
+            let luck = character_of(&state, 10).unwrap()
+                .equipment[0].as_ref().unwrap()
+                .added_stat(rustcrystal_common::data::stat::LUCK);
+            assert!(luck >= -10, "武器幸运下限 -10：{luck}");
+            if luck < 0 {
+                cursed = true;
+                assert!(direct.iter().any(|(_, m)| matches!(m,
+                    ServerMessage::Chat { message, .. } if message.contains("诅咒"))),
+                    "武器被诅咒应提示：{direct:?}");
+                assert!(direct.iter().any(|(_, m)| matches!(m, ServerMessage::RefreshItem { .. })),
+                    "武器诅咒应刷新 S.RefreshItem");
+                break;
+            }
+            state.time_ms += 1_000;
+        }
+        assert!(cursed, "60 次击杀内应出现武器诅咒（1/4 概率）");
     }
 }

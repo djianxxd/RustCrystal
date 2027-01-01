@@ -272,6 +272,7 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {  
         identified: item.identified,
         cursed: item.cursed,
         wedding_ring: item.wedding_ring,
+        added_stats: item.added_stats.clone(),
     }).unwrap_or_else(|| UserItemView {
         unique_id: item.unique_id,
         item_index: item.item_index,
@@ -287,6 +288,7 @@ pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {  
         identified: item.identified,
         cursed: item.cursed,
         wedding_ring: item.wedding_ring,
+        added_stats: item.added_stats.clone(),
     })
 }
 
@@ -1081,6 +1083,70 @@ pub fn use_item(state: &SharedState, session_id: u64, unique_id: u64) {
                     });
                     success = true;
                 }
+                3 => {
+                    // C# PlayerObject.cs:6727-6733 `case 3: //BenedictionOil`：
+                    // `TryLuckWeapon`（`HumanObject.cs:993-1050`）失败路径不消耗。
+                    // 先掷骰再取角色可变借用（避免借用冲突；幸运模数在拿到 total 后再取）。
+                    let curse_roll = guard.rand() % 20;
+                    let luck_roll_raw = guard.rand();
+                    let outcome = {
+                        let Some(character) = account.as_ref()
+                            .and_then(|name| guard.accounts.get_mut(name))
+                            .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == index))
+                        else { return };
+                        match character.equipment[0].as_mut() {
+                            // C#：无武器 → `Enqueue(p); return;`（不消耗）。
+                            None => None,
+                            Some(weapon) => {
+                                // C#：`AddedStats[Stat.Luck] >= 7` 或 `Bind.DontUpgrade` → 失败不消耗。
+                                let luck_key = rustcrystal_common::data::stat::LUCK;
+                                let cur_luck = weapon.added_stat(luck_key);
+                                if cur_luck >= 7
+                                    || (info.bind & rustcrystal_common::data::bind_mode::DONT_UPGRADE) != 0 {
+                                    None
+                                } else {
+                                    // C# `Settings.MaxLuck = 10`：诅咒下限 -10。
+                                    let total_luck = (cur_luck + info.luck).max(1);
+                                    let cursed = cur_luck > -10 && curse_roll == 0;
+                                    let lucky = !cursed
+                                        && (cur_luck <= 0 || luck_roll_raw % (10 * total_luck) as u32 == 0);
+                                    if cursed {
+                                        weapon.add_stat(luck_key, -1);
+                                        Some(("WeaponCurse", 1u8))
+                                    } else if lucky {
+                                        weapon.add_stat(luck_key, 1);
+                                        Some(("WeaponLuck", 3u8))
+                                    } else {
+                                        Some(("WeaponNoEffect", 3u8))
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let Some((text_key, chat_type)) = outcome else {
+                        to_session.push(fail());
+                        guard.save_session(session_id);
+                        drop(guard);
+                        deliver(state, session_id, to_session);
+                        return;
+                    };
+                    to_session.push(ServerMessage::Chat {
+                        message: guard.text(text_key), chat_type,
+                    });
+                    // C# `Enqueue(new S.RefreshItem { Item = item })`：刷新武器实例（Luck 变化）。
+                    if let Some(w) = account.as_ref()
+                        .and_then(|name| guard.accounts.get(name))
+                        .and_then(|a| a.characters.iter().find(|c| Some(c.index) == index))
+                        .and_then(|c| c.equipment[0].as_ref())
+                    {
+                        let slots_len = guard.entities.items.get(&w.item_index)
+                            .map(|i| i.slots as usize).unwrap_or(0);
+                        to_session.push(ServerMessage::RefreshItem {
+                            item: item_view(&guard, w), slots_len,
+                        });
+                    }
+                    success = true;
+                }
                 4 | 5 => {
                     // C# PlayerObject.cs:6731-6770：修理油 / 战神油——修复武器并发 `S.ItemRepaired`。
                     let Some(character) = account.as_ref()
@@ -1759,6 +1825,81 @@ mod tests {
                 "持久已满不消耗修理油");
         }
     }
+
+    /// C# `HumanObject.TryLuckWeapon`（`HumanObject.cs:993-1050`，祝福油 Scroll Shape 3）：
+    /// 无武器/已到 +7/`DontUpgrade` 不消耗；其余 1/20 诅咒（下限 -10）、
+    /// `Luck<=0` 或 1/(10×总幸运) 幸运，均刷新 `S.RefreshItem`。
+    #[test]
+    fn use_item_benediction_oil_try_luck_weapon() {
+        let state = test_state();
+        // 1) 无武器：失败不消耗。
+        let rx = use_item_env(&state, 709, |_| {});
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::UseItem { success: false, .. })));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.accounts.get("p").unwrap().characters[0].inventory[0].is_some(),
+                "无武器不消耗祝福油");
+        }
+        // 2) 武器 Luck 已到 +7：失败不消耗（C# `>= 7`）。
+        let rx = use_item_env(&state, 709, |c| {
+            c.equipment[0] = Some(CharacterItem {
+                unique_id: 99, item_index: 1, count: 1,
+                current_dura: 1000, max_dura: 1000,
+                added_stats: vec![(rustcrystal_common::data::stat::LUCK, 7)],
+                ..Default::default()
+            });
+        });
+        crate::items::use_item(&state, 1, 11);
+        let messages = drain(&rx);
+        assert!(messages.iter().any(|m| matches!(m, ServerMessage::UseItem { success: false, .. })));
+        {
+            let guard = state.lock().unwrap();
+            let w = guard.accounts.get("p").unwrap().characters[0].equipment[0].as_ref().unwrap();
+            assert_eq!(w.added_stat(rustcrystal_common::data::stat::LUCK), 7);
+            assert!(guard.accounts.get("p").unwrap().characters[0].inventory[0].is_some(),
+                "+7 上限不消耗祝福油");
+        }
+        // 3) 反复使用：Luck 只能在 [-10, 7] 区间变化，成功使用会消耗油并刷新 S.RefreshItem。
+        let mut changed = false;
+        let mut luck = 0i32;
+        for _ in 0..300 {
+            let cur = luck;
+            let rx = use_item_env(&state, 709, |c| {
+                // 到 +7 后归零重测（绕开上限失败分支）。
+                let start = if cur >= 7 { 0 } else { cur };
+                c.equipment[0] = Some(CharacterItem {
+                    unique_id: 99, item_index: 1, count: 1,
+                    current_dura: 1000, max_dura: 1000,
+                    added_stats: if start == 0 {
+                        Vec::new()
+                    } else {
+                        vec![(rustcrystal_common::data::stat::LUCK, start)]
+                    },
+                    ..Default::default()
+                });
+            });
+            crate::items::use_item(&state, 1, 11);
+            let messages = drain(&rx);
+            let guard = state.lock().unwrap();
+            let c = guard.accounts.get("p").unwrap().characters[0].clone();
+            let Some(w) = c.equipment[0].as_ref() else { break };
+            luck = w.added_stat(rustcrystal_common::data::stat::LUCK);
+            assert!((-10..=7).contains(&luck), "武器幸运应在 [-10,7]：{luck}");
+            if luck != 0 {
+                changed = true;
+                assert!(messages.iter().any(|m| matches!(m, ServerMessage::RefreshItem { .. })),
+                    "幸运变化应刷新 S.RefreshItem：{:?}", messages);
+                assert!(messages.iter().any(|m| matches!(m, ServerMessage::UseItem { success: true, .. })));
+                // 幸运变化后油已被消耗（背包槽 0 为空）。
+                assert!(c.inventory[0].is_none(), "成功使用应消耗祝福油");
+                break;
+            }
+        }
+        assert!(changed, "300 次内武器幸运应发生变化（原版 1/20 诅咒 + 高概率幸运）");
+    }
+
 
     /// C# `ItemType.Scroll.Shape==6`（复活卷轴，PlayerObject.cs:6772-6783）：
     /// 死亡时原地满血满蓝复活（`Revive(MaxHealth, true)`），广播 `ObjectRevived`。

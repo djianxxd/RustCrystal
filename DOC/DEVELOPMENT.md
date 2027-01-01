@@ -581,3 +581,16 @@ C# 真值源：`HumanObject.LevelMagic:7000-7018`（师徒加成 → 满级 exp=
 - 英雄技能键（`Key>16`）：`set_magic_key` 已按 C# 处理（英雄未实现时忽略 `Key>16`/`OldKey>16`），本轮确认对齐并记录。
 - 测试：`skill_gain_multiplier_scales_magic_experience_like_csharp`（Buff+2 → ×3、佩戴特殊_技能物品 → ×5、满级 255×5 回绕 251 升级余 51）、`guild_war_and_fight_map_kills_are_law_protected`（普通击杀 +100、行会战/FIGHT 击杀 0 点 + 受法律保护）、`guild_war_return_deducts_gold_and_expires`（扣款 3000、重复宣战拒绝、到期清理、可再战）。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **407** 项（client 103、common 58、guiedit 24、microgateway 30、server 178、tools 14）。
+
+### 阶段 40 续十三：PK 收尾——行会敌对/宠物模式 AI 与祝福油诅咒/幸运机制
+
+C# 真值源：`PlayerObject.IsAttackTarget(MonsterObject):5297-5330`（宠物打玩家：主人链 `LastHitter` + 主人 `AMode` + 安全区）、`PlayerObject.Die:679-686`（PK 击杀 1/4 概率武器诅咒）、`HumanObject.TryLuckWeapon:993-1050`（祝福油：无武器/`Luck>=7`/`Bind.DontUpgrade` 失败不消耗；`Luck > -10 && Next(20)==0` 诅咒、`Luck<=0 || Next(10*GetTotal(Luck))==0` 幸运，成功发 `S.RefreshItem`）、`UserItem.AddedStats`（version>84：`i32 count` + `u8 key, i32 value`，`Stat.Luck=15`）。
+
+- `common/src/protocol.rs`：`UserItemView` 新增 `added_stats: Vec<(u8, i32)>` 与 `luck()`（key 15）；`encode_csharp_user_item`/`decode_csharp_user_item` 按 C# `AddedStats` 序列化对齐（替换原固定 `i32 0`）。
+- `server/src/state.rs`：`CharacterItem.added_stats` + `added_stat()/add_stat()`（持久化第 10 列 `key_value,...`，旧档向后兼容）；`CharacterDerived` 装备聚合补 `luck += item.added_stat(stat::LUCK)`（对应 C# `GetTotal(Luck)` 装备键）。
+- `server/src/world.rs`：新增 `pet_player_target`——主人链（宠物锁定 / victim 被 master 打过 / master 被 victim 打过）+ 主人 `AMode`（Group 不打同组、Guild 恒可打、EnemyGuild/Peace 不打、RedBrown 只打红棕名）+ 双方安全区与隐身过滤；宠物攻击玩家走 `ObjectAttack/ObjectStruck/DamageIndicator/Struck`，清空 `last_hitter`（C# 宠物攻击不设棕名/PK 链），死亡 `handle_player_death` 不走玩家 PK 结算；无怪物目标时距离 >1 追击一格。
+- `server/src/pk.rs` `handle_player_death`：PK 击杀 +100 后按 C# `Next(4)==0` 掷武器诅咒——`equipment[0]` 存在、`added_stat(LUCK) > -10` 时 `add_stat(LUCK, -1)` 并广播 `S.RefreshItem` 与 `WeaponHasBeenCursed` 提示。
+- `server/src/items.rs`：Scroll `shape 3`（祝福油）按 `TryLuckWeapon` 全量对齐——无武器/`luck>=7`/`DONT_UPGRADE` 静默失败不消耗油；否则诅咒（1/20，限 `luck > -10`）、幸运（`luck<=0` 或 `rand()%10*max(1,luck)==0`，限 `luck<10`）、无效果三选一；成功改 `AddedStats[LUCK]` 并发 `RefreshItem`（C# `S.RefreshItem` 对应 `UserItem` 全量刷新）。
+- `server/src/pk.rs` `is_attack_target/is_friendly_target` ENEMY_GUILD 分支接入行会战判定（`guild_at_war`，无行会一方视为友方，对应 C# `IsEnemy(null)=false`）。
+- 测试：`pet_attacks_players_per_master_link_and_attack_mode`（无主人链不打、主人被打后按 ALL 模式攻击且不写 PK 链）、`enemy_guild_mode_targets_only_warring_guilds`（ENEMY_GUILD 只打在战行会）、`pk_kill_can_curse_weapon_luck`（60 次循环重置受害者，诅咒区间 [-10,7] 且发 RefreshItem）、`use_item_benediction_oil_try_luck_weapon`（无武器/+7 上限不消耗；300 次循环 luck ∈ [-10,7] 且变化时 RefreshItem/油被消耗）。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **411** 项（client 103、common 58、guiedit 24、microgateway 30、server 182、tools 14）。
