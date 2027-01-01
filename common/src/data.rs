@@ -619,6 +619,8 @@ pub struct ItemInfo {
     pub sc_rate_percent: i32,
     pub attack_speed_rate_percent: i32,
     pub hp_steal: i32,
+    /// `Items."属性_挖矿速度%"`（C# `Stat.MineRatePercent`）：挖矿产出几率加成。
+    pub mine_rate_percent: i32,
     /// `Items."镶嵌孔数"`（C# `ItemInfo.Slots`），决定 `UserItem.Save` 中 `Slots.Length`。
     pub slots: u8,
     /// `Items."需要鉴定"`（C# `ItemInfo.NeedIdentify`）。
@@ -1119,7 +1121,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
          \"绑定_死亡不掉落\",\"绑定_不可丢弃\",\"绑定_不可出售\",\"绑定_不可存仓\",\"绑定_不可交易\", \
          \"绑定_不可修理\",\"绑定_不可升级\",\"绑定_丢弃销毁\",\"绑定_死亡破碎\",\"绑定_装备绑定\", \
          \"绑定_不可特修\",\"绑定_不可婚戒\",\"绑定_不可租借\",\"绑定_不可分解\",\"绑定_不可邮寄\", \
-         \"绑定_英雄不可用\",\"绑定_英雄专用\",\"可挖矿\" FROM \"Items\""
+         \"绑定_英雄不可用\",\"绑定_英雄专用\",\"可挖矿\",\"属性_挖矿速度%\" FROM \"Items\""
     ).map_err(|e| format!("查询 Items 失败：{e}"))?;
     let rows = stmt.query_map([], |row| {
         let g = |i: usize| db_i64(row, i) as i32;
@@ -1189,6 +1191,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
                 })
             },
             can_mine: g(74) != 0,
+            mine_rate_percent: g(75),
         })
     }).map_err(|e| e.to_string())?;
     for row in rows {
@@ -2223,6 +2226,8 @@ pub mod stat {
     pub const EXP_RATE_PERCENT: u8 = 100;
     pub const ITEM_DROP_RATE_PERCENT: u8 = 101;
     pub const GOLD_DROP_RATE_PERCENT: u8 = 102;
+    /// C# `Stat.MineRatePercent`：挖矿产出几率加成（`Next(100) < DropRate + MineRatePercent`）。
+    pub const MINE_RATE_PERCENT: u8 = 103;
     pub const SKILL_GAIN_MULTIPLIER: u8 = 107;
     pub const DAMAGE_REDUCTION_PERCENT: u8 = 124;
     /// C# `Stat.ManaPenaltyPercent`：全部技能额外蓝耗百分比（MagicBooster/EnergyShield 等 Buff）。

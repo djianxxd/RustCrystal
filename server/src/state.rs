@@ -1305,6 +1305,8 @@ pub struct CharacterDerived {
     pub mana_penalty_percent: i32,
     /// C# `Stat.DamageReductionPercent`：受击伤害减免百分比（MagicShield / ElementalBarrier）。
     pub damage_reduction_percent: i32,
+    /// C# `Stat.MineRatePercent`：挖矿产出几率加成（装备 + Buff 聚合）。
+    pub mine_rate_percent: i32,
     pub bag_weight: i32,
     pub wear_weight: i32,
     pub hand_weight: i32,
@@ -2000,7 +2002,7 @@ impl RuntimeState {
             health_recovery: 0, spell_recovery: 0, poison_recovery: 0,
             holy: 0, freezing: 0, poison_attack: 0,
             teleport_mana_penalty_percent: 0, mana_penalty_percent: 0,
-            damage_reduction_percent: 0,
+            damage_reduction_percent: 0, mine_rate_percent: 0,
             bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
             cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
             max_experience: 0, exp: character.exp,
@@ -2059,6 +2061,7 @@ impl RuntimeState {
             d.crit += info.crit_rate;
             d.crit_damage += info.crit_damage;
             d.lifesteal += info.hp_steal;
+            d.mine_rate_percent += info.mine_rate_percent;
             hp_pct += info.hp_rate_percent;
             mp_pct += info.mp_rate_percent;
             ac_pct += info.ac_rate_percent;
@@ -2133,6 +2136,7 @@ impl RuntimeState {
                     stat::HP_RATE_PERCENT => hp_pct += value,
                     stat::MP_RATE_PERCENT => mp_pct += value,
                     stat::DAMAGE_REDUCTION_PERCENT => damage_reduction_percent += value,
+                    stat::MINE_RATE_PERCENT => d.mine_rate_percent += value,
                     stat::MANA_PENALTY_PERCENT => mana_penalty_percent += value,
                     stat::TELEPORT_MANA_PENALTY_PERCENT => {
                         teleport_mana_penalty_percent += value;

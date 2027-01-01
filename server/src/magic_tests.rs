@@ -6110,6 +6110,45 @@
     }
 
     #[test]
+    fn mining_payout_applies_mine_rate_percent_bonus() {
+        // C# `Attack:3398`：`Next(100) < (Mine.DropRate + Stats[Stat.MineRatePercent])`。
+        // MineRatePercent（C# Stat=103，装备 `属性_挖矿速度%` + Buff stats 103 聚合）并入产出掷骰。
+        let mut guard = test_guard();
+        mining_setup(&mut guard);
+        // 产出段只 50% 命中（drop_rate=50），叠加 Buff 的 MineRatePercent=50 后必中。
+        guard.mine_sets[0].drop_rate = 50;
+        let mut c = base_character(1, "战士", 0, 35, 20, 20);
+        c.equipment = vec![pickaxe()];
+        c.buffs.push(crate::state::CharacterBuff {
+            buff_type: 255,
+            object_id: 1,
+            expire_time_ms: 60_000,
+            infinite: false,
+            paused: false,
+            caster_name: "测试".into(),
+            caster_object_id: 1,
+            stats: vec![(rustcrystal_common::data::stat::MINE_RATE_PERCENT, 50)],
+            values: Vec::new(),
+            flag_for_removal: false,
+            last_time_ms: 0,
+            next_time_ms: 0,
+        });
+        let _rx = add_character(&mut guard, "warrior", c, 1, 7);
+        let derived = guard.derived_stats(&guard.accounts["warrior"].characters[0]);
+        assert_eq!(derived.mine_rate_percent, 50,
+            "Buff 的 MineRatePercent(103) 应聚合进派生属性（鹤嘴锄数据库挖矿加成为 0）");
+        crate::world::mining_attempt(
+            &mut guard, 1, Some("warrior".into()), Some(1), 7,
+            21, 20, 2, &mut Vec::new(), &mut Vec::new(),
+        );
+        let character = &guard.accounts.get("warrior").unwrap().characters[0];
+        let ore = character.inventory.iter().flatten()
+            .find(|i| i.item_index == 827);
+        assert!(ore.is_some(),
+            "DropRate(50) + MineRatePercent(50) = 100 应必中产出段把金矿(827)放入背包");
+    }
+
+    #[test]
     fn mining_exhausted_spot_regens_stones() {
         // C# `Attack:3406-3413`：StonesLeft 耗尽后按 SpotRegenRate 分钟再生随机 MaxStones。
         let mut guard = test_guard();

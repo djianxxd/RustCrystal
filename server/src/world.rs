@@ -1460,8 +1460,11 @@ pub fn mining_attempt(
                     kind: crate::state::PendingMagicKind::Mine { x: px, y: py },
                 });
             }
-            // C# `Attack:3397-3402`：`Next(100) < DropRate + MineRatePercent` 产出矿石。
-            let mine_rate_percent = 0; // C# `Stats[Stat.MineRatePercent]`：Rust 属性表未建模。
+            // C# `Attack:3397-3402`：`Next(100) < DropRate + Stats[Stat.MineRatePercent]` 产出矿石。
+            let mine_rate_percent = guard.accounts.get(account)
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
+                .map(|c| guard.derived_stats(c).mine_rate_percent)
+                .unwrap_or(0);
             if (guard.rand() as i32 % 100) < mine_set.drop_rate as i32 + mine_rate_percent {
                 crate::items::mine_payout(
                     guard, account, char_index.unwrap_or(0), session_id, set_index, to_session,
