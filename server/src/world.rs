@@ -303,6 +303,7 @@ pub(crate) fn build_monster(
         operate_time_ms: 0,
         forced_target_session: None,
         alive_until_ms: 0,
+        exp_owner_session: None,
     }
 }
 
@@ -1911,7 +1912,7 @@ fn tick_active(state: &SharedState) -> Vec<String> {
                             object_id: tid, x: tx, y: ty, direction: dir, kind: 0,
                         });
                         broadcast.push(ServerMessage::ObjectRemove { object_id: tid });
-                        crate::items::roll_drops(&mut guard, &name, tx, ty, 0, tlevel, rarity, &mut broadcast);
+                        crate::items::roll_drops(&mut guard, &name, tx, ty, 0, tlevel, rarity, None, &mut broadcast);
                         logs.push(format!("[召唤] 召唤兽击杀了 {name}"));
                     }
                 } else {
@@ -1982,6 +1983,31 @@ fn tick_active(state: &SharedState) -> Vec<String> {
     }
     // 兜底：召唤兽自毁等宠物段产生的广播在无怪物分片（chunks 为空或提前中止）时
     // 也必须发出，否则 ObjectDied/ObjectRemove 会滞留到下一次 tick。
+    // C# `ItemObject.Process`：地面掉落物 `ExpireTime` 到期删除并广播 `ObjectRemove`。
+    {
+        let expired: Vec<u32> = {
+            let mut guard = state.lock_recover();
+            if guard.current_map != current_map { Vec::new() } else {
+                let now = guard.time_ms;
+                let ids: Vec<u32> = guard.world.ground_items.iter()
+                    .filter(|(_, item)| item.expire_time_ms != 0 && now >= item.expire_time_ms)
+                    .map(|(id, _)| *id).collect();
+                for id in &ids {
+                    guard.world.ground_items.remove(id);
+                }
+                ids
+            }
+        };
+        if !expired.is_empty() {
+            let mut guard = state.lock_recover();
+            if guard.current_map == current_map {
+                let messages: Vec<ServerMessage> = expired.into_iter()
+                    .map(|id| ServerMessage::ObjectRemove { object_id: id })
+                    .collect();
+                broadcast_locked(&mut guard, messages, None);
+            }
+        }
+    }
     if !broadcast.is_empty() {
         let mut guard = state.lock_recover();
         if guard.current_map == current_map {

@@ -26,7 +26,7 @@
 - [~] 攻击模式与 PK：服务端已对齐 `ChangeAMode`/`ChangePMode`（六分支 `IsAttackTarget`）、玩家间 `ACAgility` 命中/防御/暴击伤害、+100 PK 点、棕名/黄名/红名颜色与 12 秒衰减、`Setup.ini [PKTown]` 红名监狱、守卫攻击红名与安全区免伤；客户端已接入 `Ctrl + H` 攻击模式循环（Peace→Group→Guild→EnemyGuild→RedBrown→All，300ms 节流）、`Ctrl + A` 宠物模式循环（Both→MoveOnly→AttackOnly→None→FocusMasterTarget，500ms 节流）、`S.ChangeAMode`/`S.ChangePMode` 原版提示文案；行会敌对/宠物模式 AI 与武器诅咒/祝福油数值机制未接入。
 - [ ] 怪物特殊 AI：`Server/MirObjects/Monsters/*.cs` 中 200+ 特殊怪（BOSS 阶段、召唤、远程、毒素、麻痹、冰冻、反伤、爆炸、分裂、遁地等），目前只实现通用近战/远程与中毒。
 - [~] 死亡/复活流程：服务端已对齐 `S.Death`/`S.ObjectDied`、`DeathDrop`（装备 1/30、背包堆叠 `RandomomRange(10,8)`、单件 1/10）与 `RedDeathDrop`（PK>200 背包全掉）、`C.TownRevive`→`S.MapChanged`/`S.Revived`/`S.ObjectRevived`（红名进 PK 监狱）及 `DontDeathdrop`/`BreakOnDeath`/`WeddingRing` 保护；客户端已接入 `S.Death` 后 Die→Dead 死亡动画、动画结束弹原版 DiedTip 城镇复活确认框（Yes 发 `C.TownRevive`）、死亡期间禁止移动/攻击/施法、`S.Revived` 复活特效与 `S.ObjectRevived` 复活动作（其他玩家死亡后保留尸体对象待原地复活）、复生术 `S.RequestReincarnation` 确认框（Yes 发 `C.AcceptReincarnation`）与 `S.CancelReincarnation` 关闭、`S.ColourChanged`/`S.ObjectColourChanged` 名字颜色、`S.ObjectHidden` 半透明隐身；服务端进游戏补发自己的 `ColourChanged`，视野同步补发其他玩家的 `ObjectColourChanged`；租赁/封印保护与死亡后原地复活药水等交互未实现。
-- [ ] 掉落归属、组队分配、金币/经验组队加成，掉落物超时清理。
+- [~] 掉落归属、组队分配、经验组队加成与掉落物超时清理已于 2027-01-01 续十落地（`GroundItem.owner_session` 60 秒归属拾取校验含同组豁免、`ReduceExp` 等级差衰减 + `partyExpRate` 按 `DataRange(16)` 内等级比例分摊、地面掉落 30 分钟/死亡掉落 120 分钟超时删除）；金币组队加成（C# 无此机制，金币默认不掉落直接入击杀者包的 `DropGold=false` 路径）未接入。
 - [ ] 宠物/英雄战斗 AI、`ObjectHarvest` 采集。
 
 ### 3. 学习技能

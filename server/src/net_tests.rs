@@ -854,6 +854,7 @@
             guard.world.ground_items.insert(oid, crate::state::GroundItem {
                 object_id: oid, item, name: "木剑".into(), image: 54, grade: 2,
                 x: px, y: py, from_monster: true, is_gold: false, gold_amount: 0,
+                owner_session: None, owner_until_ms: 0, expire_time_ms: 0,
             });
             (oid, unique)
         };
@@ -1180,6 +1181,7 @@
                 object_id: oid, item: Default::default(), name: "金币×120".into(),
                 image: 0, grade: 0, x: px, y: py, from_monster: true,
                 is_gold: true, gold_amount: 120,
+                owner_session: None, owner_until_ms: 0, expire_time_ms: 0,
             });
             oid
         };
@@ -3160,6 +3162,7 @@
                 enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
                 forced_target_session: None,
                 alive_until_ms: 0,
+                exp_owner_session: None,
 
                 poisons: Vec::new(),
                 shock_time_ms: 0,
@@ -3477,6 +3480,7 @@
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
             forced_target_session: None,
             alive_until_ms: 0,
+            exp_owner_session: None,
 
             poisons: Vec::new(),
             shock_time_ms: 0,

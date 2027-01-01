@@ -748,19 +748,18 @@ pub fn process_poisons(
                 let owner_sid = last_owner.and_then(|(os, _)| os);
                 let owner_info = owner_sid.and_then(|os| {
                     let s = guard.sessions.get(&os)?;
-                    Some((s.account.clone()?, s.char_index?, s.object_id))
+                    Some((s.account.clone()?, s.char_index?))
                 });
-                if let Some((account, index, oid)) = owner_info {
+                if let Some((account, index)) = owner_info {
                     let luck = guard.accounts.get(&account)
                         .and_then(|a| a.characters.iter().find(|c| c.index == index))
                         .map(|c| guard.derived_stats(c).luck)
                         .unwrap_or(0);
-                    crate::items::roll_drops(guard, &name, x, y, luck, level, rarity, broadcast);
-                    let outcome = crate::items::grant_exp(guard, &account, index, oid, monster_exp);
-                    for message in outcome.messages {
-                        direct.push((owner_sid.unwrap_or(0), message));
-                    }
-                    broadcast.extend(outcome.broadcast);
+                    crate::items::roll_drops(guard, &name, x, y, luck, level, rarity,
+                        owner_sid, broadcast);
+                    crate::items::grant_monster_exp(
+                        guard, owner_sid.unwrap_or(0), monster_exp, Some(level),
+                        direct, broadcast);
                 }
                 logs.push(format!("[战斗] {name} 中毒身亡"));
             }
@@ -5350,16 +5349,12 @@ fn complete_wizard_magic(
                     .map(|c| guard.derived_stats(c).luck)
                     .unwrap_or(0);
                 crate::items::roll_drops(
-                    guard, &name, mx, my, luck, monster_level, rarity, broadcast,
+                    guard, &name, mx, my, luck, monster_level, rarity,
+                    Some(pending.caster_session), broadcast,
                 );
-                let outcome = crate::items::grant_exp(
-                    guard, &pending.caster_account, pending.caster_index,
-                    pending.caster_object_id, exp,
-                );
-                for message in outcome.messages {
-                    direct.push((pending.caster_session, message));
-                }
-                broadcast.extend(outcome.broadcast);
+                crate::items::grant_monster_exp(
+                    guard, pending.caster_session, exp, Some(monster_level),
+                    direct, broadcast);
                 logs.push(format!("[技能] 圣言术击杀了 {name}"));
             }
             grant_level(
@@ -7806,6 +7801,7 @@ pub(crate) fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direc
         operate_time_ms: 0,
         forced_target_session: None,
         alive_until_ms: 0,
+        exp_owner_session: None,
     }
 }
 
@@ -9234,9 +9230,12 @@ fn apply_magic_damage_monster_with(
     }
 
     let dealt = final_damage - armour;
-    let (name, exp, level, rarity, max_hp, hp_after, dead) = {
+    // C# `MonsterObject.Attacked`：每次命中更新 `LastHitter`（死亡时成为 `EXPOwner`，
+    // 决定掉落物归属与经验归属）。
+    let (name, exp, level, rarity, max_hp, hp_after, dead, exp_owner) = {
         let Some(monster) = guard.world.monsters.get_mut(&monster_id) else { return 0 };
         monster.hp -= dealt;
+        monster.exp_owner_session = Some(pending.caster_session);
         (
             monster.name.clone(),
             monster.exp,
@@ -9245,6 +9244,7 @@ fn apply_magic_damage_monster_with(
             monster.max_hp,
             monster.hp,
             monster.hp <= 0,
+            monster.exp_owner_session,
         )
     };
 
@@ -9263,16 +9263,12 @@ fn apply_magic_damage_monster_with(
         });
         broadcast.push(ServerMessage::ObjectRemove { object_id: monster_id });
         crate::items::roll_drops(
-            guard, &name, mx, my, caster_stats.luck, level, rarity, broadcast,
+            guard, &name, mx, my, caster_stats.luck, level, rarity,
+            exp_owner.or(Some(pending.caster_session)), broadcast,
         );
-        let outcome = crate::items::grant_exp(
-            guard, &pending.caster_account, pending.caster_index,
-            pending.caster_object_id, exp,
-        );
-        for message in outcome.messages {
-            direct.push((pending.caster_session, message));
-        }
-        broadcast.extend(outcome.broadcast);
+        crate::items::grant_monster_exp(
+            guard, exp_owner.unwrap_or(pending.caster_session), exp, Some(level),
+            direct, broadcast);
         logs.push(format!("[技能] 击杀 {name}"));
     } else {
         broadcast.push(ServerMessage::ObjectHealth {
@@ -9685,6 +9681,10 @@ fn legacy_effect(
     grant_level(guard, &snap.account, snap.char_index, object_id, snap.session_id, spell, direct);
 
     let mut total_exp = 0u32;
+    // 击杀归属（C# `EXPOwner`）与击杀怪物等级：经验入账用（等级差衰减 + 组队分摊）。
+    let mut exp_owner_sid = 0u64;
+    let mut exp_monster_level = None;
+
     let mut log_line: Option<String> = None;
 
     match effect {
@@ -9746,11 +9746,15 @@ fn legacy_effect(
             if let Some(tid) = legacy_resolve_target(guard, target_id, px, py, direction, 1) {
                 let monster_level = guard.world.monsters.get(&tid).map(|m| m.level).unwrap_or(1);
                 let poison_damage = (damage / 2).max(1);
-                if let Some((mname, exp, dead)) = crate::items::damage_monster(
+                if let Some((mname, exp, dead, exp_owner)) = crate::items::damage_monster(
                     guard, tid, poison_damage, object_id, direction,
                     monster_level, stats.luck, broadcast,
                 ) {
-                    total_exp = exp;
+                    if dead {
+                        total_exp = exp;
+                        exp_owner_sid = exp_owner.unwrap_or(snap.session_id);
+                        exp_monster_level = Some(monster_level);
+                    }
                     if !dead {
                         // 旧 Debuff 分类统一走真实中毒（绿色毒，3 跳）。
                         let poison = Poison {
@@ -9870,6 +9874,7 @@ fn legacy_effect(
                     operate_time_ms: 0,
                     forced_target_session: None,
                     alive_until_ms: 0,
+                    exp_owner_session: None,
                 };
                 guard.world.monsters.insert(pet_id, pet);
                 guard.world.occupancy_add(sx, sy);
@@ -9906,12 +9911,16 @@ fn legacy_effect(
                 for (i, tid) in targets.iter().enumerate() {
                     let monster_level = guard.world.monsters.get(tid).map(|m| m.level).unwrap_or(1);
                     let hit = if i == 0 { damage } else { (damage / 2).max(1) };
-                    if let Some((mname, exp, dead)) = crate::items::damage_monster(
+                    if let Some((mname, exp, dead, exp_owner)) = crate::items::damage_monster(
                         guard, *tid, hit, object_id, direction,
                         monster_level, stats.luck, broadcast,
                     ) {
-                        total_exp = total_exp.saturating_add(exp);
-                        if dead { killed.push(mname); }
+                        if dead {
+                            total_exp = total_exp.saturating_add(exp);
+                            exp_owner_sid = exp_owner.unwrap_or(snap.session_id);
+                            exp_monster_level = Some(monster_level);
+                            killed.push(mname);
+                        }
                     }
                 }
                 if stats.lifesteal > 0 {
@@ -9936,13 +9945,11 @@ fn legacy_effect(
     }
 
     if total_exp > 0 {
-        let outcome = crate::items::grant_exp(
-            guard, &snap.account, snap.char_index, object_id, total_exp,
+        crate::items::grant_monster_exp(
+            guard,
+            if exp_owner_sid != 0 { exp_owner_sid } else { snap.session_id },
+            total_exp, exp_monster_level, direct, broadcast,
         );
-        for message in outcome.messages {
-            direct.push((snap.session_id, message));
-        }
-        broadcast.extend(outcome.broadcast);
     }
     let _ = logs;
     log_line

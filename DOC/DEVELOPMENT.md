@@ -541,3 +541,15 @@ C# 真值源：`GameScene.UseMagic`（`Client/MirScenes/GameScene.cs:1640-1743`�
 - `client/src/ui.rs`：技能栏 slot 对切换型开启画绿色描边角标、激活型生效中（`weapon_spells`）画金色描边角标。
 - 测试：`client` 新增 `spell_toggle_ui_matches_crystal_use_magic`——被动无包、切换开→关（含 1s 节流忽略）、MP 不足提示不发包、MP 足够激活、`S.SpellToggle` 回包进入 `weapon_spells`。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **397** 项（client 103、common 58、guiedit 24、microgateway 30、server 168、tools 14）。
+
+### 阶段 40 续十：掉落归属、组队经验分配与掉落物超时清理
+
+C# 真值源：`MonsterObject.Drop/DropItem/DropGold`（`MonsterObject.cs:1094-1287`）——掉落物 `ItemObject.Owner = EXPOwner`、`OwnerTime = Envir.Time + Settings.Minute`（60 秒）；`PlayerObject.PickUp:8331` 归属校验 `Owner != null && Owner != this && !IsGroupMember(Owner)` 时提示 `CannotPickupNotOwner`；`PlayerObject.GainExp(uint, MapObject):860-904`——`ReduceExp`（等级超出怪物 10 级以上每级扣 `max(amount/15,1)`，最低 1）后组队按 `partyExpRate{1.0,1.3,...,2.2}` 取 `DataRange(16)` 内同图存活成员，按 `exp * rate * memberLevel / sumLevel` 分摊；`ItemObject.Process:135-141`——`ExpireTime` 到期删除（`ItemTimeOut=30` 分钟、死亡掉落 `PlayerDiedItemTimeOut=120` 分钟）、`Owner` 过期自动清除。
+
+- `server/src/state.rs`：`GroundItem` 新增 `owner_session`/`owner_until_ms`/`expire_time_ms`；`Monster` 新增 `exp_owner_session`（C# `EXPOwner`，每次受击更新）；常量 `ITEM_TIME_OUT_MS`/`PLAYER_DIED_ITEM_TIME_OUT_MS`/`DROP_OWNER_MS`。
+- `server/src/items.rs`：`roll_drops` 增 `owner_session` 参数（金币/物品掉落带 60 秒归属）；`damage_monster` 每次命中写 `exp_owner_session`、死亡返回归属；新增 `grant_monster_exp`（`ReduceExp` + 组队分摊，成员经验经 `grant_exp` 逐人入账并路由会话）；`pick_up` 归属校验（归属期内非本人且非同组 → Chat 提示、物品留在地上）；玩家丢弃 30 分钟过期。
+- `server/src/pk.rs`：死亡掉落 120 分钟过期（`drop_character_item`，全部调用点均为死亡掉落）；`same_group` 改 `pub(crate)` 供拾取校验复用。
+- `server/src/magic.rs`：`apply_magic_damage_monster_with` 命中写归属、死亡掉落带归属并经 `grant_monster_exp` 入账；毒跳死亡段与圣言术击杀段同步接入。
+- `server/src/world.rs`：世界 tick 清扫过期地面掉落物并广播 `ObjectRemove`。
+- 测试：`drop_ownership_blocks_non_owner_pickup`（路人拦截+提示、同组豁免、过期可拾）、`monster_exp_reduces_by_level_gap_and_shares_with_party`（ReduceExp 670 + 组队 1.3 倍按 45/55 与 10/55 分摊 712/158、远距成员不分摊）、`ground_item_expires_and_is_removed_by_world_tick`；既有圣言术测试因怪物等级参与 TurnUndead 概率与 ReduceExp 调整种子与等级。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **400** 项（client 103、common 58、guiedit 24、microgateway 30、server 171、tools 14）。

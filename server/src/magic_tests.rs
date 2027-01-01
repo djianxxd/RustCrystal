@@ -104,6 +104,7 @@
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
             forced_target_session: None,
             alive_until_ms: 0,
+            exp_owner_session: None,
             poisons: Vec::new(),
             shock_time_ms: 0,
             hallucination_time_ms: 0,
@@ -4805,7 +4806,9 @@
             guard.world.monsters.clear();
             let mut undead = test_monster(930, 11, 20, 100, 0);
             undead.undead = true;
-            undead.level = 5;
+            // 等级与施法者差 <10：ReduceExp 不衰减（等级差衰减已由
+            // monster_exp_reduces_by_level_gap_and_shares_with_party 单测覆盖）。
+            undead.level = 35;
             undead.exp = 123;
             undead.name = "僵尸".into();
             guard.world.monsters.insert(930, undead);
@@ -4841,7 +4844,8 @@
             assert_eq!(guard.world.monsters.get(&930).map(|m| m.hp), Some(100));
         }
 
-        let hit_seed = seed_for_mod_at(100, 1, |r| r < 66);
+        // 成功阈值 = (Level+1)<<3 + (施法者等级 - 怪物等级 + 15) = 16 + 20 = 36。
+        let hit_seed = seed_for_mod_at(100, 1, |r| r < 36);
         {
             let mut guard = state.lock().unwrap();
             set_caster_timers(&mut guard, "turnundead", 7_000);
@@ -6137,6 +6141,128 @@
                 .any(|m| m.is_pet && m.owner_session == Some(1)) == false,
                 "主人超出 15 格应自毁");
         }
+    }
+
+    /// C# `ItemObject.Owner` 归属拾取：非归属者（且非同组）拾取失败并提示；
+    /// 归属者 / 同组成员 / 归属过期后均可拾取。归属时长 `Settings.Minute` = 60 秒。
+    #[test]
+    fn drop_ownership_blocks_non_owner_pickup() {
+        use crate::state::{GroundItem, ITEM_TIME_OUT_MS};
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = state.lock().unwrap();
+        guard.start_map = "0".into();
+        guard.start_pos = (50, 50);
+        guard.current_map = "0".into();
+        let rx_owner = add_character(&mut guard, "owner", base_character(1, "归属者", 0, 22, 50, 50), 1, 101);
+        let rx_other = add_character(&mut guard, "other", base_character(1, "路人", 0, 20, 51, 50), 2, 102);
+        // 归属中的地面物品（object_id 500）与归属过期的物品（501）。
+        let item = crate::state::CharacterItem { item_index: 1, unique_id: 11, count: 1, current_dura: 100, ..Default::default() };
+        let view = crate::items::item_view(&guard, &item);
+        let (owner_until, expire_at) =
+            (guard.time_ms + 60_000, guard.time_ms + ITEM_TIME_OUT_MS);
+        guard.world.ground_items.insert(500, GroundItem {
+            object_id: 500, item: item.clone(), name: view.name.clone(), image: view.image,
+            grade: view.grade, x: 50, y: 50, from_monster: true, is_gold: false, gold_amount: 0,
+            owner_session: Some(1), owner_until_ms: owner_until, expire_time_ms: expire_at,
+        });
+        guard.world.ground_items.insert(501, GroundItem {
+            object_id: 501, item: item.clone(), name: view.name.clone(), image: view.image,
+            grade: view.grade, x: 50, y: 50, from_monster: true, is_gold: false, gold_amount: 0,
+            owner_session: Some(1), owner_until_ms: owner_until - 1, expire_time_ms: expire_at,
+        });
+        drop(guard);
+        // 1) 非归属者拾取：失败、物品留在地上、收到提示。
+        crate::items::pick_up(&state, &logs, 2, 500);
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.world.ground_items.contains_key(&500), "归属期内路人不能拾取");
+        }
+        let sent = rx_other.try_recv().expect("路人应收到拾取失败提示");
+        assert!(String::from_utf8_lossy(&sent).contains("无法拾取"),
+            "提示应包含归属失败文案");
+        // 2) 同组成员可拾取（C# `!IsGroupMember(ob.Owner)` 豁免）。
+        state.lock().unwrap().groups.push(vec![1, 2]);
+        crate::items::pick_up(&state, &logs, 2, 500);
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.world.ground_items.contains_key(&500),
+                "同组成员应能拾取归属物品");
+        }
+        let _ = rx_owner.try_recv();
+        // 3) 归属过期后路人可拾取。
+        crate::items::pick_up(&state, &logs, 2, 501);
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.world.ground_items.contains_key(&501),
+                "OwnerTime 过期后应无归属限制");
+        }
+    }
+
+    /// C# `PlayerObject.GainExp(uint, MapObject)`：ReduceExp 等级差衰减 + 组队
+    /// `partyExpRate[nearCount-1]` 按 `DataRange(16)` 内成员等级比例分摊。
+    #[test]
+    fn monster_exp_reduces_by_level_gap_and_shares_with_party() {
+        let mut guard = test_guard();
+        guard.start_map = "0".into();
+        guard.start_pos = (60, 60);
+        add_character(&mut guard, "a", base_character(1, "高等级", 0, 45, 60, 60), 1, 201);
+        add_character(&mut guard, "b", base_character(1, "低等级", 0, 10, 61, 60), 2, 202);
+        // 组队（近距 2 人 → 倍率 1.3；等级和 55）。
+        guard.groups.push(vec![1, 2]);
+        // GainExperience 金额断言（角色 exp 会受经验表升级影响，不直接比对）。
+        let exp_amounts = |direct: &[(u64, ServerMessage)]| -> Vec<u32> {
+            direct.iter().filter_map(|(_, m)| match m {
+                ServerMessage::GainExperience { amount } => Some(*amount),
+                _ => None,
+            }).collect()
+        };
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        // 1) 等级差衰减：玩家 45 级杀 30 级怪（超出 5 级）：1000 - max(1000/15,1)*5 = 670；
+        //    组队分摊：670 * 1.3 = 87100（万分基准）；高级 87100*45/55/100 = 712、低级 158。
+        crate::items::grant_monster_exp(&mut guard, 1, 1000, Some(30), &mut direct, &mut broadcast);
+        assert_eq!(exp_amounts(&direct), vec![712, 158],
+            "近距 2 人按 partyExpRate(1.3) 与等级比例分摊（含 ReduceExp 衰减）");
+        // 2) 远距成员（>16）不分摊：全额归近距者。
+        guard.accounts.get_mut("b").unwrap().characters[0].x = 100;
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        crate::items::grant_monster_exp(&mut guard, 1, 1000, Some(30), &mut direct, &mut broadcast);
+        assert_eq!(exp_amounts(&direct), vec![670],
+            "远距成员不分摊，近距者拿 ReduceExp 后全额");
+    }
+
+    /// C# `ItemObject.Process`：地面掉落物 `ExpireTime` 到期由世界 tick 删除。
+    #[test]
+    fn ground_item_expires_and_is_removed_by_world_tick() {
+        use crate::state::{GroundItem, ITEM_TIME_OUT_MS};
+        let state = test_shared();
+        let mut guard = state.lock().unwrap();
+        guard.start_map = "0".into();
+        guard.start_pos = (70, 70);
+        guard.current_map = "0".into();
+        guard.grid = Some(test_grid(60, 60, &[]));
+        add_character(&mut guard, "p", base_character(1, "玩家", 0, 20, 70, 70), 1, 301);
+        guard.time_ms = 1_000;
+        let item = crate::state::CharacterItem { item_index: 1, unique_id: 21, count: 1, current_dura: 100, ..Default::default() };
+        let view = crate::items::item_view(&guard, &item);
+        let now = guard.time_ms;
+        guard.world.ground_items.insert(600, GroundItem {
+            object_id: 600, item: item.clone(), name: view.name.clone(), image: view.image,
+            grade: view.grade, x: 70, y: 70, from_monster: false, is_gold: false, gold_amount: 0,
+            owner_session: None, owner_until_ms: 0, expire_time_ms: now - 1,
+        });
+        guard.world.ground_items.insert(601, GroundItem {
+            object_id: 601, item, name: view.name.clone(), image: view.image,
+            grade: view.grade, x: 70, y: 71, from_monster: false, is_gold: false, gold_amount: 0,
+            owner_session: None, owner_until_ms: 0, expire_time_ms: now + ITEM_TIME_OUT_MS,
+        });
+        drop(guard);
+        let _ = crate::world::tick(&state);
+        let guard = state.lock().unwrap();
+        assert!(!guard.world.ground_items.contains_key(&600), "过期掉落物应被 tick 删除");
+        assert!(guard.world.ground_items.contains_key(&601), "未过期掉落物保留");
     }
 
     /// 构造挖矿测试环境：玩家 (20,20)、目标格 (21,20) 为矿墙、矿区配置可确定性命中。

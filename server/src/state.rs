@@ -1002,6 +1002,9 @@ pub struct Monster {
     /// 或石陷阱的 `DieTime`：`!= 0` 且超过该时刻即自毁（`Die()`），`0` 表示无限期。
     /// 主人不在同图或 15 格外同样自毁（见 world 召唤兽 AI）。
     pub alive_until_ms: u64,
+    /// C# `MonsterObject.EXPOwner`（由每次受击的 `LastHitter` 更新）：击杀归属玩家会话，
+    /// 死亡时决定掉落物 `ItemObject.Owner` 与经验归属（宠物/英雄打死归主人）。
+    pub exp_owner_session: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1016,6 +1019,14 @@ pub struct Npc {
 }
 
 /// 地面掉落物（怪物死亡时生成，玩家点击拾取）。
+///
+/// C# `Settings.ItemTimeOut = 30` 分钟（普通掉落）、`PlayerDiedItemTimeOut = 120` 分钟
+/// （死亡掉落）；掉落归属 `ItemObject.Owner = EXPOwner`，`OwnerTime = now + Minute`。
+pub const ITEM_TIME_OUT_MS: u64 = 30 * 60_000;
+pub const PLAYER_DIED_ITEM_TIME_OUT_MS: u64 = 120 * 60_000;
+/// C# `Settings.Minute`：掉落归属时长（`ItemObject.OwnerTime = Envir.Time + Minute`）。
+pub const DROP_OWNER_MS: u64 = 60_000;
+
 #[derive(Clone, Debug)]
 pub struct GroundItem {
     pub object_id: u32,
@@ -1029,6 +1040,14 @@ pub struct GroundItem {
     /// 金币掉落不占物品模板，拾取后直接增加角色金币。
     pub is_gold: bool,
     pub gold_amount: u32,
+    /// C# `ItemObject.Owner`：击杀者（`EXPOwner`）会话；`None` = 无归属（玩家丢弃）。
+    /// 拾取校验：`Owner != null && Owner != this && !IsGroupMember(Owner)` 时失败。
+    pub owner_session: Option<u64>,
+    /// C# `ItemObject.OwnerTime = Envir.Time + Settings.Minute`：归属 60 秒后失效。
+    pub owner_until_ms: u64,
+    /// C# `ItemObject.ExpireTime`：普通掉落 `ItemTimeOut(30)` 分钟、死亡掉落
+    /// `PlayerDiedItemTimeOut(120)` 分钟，超时由世界 tick 删除并广播 `ObjectRemove`。
+    pub expire_time_ms: u64,
 }
 
 /// 单个 RESPAWN 刷怪点的运行时状态（对应 C# `MapRespawn`）。

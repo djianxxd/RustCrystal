@@ -175,7 +175,7 @@ fn script_mon_clear(guard: &mut RuntimeState, map: &str, monster_name: &str) {
             });
             packets.push(ServerMessage::ObjectRemove { object_id: id });
             crate::items::roll_drops(guard, &monster.name, monster.x, monster.y,
-                0, monster.level, monster.rarity, &mut packets);
+                0, monster.level, monster.rarity, None, &mut packets);
         }
     }
     crate::world::broadcast_locked_to(guard, packets, map, None);

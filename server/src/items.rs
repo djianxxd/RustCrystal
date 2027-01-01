@@ -42,6 +42,97 @@ pub struct ExpOutcome {
     pub leveled: bool,
 }
 
+/// C# `HumanObject.ReduceExp`（`HumanObject.cs:2410`，`Settings.ExpMobLevelDifference`
+/// 默认 true）：玩家等级高出怪物 10 级以上时，每超出 1 级扣 `max(amount/15, 1)` 点，
+/// 最低保留 1 点；等级不足 +10 时全额。
+fn reduce_exp(amount: u32, player_level: u16, monster_level: u16) -> u32 {
+    if (player_level as i64) < monster_level as i64 + 10 {
+        return amount;
+    }
+    let over = player_level as i64 - (monster_level as i64 + 10);
+    let per = ((amount as i64) / 15).max(1);
+    ((amount as i64) - per * over).max(1) as u32
+}
+
+/// C# `PlayerObject.GainExp(amount, targetLevel)` 的组队经验加成表
+/// （`PlayerObject.cs:869`）：按 `DataRange(16)` 内成员数取倍率（百分比 ×100）。
+const PARTY_EXP_RATE: [i64; 11] = [100, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220];
+
+/// 怪物击杀经验入账（C# `PlayerObject.GainExp(uint, MapObject)`）：
+/// 先 `ReduceExp` 按等级差衰减，再按组队分摊——`DataRange(16)` 内同图存活成员
+/// 按各自等级 / 成员等级和的比例分享 `exp * partyExpRate[nearCount-1]`，
+/// 无组队或 `monster_level=None`（经验来源未知等级，如旧版聚合路径）时全额给击杀者。
+/// 每个成员的经验通过 `grant_exp` 入账并路由到对应会话。
+pub fn grant_monster_exp(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    amount: u32,
+    monster_level: Option<u16>,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    // C# `Functions.InRange`：切比雪夫距离 `Globals.DataRange = 16`。
+    const DATA_RANGE: i32 = 16;
+    let Some((account, index)) = guard.sessions.get(&session_id)
+        .and_then(|s| s.account.clone().zip(s.char_index))
+    else { return };
+    let (killer_level, killer_pos) = guard.accounts.get(&account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == index))
+        .map(|c| (c.level, (c.x, c.y)))
+        .unwrap_or((1, (0, 0)));
+    let exp_point = match monster_level {
+        Some(ml) => reduce_exp(amount, killer_level, ml),
+        None => amount,
+    };
+    let group = guard.groups.iter().find(|g| g.contains(&session_id)).cloned();
+    let Some(members) = group else {
+        let oid = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+        let outcome = grant_exp(guard, &account, index, oid, exp_point);
+        for message in outcome.messages {
+            direct.push((session_id, message));
+        }
+        broadcast.extend(outcome.broadcast);
+        return;
+    };
+    // 近距成员：同图（Rust 单世界）+ 切比雪夫距离 ≤16 + 存活；等级和用于分摊。
+    let mut near: Vec<(u64, String, i32, u32, u16)> = Vec::new(); // (session, account, index, oid, level)
+    for &sid in &members {
+        let Some((acc, idx, oid)) = guard.sessions.get(&sid)
+            .and_then(|s| s.account.clone().zip(s.char_index).map(|v| (v.0, v.1, s.object_id)))
+        else { continue };
+        let Some(member) = guard.accounts.get(&acc)
+            .and_then(|a| a.characters.iter().find(|c| c.index == idx))
+        else { continue };
+        if member.dead { continue; }
+        if (member.x - killer_pos.0).abs().max((member.y - killer_pos.1).abs()) > DATA_RANGE {
+            continue;
+        }
+        near.push((sid, acc, idx, oid, member.level));
+    }
+    if near.is_empty() {
+        let oid = guard.sessions.get(&session_id).map(|s| s.object_id).unwrap_or(0);
+        let outcome = grant_exp(guard, &account, index, oid, exp_point);
+        for message in outcome.messages {
+            direct.push((session_id, message));
+        }
+        broadcast.extend(outcome.broadcast);
+        return;
+    }
+    let near_count = near.len().min(PARTY_EXP_RATE.len());
+    let rate = PARTY_EXP_RATE[near_count - 1];
+    let sum_level: i64 = near.iter().map(|m| m.4 as i64).sum::<i64>().max(1);
+    for (sid, acc, idx, oid, level) in near {
+        // C#：`(uint)((float)expPoint * rate * player.Level / sumLevel)`。
+        let share = ((exp_point as i64 * rate) * level as i64 / sum_level / 100) as u32;
+        if share == 0 { continue; }
+        let outcome = grant_exp(guard, &acc, idx, oid, share);
+        for message in outcome.messages {
+            direct.push((sid, message));
+        }
+        broadcast.extend(outcome.broadcast);
+    }
+}
+
 /// 给角色加经验并按经验表处理连续升级；升级时回满 HP/MP 并附带属性/等级变化包。
 pub fn grant_exp(
     guard: &mut RuntimeState,
@@ -416,6 +507,7 @@ pub fn roll_drops(
     luck: i32,
     monster_level: u16,
     rarity: u8,
+    owner_session: Option<u64>,
     messages: &mut Vec<ServerMessage>,
 ) {
     // C# `MonsterObject.Drop`：地图带 NODROPMONSTER 时怪物死亡/清怪均不掉落。
@@ -455,6 +547,8 @@ pub fn roll_drops(
             // C# `ApplyGoldModifier`：金币数量再乘以稀有度金币倍率。
             let amount = ((base_amount as f64) * profile.gold.max(0.0))
                 .round().clamp(1.0, u32::MAX as f64) as u32;
+            let owner_until = guard.time_ms + crate::state::DROP_OWNER_MS;
+            let expire_at = guard.time_ms + crate::state::ITEM_TIME_OUT_MS;
             guard.world.ground_items.insert(object_id, crate::state::GroundItem {
                 object_id,
                 item: CharacterItem::default(),
@@ -466,6 +560,10 @@ pub fn roll_drops(
                 from_monster: true,
                 is_gold: true,
                 gold_amount: amount,
+                // C# `MonsterObject.DropGold`：`ItemObject.Owner = EXPOwner`，60 秒归属。
+                owner_session,
+                owner_until_ms: owner_until,
+                expire_time_ms: expire_at,
             });
             messages.push(ServerMessage::ObjectGold { object_id, amount, x: nx, y: ny });
             spawned += 1;
@@ -487,6 +585,8 @@ pub fn roll_drops(
         }
         let Some(item) = guard.make_item(item_index, entry.count) else { continue };
         let view = item_view(guard, &item);
+        let owner_until = guard.time_ms + crate::state::DROP_OWNER_MS;
+        let expire_at = guard.time_ms + crate::state::ITEM_TIME_OUT_MS;
         guard.world.ground_items.insert(object_id, crate::state::GroundItem {
             object_id,
             item,
@@ -498,6 +598,10 @@ pub fn roll_drops(
             from_monster: true,
             is_gold: false,
             gold_amount: 0,
+            // C# `MonsterObject.DropItem`：`ItemObject.Owner = EXPOwner`，60 秒归属。
+            owner_session,
+            owner_until_ms: owner_until,
+            expire_time_ms: expire_at,
         });
         messages.push(ServerMessage::ObjectItem(ObjectItemPacket {
             object_id,
@@ -552,6 +656,26 @@ pub fn pick_up(
                 .map(|item| item.object_id)
         };
         if let Some(target_id) = target {
+            // C# `PlayerObject.PickUp:8331`：归属校验——`Owner != null && Owner != this
+            // && !IsGroupMember(Owner)` 时失败并提示；`OwnerTime` 过期自动无归属。
+            let owner_blocked = guard.world.ground_items.get(&target_id)
+                .map(|g| {
+                    g.owner_session.is_some_and(|owner| {
+                        owner != session_id
+                            && guard.time_ms < g.owner_until_ms
+                            && !crate::pk::same_group(&guard, owner, session_id)
+                    })
+                })
+                .unwrap_or(false);
+            if owner_blocked {
+                to_session.push(ServerMessage::Chat {
+                    message: "无法拾取，该物品不属于你。".into(),
+                    chat_type: 2, // ChatType.System
+                });
+                drop(guard);
+                deliver(state, session_id, to_session);
+                return;
+            }
             let ground = guard.world.ground_items.remove(&target_id).unwrap();
             let name = ground.name.clone();
             let picked = ground.item.clone();
@@ -886,10 +1010,14 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
             let view = item_view(&guard, &item);
             let object_id = guard.world.next_object_id;
             guard.world.next_object_id += 1;
+            let expire_at = guard.time_ms + crate::state::ITEM_TIME_OUT_MS;
             guard.world.ground_items.insert(object_id, crate::state::GroundItem {
                 object_id, item, name: view.name.clone(), image: view.image,
                 grade: view.grade, x: px, y: py, from_monster: false,
                 is_gold: false, gold_amount: 0,
+                // C# `ItemObject`（玩家丢弃，非死亡掉落）：无归属，`ItemTimeOut(30)` 分钟消失。
+                owner_session: None, owner_until_ms: 0,
+                expire_time_ms: expire_at,
             });
             broadcast.push(ServerMessage::ObjectItem(ObjectItemPacket {
                 object_id, name: view.name, name_colour: -1, x: px, y: py,
@@ -908,7 +1036,9 @@ pub fn drop_item(state: &SharedState, session_id: u64, unique_id: u64, count: u1
     }
 }
 
-/// 对目标怪物结算一次伤害，处理死亡、经验与掉落。返回 (怪物名, 经验, 是否死亡)。
+/// 对目标怪物结算一次伤害，处理死亡与掉落。
+/// 返回 (怪物名, 经验, 是否死亡, 击杀归属会话)——归属即 C# `EXPOwner`（最后命中者）。
+#[allow(clippy::type_complexity)]
 pub(crate) fn damage_monster(
     guard: &mut RuntimeState,
     target_id: u32,
@@ -918,7 +1048,7 @@ pub(crate) fn damage_monster(
     monster_level: u16,
     luck: i32,
     broadcast: &mut Vec<ServerMessage>,
-) -> Option<(String, u32, bool)> {
+) -> Option<(String, u32, bool, Option<u64>)> {
     let (tx, ty, tdir, name, exp, max_hp, rarity) = {
         let monster = guard.world.monsters.get(&target_id)?;
         // 城镇守卫（C# Guard/ArcherGuard）的 Attacked/Struck 不接受伤害。
@@ -928,31 +1058,42 @@ pub(crate) fn damage_monster(
         (monster.x, monster.y, monster.direction, monster.name.clone(),
          monster.exp, monster.max_hp, monster.rarity)
     };
+    // C# `MonsterObject.Attacked`：每次命中更新 `LastHitter`（死亡时成为 `EXPOwner`）。
+    let attacker_session = guard.sessions.values()
+        .find(|s| s.object_id == attacker_id && s.stage == Stage::Game)
+        .map(|s| s.id);
     let (hp_after, dead) = {
         let monster = guard.world.monsters.get_mut(&target_id)?;
         monster.hp -= damage;
+        if let Some(sid) = attacker_session {
+            monster.exp_owner_session = Some(sid);
+        }
         (monster.hp, monster.hp <= 0)
     };
     broadcast.push(ServerMessage::ObjectStruck {
         object_id: target_id, attacker_id, x: tx, y: ty, direction: tdir,
     });
     broadcast.push(ServerMessage::DamageIndicator { damage, kind: 0, object_id: target_id });
-    if dead {
+    let exp_owner = if dead {
         // 死亡即下榜并归还刷怪点名额；补刷由刷怪点计时器生成新 object_id 的怪物。
+        let owner = guard.world.monsters.get(&target_id)
+            .and_then(|m| m.exp_owner_session);
         crate::world::remove_monster(guard, target_id);
         broadcast.push(ServerMessage::ObjectDied {
             object_id: target_id, x: tx, y: ty, direction: tdir, kind: 0,
         });
         broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
-        roll_drops(guard, &name, tx, ty, luck, monster_level, rarity, broadcast);
+        roll_drops(guard, &name, tx, ty, luck, monster_level, rarity, owner, broadcast);
+        owner
     } else {
         broadcast.push(ServerMessage::ObjectHealth {
             object_id: target_id,
             percent: (hp_after * 100 / max_hp.max(1)).clamp(0, 100) as u8,
             expire: 0,
         });
-    }
-    Some((name, if dead { exp } else { 0 }, dead))
+        None
+    };
+    Some((name, if dead { exp } else { 0 }, dead, exp_owner))
 }
 
 /// 根据角色当前职业等级基础、装备与 Buff 生成属性面板包。

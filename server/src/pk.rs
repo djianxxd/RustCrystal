@@ -115,7 +115,7 @@ fn character_of_mut(guard: &mut RuntimeState, session_id: u64) -> Option<&mut Ch
         .characters.iter_mut().find(|c| c.index == index)
 }
 
-fn same_group(guard: &RuntimeState, a: u64, b: u64) -> bool {
+pub(crate) fn same_group(guard: &RuntimeState, a: u64, b: u64) -> bool {
     guard.groups.iter().any(|g| g.contains(&a) && g.contains(&b))
 }
 
@@ -358,6 +358,10 @@ pub fn drop_character_item(
         from_monster: false,
         is_gold: false,
         gold_amount: 0,
+        // C# `ItemObject(deathDrop: true)`：死亡掉落无归属（留给死者跑回来捡），
+        // `PlayerDiedItemTimeOut(120)` 分钟消失（普通丢弃为 30 分钟）。
+        owner_session: None, owner_until_ms: 0,
+        expire_time_ms: guard.time_ms + crate::state::PLAYER_DIED_ITEM_TIME_OUT_MS,
     });
     broadcast.push(ServerMessage::ObjectItem(ObjectItemPacket {
         object_id,
