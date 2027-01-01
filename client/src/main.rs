@@ -42,6 +42,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SCREEN_W: u32 = 1024;
 const SCREEN_H: u32 = 768;
 
+/// 技能 ID 常量（C# `Spell` 枚举，与 `server/src/magic.rs` 的 `spell` 模块一致）。
+/// 仅列客户端 UI 需要区分的武器技能/被动剑术。
+mod spell {
+    pub const FENCING: u8 = 1;
+    pub const SLAYING: u8 = 2;
+    pub const THRUSTING: u8 = 3;
+    pub const HALF_MOON: u8 = 4;
+    pub const TWIN_DRAKE_BLADE: u8 = 6;
+    pub const FLAMING_SWORD: u8 = 8;
+    pub const CROSS_HALF_MOON: u8 = 10;
+    pub const COUNTER_ATTACK: u8 = 14;
+    pub const MENTAL_STATE: u8 = 19;
+    pub const SPIRIT_SWORD: u8 = 62;
+    pub const FATAL_SWORD: u8 = 91;
+    pub const DOUBLE_SLASH: u8 = 92;
+    pub const MP_EATER: u8 = 101;
+    pub const HEMORRHAGE: u8 = 104;
+    pub const FOCUS: u8 = 121;
+    pub const MEDITATION: u8 = 126;
+}
+
 // 原版地图格子尺寸（C# GameScene.CellWidth / CellHeight）。
 const CELL_W: i32 = 48;
 const CELL_H: i32 = 32;
@@ -517,6 +538,10 @@ struct GameState {
     /// 服务端 `S.SpellToggle` 已激活的武器技能（C# `User.Slaying / TwinDrakeBlade / FlamingSword` 等），
     /// 下一次近战攻击按原版 `PlayerObject` 优先级写入 `C.Attack.Spell`。
     weapon_spells: HashSet<u8>,
+    /// 武器技能开关本地状态（刺杀(3)/半月(4)/十字半月(10)/双刀(92)，C# `User.Thrusting`
+    /// 等本地 bool）：切换型技能服务端不回发 `S.SpellToggle`，客户端自行翻转维护，
+    /// 供技能栏角标与下次翻转使用。
+    toggle_states: HashSet<u8>,
     ground_items: HashMap<u32, ObjectItemPacket>,
     ground_gold: HashMap<u32, (u32, i32, i32)>,
     stats: Option<CharacterStatsView>,
@@ -964,6 +989,8 @@ struct App {
     next_pet_mode_at: Instant,
     /// 技能冷却提示的节流时间（原版 `GameScene.OutputDelay`：1 秒内不重复刷提示）。
     next_cast_hint_at: Instant,
+    /// 武器技能开关节流（原版 `GameScene.ToggleTime`：切换型 1000ms、激活型 500ms）。
+    next_spell_toggle_at: Instant,
     /// 实体绘制透明度（255 = 正常；隐身对象按原版 `DXManager.SetOpacity(0.5F)` 取 128）。
     draw_alpha: u8,
     /// 脚步左右脚交替（原版 WalkGroundL/R、RunGroundL/R 交替）。
@@ -1108,6 +1135,7 @@ impl App {
             next_attack_mode_at: Instant::now(),
             next_pet_mode_at: Instant::now(),
             next_cast_hint_at: Instant::now(),
+            next_spell_toggle_at: Instant::now(),
             draw_alpha: 255,
             footstep_left: false,
             auto_path: Vec::new(),
@@ -3760,6 +3788,7 @@ impl App {
         if self.game.dead { return; }
         if let Some(magic) = self.game.magics.get(slot).cloned() {
             if self.magic_cast_blocked(&magic) { return; }
+            if self.weapon_spell_cast(&magic) { return; }
             let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
@@ -3768,6 +3797,71 @@ impl App {
                 x, y, spell_target_lock: false,
             });
         }
+    }
+
+    /// C# `GameScene.UseMagic` 的武器技能分支（GameScene.cs:1640-1743）。
+    /// 返回 `true` 表示已处理（无需走正常施法）：
+    /// - 纯被动剑术/弓手专注类（Fencing/Slaying/SpiritSword/FatalSword/MPEater/
+    ///   Hemorrhage/Focus/Meditation）：点击无动作；
+    /// - 切换型（刺杀/半月/十字半月/双刀）：本地翻转 + 提示 + 发 `C.SpellToggle{CanUse}`；
+    /// - 激活型（双龙斩/烈火剑法/反击/心神合一）：MP 检查后发 `C.SpellToggle{true}`。
+    fn weapon_spell_cast(&mut self, magic: &ClientMagicView) -> bool {
+        // C# `GameScene.UseMagic:1644-1655`：纯被动技能点击无动作。
+        if matches!(magic.spell, spell::FENCING | spell::SLAYING | spell::SPIRIT_SWORD
+            | spell::FATAL_SWORD | spell::MP_EATER | spell::HEMORRHAGE
+            | spell::FOCUS | spell::MEDITATION) {
+            return true;
+        }
+        // C# `GameScene.UseMagic:1657-1743`：武器技能开关/激活走 `C.SpellToggle`。
+        if matches!(magic.spell, spell::THRUSTING | spell::HALF_MOON
+            | spell::CROSS_HALF_MOON | spell::DOUBLE_SLASH) {
+            self.toggle_weapon_spell(magic);
+            return true;
+        }
+        if matches!(magic.spell, spell::TWIN_DRAKE_BLADE | spell::FLAMING_SWORD
+            | spell::COUNTER_ATTACK | spell::MENTAL_STATE) {
+            self.activate_weapon_spell(magic);
+            return true;
+        }
+        false
+    }
+
+    /// C# `GameScene.UseMagic` 切换分支（GameScene.cs:1657-1693）：本地翻转开关
+    /// （`actor.Thrusting = !actor.Thrusting` 等本地 bool）、聊天提示
+    /// （`ChatType.Hint`）、`ToggleTime + 1000` 节流，发送 `C.SpellToggle{CanUse}`。
+    fn toggle_weapon_spell(&mut self, magic: &ClientMagicView) {
+        let now = Instant::now();
+        if now < self.next_spell_toggle_at { return; }
+        self.next_spell_toggle_at = now + Duration::from_millis(1000);
+        let on = !self.game.toggle_states.contains(&magic.spell);
+        if on {
+            self.game.toggle_states.insert(magic.spell);
+        } else {
+            self.game.toggle_states.remove(&magic.spell);
+        }
+        self.game.push_chat(
+            if on { format!("使用{}。", magic.name) } else { format!("不使用{}。", magic.name) },
+            3,
+        );
+        self.send(ClientMessage::SpellToggle {
+            spell: magic.spell, state: if on { 1 } else { 0 },
+        });
+    }
+
+    /// C# 激活分支（TwinDrakeBlade/FlamingSword/CounterAttack/MentalState，
+    /// GameScene.cs:1694-1740）：`Level*LevelCost + BaseCost` MP 检查，不足
+    /// `OutputMessage(LowMana)`；够则 `ToggleTime + 500` 节流并发 `CanUse=true`
+    /// （服务端扣 MP 并广播 `S.SpellToggle` / `ObjectMagic`）。
+    fn activate_weapon_spell(&mut self, magic: &ClientMagicView) {
+        let now = Instant::now();
+        if now < self.next_spell_toggle_at { return; }
+        self.next_spell_toggle_at = now + Duration::from_millis(500);
+        let cost = magic.base_cost as i64 + magic.level as i64 * magic.level_cost as i64;
+        if cost > self.game.mp as i64 {
+            self.game.push_chat("魔法力不足。".into(), 2);
+            return;
+        }
+        self.send(ClientMessage::SpellToggle { spell: magic.spell, state: 1 });
     }
 
     /// C# `GameScene.UseMagic` / `UseSpell`：`CMain.Time <= magic.CastTime + magic.Delay`
@@ -9287,6 +9381,64 @@ mod tests {
         app.cast_slot(0);
         app.cast_bar_slot(0, 0);
         assert!(app.test_sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn spell_toggle_ui_matches_crystal_use_magic() {
+        // C# `GameScene.UseMagic:1640-1743`：武器技能点击走开关/激活而非正常施法。
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 1;
+        app.game.mp = 10;
+        // 被动剑术（Fencing=1）：点击无任何包。
+        app.game.magics.push(ClientMagicView {
+            spell: spell::FENCING, name: "基本剑术".into(), level: 1, key: 0, ..Default::default()
+        });
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().is_empty(), "被动技能点击不应发包");
+        // 切换型（刺杀剑术=3）：本地翻转 + 提示 + `C.SpellToggle{state:1}`。
+        app.game.magics[0] = ClientMagicView {
+            spell: spell::THRUSTING, name: "刺杀剑术".into(), level: 1, key: 0, ..Default::default()
+        };
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::SpellToggle { spell: 3, state: 1 })), "应发送开启开关: {:?}",
+            app.test_sent.borrow());
+        assert!(app.game.toggle_states.contains(&spell::THRUSTING), "本地开关应翻转");
+        assert!(app.game.chat.iter().any(|c| c.contains("使用刺杀剑术")), "应输出开启提示");
+        assert!(app.test_sent.borrow().iter().all(|m| !matches!(m, ClientMessage::Magic { .. })),
+            "切换型不应走正常施法");
+        // 再次点击 → 关闭；`ToggleTime` 1 秒节流内直接忽略。
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().all(|m| !matches!(m,
+            ClientMessage::SpellToggle { state: 0, .. })), "1 秒节流内第二次点击应被忽略");
+        app.next_spell_toggle_at = Instant::now();
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::SpellToggle { spell: 3, state: 0 })), "节流后应发送关闭开关");
+        assert!(!app.game.toggle_states.contains(&spell::THRUSTING));
+        assert!(app.game.chat.iter().any(|c| c.contains("不使用刺杀剑术")));
+        // 激活型（双龙斩=6，cost = 1*5+30=35 > mp=10）：提示魔法力不足，不发包。
+        app.game.magics[0] = ClientMagicView {
+            spell: spell::TWIN_DRAKE_BLADE, name: "双龙斩".into(), level: 1, key: 0,
+            base_cost: 30, level_cost: 5, ..Default::default()
+        };
+        app.test_sent.borrow_mut().clear();
+        app.next_spell_toggle_at = Instant::now();
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().is_empty(), "MP 不足不应发包");
+        assert!(app.game.chat.iter().any(|c| c.contains("魔法力不足")));
+        // MP 足够：发 `C.SpellToggle{state:1}`，由服务端扣 MP 并下发 `S.SpellToggle`。
+        app.game.mp = 100;
+        app.next_spell_toggle_at = Instant::now();
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::SpellToggle { spell: 6, state: 1 })), "MP 足够应发送激活");
+        // 服务端 `S.SpellToggle` 回包 → `weapon_spells` 激活（攻击时写 `C.Attack.Spell`）。
+        app.handle_event(Ok(ServerMessage::SpellToggle {
+            object_id: 1, spell: spell::TWIN_DRAKE_BLADE, can_use: true,
+        }));
+        assert!(app.game.weapon_spells.contains(&spell::TWIN_DRAKE_BLADE));
     }
 
     /// 补齐审计中客户端未消费的 6 个服务端消息：升级/对象升级/金币/技能升级/技能延迟/移除技能，

@@ -380,6 +380,7 @@ impl App {
             });
         if let Some(magic) = magic {
             if self.magic_cast_blocked(&magic) { return; }
+            if self.weapon_spell_cast(&magic) { return; }
             let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
@@ -984,6 +985,14 @@ impl App {
                 let cy = by + 3;
                 if let Some(magic) = magic {
                     self.draw_image(canvas, "MagIcon", magic.icon as usize * 2, cx, cy, false);
+                    // 武器技能开关状态角标：切换型开（C# `User.Thrusting` 等本地 bool）
+                    // → 绿色描边；激活型生效中（`weapon_spells`，服务端 `S.SpellToggle` 下发）
+                    // → 黄色描边。
+                    if self.game.toggle_states.contains(&magic.spell) {
+                        self.ui_stroke(canvas, cx, cy, 20, 20, Color::RGB(0, 255, 0));
+                    } else if self.game.weapon_spells.contains(&magic.spell) {
+                        self.ui_stroke(canvas, cx, cy, 20, 20, Color::RGB(255, 215, 0));
+                    }
                 } else {
                     let label = format!("F{}", slot + 1);
                     self.draw_text(canvas, &label, bx + slot as i32 * 25 + 13, by - 2, 9, Color::WHITE);

@@ -530,3 +530,14 @@ C# 真值源：`HumanObject.cs:6770-6774` 施法时 `AliveTime = Envir.Time + (L
 - `server/src/world.rs`：召唤兽 AI 循环前置自毁判定——主人不在同图/距离超 15（切比雪夫）/超时 → `remove_monster` + 广播 `ObjectDied`/`ObjectRemove`；**顺手修复**：宠物段产生的广播原先只在怪物分片循环内 flush，图上无怪时滞留丢发，现在分片循环后兜底 flush。
 - 测试：`magic_tests.rs` 新增 `archer_summon_alive_time_recall_and_out_of_range_self_destruct`——召唤吸血蜘蛛断言 `alive_until_ms = Level*1500+15000`；超时 world tick 自毁并广播；同名在场施法结算为 `RecallPet{to: (25,20)}` 且传送到位；主人移出 15 格自毁。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **396** 项（client 102、common 58、guiedit 24、microgateway 30、server 168、tools 14）。
+
+### 阶段 40 续九：客户端武器技能开关 UI
+
+C# 真值源：`GameScene.UseMagic`（`Client/MirScenes/GameScene.cs:1640-1743`）——技能施放入口按 `Spell` 分派：纯被动剑术（Fencing/Slaying/SpiritSword/FatalSword/MPEater/Hemorrhage/Focus/Meditation）`return` 无动作；切换型（Thrusting/HalfMoon/CrossHalfMoon/DoubleSlash）本地翻转 `actor.Thrusting` 等 bool、`ChatDialog.ReceiveChat(ChatType.Hint)` 提示、`ToggleTime + 1000` 节流后发 `C.SpellToggle{Spell, CanUse}`；激活型（TwinDrakeBlade/FlamingSword/CounterAttack/MentalState）`Level*LevelCost + BaseCost` MP 检查（不足 `OutputMessage(LowMana)`）、`ToggleTime + 500` 节流后发 `CanUse=true`。
+
+- `client/src/main.rs`：
+  - 顶部新增 `mod spell`（客户端侧技能 ID 常量，与 `server/src/magic.rs` 的 `spell` 模块一致）；`GameState` 新增 `toggle_states: HashSet<u8>`（切换型服务端不回发 `S.SpellToggle`，客户端自行维护，同 C# 本地 bool）；`App` 新增 `next_spell_toggle_at` 节流。
+  - `cast_slot`（数字键 1-8）与 `ui.rs::cast_bar_slot`（F1-F8 快捷栏）统一走新方法 `weapon_spell_cast(magic) -> bool`：被动无动作 / 切换型 `toggle_weapon_spell`（本地翻转 + 提示 + 发 `state: 1/0`）/ 激活型 `activate_weapon_spell`（MP 检查 + 发 `state: 1`，服务端扣 MP 并下发 `S.SpellToggle`/`ObjectMagic`）。
+- `client/src/ui.rs`：技能栏 slot 对切换型开启画绿色描边角标、激活型生效中（`weapon_spells`）画金色描边角标。
+- 测试：`client` 新增 `spell_toggle_ui_matches_crystal_use_magic`——被动无包、切换开→关（含 1s 节流忽略）、MP 不足提示不发包、MP 足够激活、`S.SpellToggle` 回包进入 `weapon_spells`。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **397** 项（client 103、common 58、guiedit 24、microgateway 30、server 168、tools 14）。
