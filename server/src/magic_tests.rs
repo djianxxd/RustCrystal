@@ -44,6 +44,7 @@
             inventory: empty_bag(), equipment: vec![None; 14], magics: Vec::new(),
             buffs: Vec::new(), lover_index: 0, lover_date: 0, mentor_index: 0, mentee_exp: 0,
             allow_marriage: true, allow_mentor: true, heal_amount: 0, heal_time_ms: 0,
+            vamp_amount: 0, vamp_time_ms: 0,
             action_time_ms: 0, spell_time_ms: 0, attack_time_ms: 0,
             operate_time_ms: 0, enter_seq: 0,
         
@@ -253,6 +254,17 @@
 
     fn seed_for_mod(bound: u32, accept: impl Fn(u32) -> bool) -> u64 {
         seed_for_mod_at(bound, 0, accept)
+    }
+
+    /// 找第一个种子满足 `accept(seed)`（`accept` 内用 `peek_rand_n(seed, index)` 描述多个随机约束）。
+    fn find_seed(accept: impl Fn(u64) -> bool) -> u64 {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        loop {
+            if accept(seed) {
+                return seed;
+            }
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        }
     }
 
     #[test]
@@ -4767,4 +4779,1028 @@
         assert_eq!((ch.x, ch.y), (15, 20), "NoTeleport 不应移动");
         assert!(!ch.buffs.iter().any(|b| b.buff_type == buff_type::TEMPORAL_FLUX),
             "NoTeleport 失败不应加 TemporalFlux");
+    }
+
+    /// 圣言术(44)：C# `HumanObject.TurnUndead`（`HumanObject.cs:4267-4292`）与
+    /// `CompleteMagic`（`HumanObject.cs:6265-6276`）——仅不死系怪物可被选中；
+    /// 两级随机（`Next(2)+Level-1 > target.Level` 且 `Next(100) < (Lv+1<<3)+dif`）都通过后
+    /// +500ms 击杀，普通怪掉落并给施法者经验，同时 `LevelMagic`。
+    #[test]
+    fn turn_undead_checks_undead_probability_then_kills_undead_monster_with_exp() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "圣言", 1, 40, 10, 20);
+            c.mp = 10_000_000;
+            c.magics.push(learned(44, 1));
+            rx = add_character(&mut guard, "turnundead", c, 1, 7);
+            guard.world.monsters.clear();
+            let mut undead = test_monster(930, 11, 20, 100, 0);
+            undead.undead = true;
+            undead.level = 5;
+            undead.exp = 123;
+            undead.name = "僵尸".into();
+            guard.world.monsters.insert(930, undead);
+            guard.world.monsters.insert(931, test_monster(931, 12, 20, 100, 0));
+            guard.time_ms = 5_000;
+        }
+
+        // 非不死系目标：直接返回，不排入动作。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 44, direction: 2, target_id: 931, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty(), "非不死系目标不应排入圣言术结算");
+            assert!(guard.world.monsters.contains_key(&931));
+        }
+
+        let fail_seed = seed_for_mod_at(100, 1, |r| r >= 66);
+        {
+            let mut guard = state.lock().unwrap();
+            set_caster_timers(&mut guard, "turnundead", 6_000);
+            guard.time_ms = 6_000;
+            guard.rng = fail_seed;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 44, direction: 2, target_id: 930, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty(), "Second(100) 失败不应排入结算");
+            assert_eq!(guard.world.monsters.get(&930).map(|m| m.hp), Some(100));
+        }
+
+        let hit_seed = seed_for_mod_at(100, 1, |r| r < 66);
+        {
+            let mut guard = state.lock().unwrap();
+            set_caster_timers(&mut guard, "turnundead", 7_000);
+            guard.time_ms = 7_000;
+            guard.rng = hit_seed;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 44, direction: 2, target_id: 930, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::Magic { spell: 44, cast: true, .. })),
+            "应回 S.Magic(44, cast=true): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            let p = &guard.pending_magic[0];
+            assert_eq!((p.spell, p.due_ms, p.map.as_str()), (44, 7_500, "0"));
+            assert!(matches!(p.kind, PendingMagicKind::TurnUndead { target: 930 }),
+                "应为目标 930 的 TurnUndead：{:?}", p.kind);
+        }
+        let (direct, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 7_500)
+        };
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectDied { object_id: 930, .. })),
+            "圣言术成功应广播 ObjectDied(930): {broadcast:?}");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectRemove { object_id: 930 })),
+            "圣言术成功应广播 ObjectRemove(930): {broadcast:?}");
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::GainExperience { amount: 123 })),
+            "击杀应给施法者 123 经验: {direct:?}");
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::MagicLeveled { spell: 44, .. })),
+            "击杀后应 LevelMagic 下发 MagicLeveled: {direct:?}");
+        let guard = state.lock().unwrap();
+        assert!(!guard.world.monsters.contains_key(&930), "被击杀的不死怪应移除");
+        assert!(guard.world.monsters.contains_key(&931), "其他怪物不受影响");
+        let ch = &guard.accounts.get("turnundead").unwrap().characters[0];
+        assert_eq!(ch.exp, 123, "角色经验应增加 123");
+    }
+
+    /// 吸血术(45)：C# `HumanObject.Vampirism`（`HumanObject.cs:4183-4191`）与
+    /// `CompleteMagic`（`HumanObject.cs:6056-6067`）——+500ms 单体 MAC 伤害，
+    /// 命中值按 `value*(Level+1)*0.25` 累加到 `VampAmount`，首次累加把 `VampTime` 设为 1 秒后；
+    /// `HumanObject.Process` 每 500ms 把 `VampAmount` 每次最多 10 点转为生命回复。
+    #[test]
+    fn vampirism_pools_heal_from_mac_damage_and_drains_over_time() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "吸血", 1, 40, 10, 20);
+            c.mp = 10_000_000;
+            c.hp = 50;
+            c.magics.push(learned(45, 1));
+            rx = add_character(&mut guard, "vampirism", c, 1, 7);
+            guard.world.monsters.clear();
+            let mut target = test_monster(940, 11, 20, 100_000, 0);
+            target.min_mac = 0;
+            target.max_mac = 0;
+            guard.world.monsters.insert(940, target);
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 45, direction: 2, target_id: 940, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::Magic { spell: 45, cast: true, .. })),
+            "应回 S.Magic(45, cast=true): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            let p = &guard.pending_magic[0];
+            assert_eq!((p.spell, p.due_ms), (45, 5_500));
+            assert!(matches!(p.kind, PendingMagicKind::SingleDamage {
+                target: MagicTargetRef::Monster(940), damage, ..
+            } if damage > 0), "应为目标 940 的 SingleDamage：{:?}", p.kind);
+        }
+        let _ = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        let max_hp = {
+            let guard = state.lock().unwrap();
+            let monster_hp = guard.world.monsters.get(&940).unwrap().hp;
+            let dealt = 100_000 - monster_hp;
+            assert!(dealt > 0, "MAC 为 0 的目标应受到伤害");
+            let expected_add = ((dealt as f32) * (1.0 + 1.0) * 0.25) as u16;
+            assert!(expected_add > 0);
+            let ch = &guard.accounts.get("vampirism").unwrap().characters[0];
+            assert_eq!(ch.hp, 50, "吸血是延时回复，命中瞬间不回血");
+            assert_eq!(ch.vamp_amount, expected_add,
+                "VampAmount 应累加 floor(dealt * (level+1) * 0.25)");
+            assert_eq!(ch.vamp_time_ms, 6_500, "首次累加把 VampTime 设为 now + 1000");
+            let derived_max_hp = guard.derived_stats(ch).max_hp;
+            derived_max_hp
+        };
+
+        // 每 500ms 回复（每次最多 10 点），直到 VampAmount 清零。
+        let mut remaining = {
+            let guard = state.lock().unwrap();
+            guard.accounts.get("vampirism").unwrap().characters[0].vamp_amount as i32
+        };
+        let mut expect_hp = 50i32;
+        let mut t = 6_501u64;
+        for _ in 0..64 {
+            {
+                let mut guard = state.lock().unwrap();
+                guard.time_ms = t;
+            }
+            let (direct, _) = {
+                let mut guard = state.lock().unwrap();
+                pump(&mut guard, t)
+            };
+            let heal = remaining.min(10);
+            remaining -= heal;
+            expect_hp = (expect_hp + heal).min(max_hp);
+            let guard = state.lock().unwrap();
+            let ch = &guard.accounts.get("vampirism").unwrap().characters[0];
+            assert_eq!(ch.vamp_amount as i32, remaining, "t={t} 剩余吸血池不符");
+            assert_eq!(ch.hp, expect_hp, "t={t} 回复后生命不符");
+            if heal > 0 {
+                assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+                    ServerMessage::HealthChanged { hp, .. } if *hp == expect_hp)),
+                    "t={t} 应下发 HealthChanged({expect_hp}): {direct:?}");
+            }
+            if remaining == 0 {
+                break;
+            }
+            t += 501; // 结算后 VampTime = now + 500，下一次需 now > VampTime
+        }
+        assert_eq!(remaining, 0, "VampAmount 应在若干跳后清零");
+
+        // 高 MAC 目标：Miss → 不累积 VampAmount，也不训练。
+        {
+            let mut guard = state.lock().unwrap();
+            let mut armored = test_monster(941, 12, 20, 1_000, 0);
+            armored.min_mac = 1_000_000;
+            armored.max_mac = 1_000_000;
+            guard.world.monsters.insert(941, armored);
+            set_caster_timers(&mut guard, "vampirism", 30_000);
+            guard.time_ms = 30_000;
+            let ch = guard.accounts.get("vampirism").unwrap().characters[0].clone();
+            assert_eq!(ch.vamp_amount, 0);
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 45, direction: 2, target_id: 941, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        let (direct, _) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 30_500)
+        };
+        assert!(!direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::MagicLeveled { spell: 45, .. })), "Miss 不应训练吸血术");
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.accounts.get("vampirism").unwrap().characters[0].vamp_amount, 0,
+            "Miss 不应累积 VampAmount");
+    }
+
+    /// 抗拒火环(32)：C# `HumanObject.Repulsion`（`HumanObject.cs:4041-4099`，与能量抗拒 72 共用）——
+    /// 3×3 内等级低于施法者的可攻击目标，`Random.Next(20) < 6 + Level*3 + 施法者等级 - 目标等级`
+    /// 时沿施法者指向目标的方向推动 `1 + max(0, Level-1) + Random.Next(2)` 格；
+    /// 至少推动一个目标才 `LevelMagic`。与能量抗拒同为即时结算、不排延时动作。
+    #[test]
+    fn repulsion_pushes_lower_level_monster_and_skips_equal_level_targets() {
+        let state = local_shared("repulsion");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "抗拒", 1, 30, 20, 20);
+            c.mp = 1_000_000;
+            c.magics.push(learned(32, 1));
+            rx = add_character(&mut guard, "repulsion", c, 1, 7);
+            guard.world.monsters.clear();
+            let mut low = test_monster(950, 21, 20, 100, 0);
+            low.level = 5;
+            guard.world.monsters.insert(950, low);
+            let mut equal = test_monster(951, 20, 21, 100, 0);
+            equal.level = 30; // 与施法者同级 → 不推动
+            guard.world.monsters.insert(951, equal);
+            guard.time_ms = 5_000;
+            // 第 1 次随机是 Next(20)（6+1*3+30-5=34，恒通过）；第 2 次 Next(2) 固定为 1 → 推动距离 2。
+            guard.rng = seed_for_mod_at(2, 1, |r| r == 1);
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 32, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 32, cast: true, .. })),
+            "抗拒火环应回 S.Magic(32, cast=true): {msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::MagicLeveled { spell: 32, .. })),
+            "推动成功应训练抗拒火环: {msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::ObjectWalk { object_id: 950, x: 23, y: 20, direction: 2 })),
+            "5 级怪应被向东推 2 格: {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!((guard.world.monsters[&950].x, guard.world.monsters[&950].y), (23, 20));
+            assert_eq!((guard.world.monsters[&951].x, guard.world.monsters[&951].y), (20, 21),
+                "同级目标不应被推动");
+            assert!(guard.pending_magic.is_empty(), "抗拒火环为即时结算，不排延时动作");
+        }
+
+        // 只剩同级目标：不推动、不训练，仍回 cast=true。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.remove(&950);
+            ready_caster(&mut guard, "repulsion", 1_000_000);
+            guard.time_ms = 9_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 32, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 32, cast: true, .. })));
+        assert!(!msgs.iter().any(|m| matches!(m,
+            ServerMessage::MagicLeveled { spell: 32, .. })),
+            "未推动任何目标不应训练: {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!((guard.world.monsters[&951].x, guard.world.monsters[&951].y), (20, 21));
+        }
+    }
+
+    /// 诱惑之光(33)：C# `HumanObject.ElectricShock`（`HumanObject.cs:3569-3571,4060-4154,6087-6091`）——
+    /// +500ms 结算：先过 `Random.Next(4 - Level) == 0` 门槛（失败时 50% 仍训练）；
+    /// 通过即训练，随后自宠物/50% 麻痹；等级 ≤ 施法者+2 且 `Info.CanTame` 才可驯服；
+    /// `Random.Next(Level+20+Level*5) > 目标等级+10`、宠物数上限、`Random.Next(rate) == 0`
+    /// 依次通过后目标转为施法者宠物（`MaxPetLevel = 1 + Level*2`，解除刷怪点归属）。
+    #[test]
+    fn electric_shock_tames_monster_and_gates_on_level_and_can_tame() {
+        let state = local_shared("electric");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "诱惑", 1, 40, 20, 20);
+            c.mp = 1_000_000;
+            c.magics.push(learned(33, 2));
+            rx = add_character(&mut guard, "electric", c, 1, 7);
+            guard.world.monsters.clear();
+            let mut target = test_monster(920, 21, 20, 100, 0);
+            target.info_id = 48; // 半兽人：CanTame = true、非 Boss
+            target.name = "半兽人".into();
+            target.level = 15;
+            guard.world.monsters.insert(920, target);
+            guard.time_ms = 5_000;
+            // 随机顺序：Next(4-2=2) 门槛（要 0）→ LevelMagic 的 Next(3) → Next(2) 麻痹判定（要 0）→
+            // Next(40+20+2*5=70) 二次概率（要 > 15+10=25）→ Next(2) 驯服判定（要 0）。
+            guard.rng = find_seed(|s| {
+                peek_rand_n(s, 0) % 2 == 0
+                    && peek_rand_n(s, 2) % 2 == 0
+                    && peek_rand_n(s, 3) % 70 > 25
+                    && peek_rand_n(s, 4) % 2 == 0
+            });
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 33, direction: 2, target_id: 920, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 33, cast: true, .. })),
+            "诱惑之光应回 S.Magic(33, cast=true): {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            let p = &guard.pending_magic[0];
+            assert_eq!((p.spell, p.due_ms, p.map.as_str()), (33, 5_500, "0"));
+            assert!(matches!(p.kind, PendingMagicKind::ElectricShock { target: 920 }),
+                "应排入 ElectricShock(920)：{:?}", p.kind);
+        }
+        let (direct, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 5_500)
+        };
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::MagicLeveled { spell: 33, .. })),
+            "通过门槛即应训练并下发 MagicLeveled: {direct:?}");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectHealth { object_id: 920, percent: 100, expire: 5 })),
+            "驯服成功应广播 ObjectHealth(920): {broadcast:?}");
+        {
+            let guard = state.lock().unwrap();
+            let m = guard.world.monsters.get(&920).expect("驯服后怪物仍在世界");
+            assert!(m.is_pet, "应转为主人的宠物");
+            assert_eq!(m.owner_session, Some(1), "Master 应为施法者");
+            assert_eq!(m.spawn_slot, None, "野生怪驯服后解除刷怪点归属");
+            assert_eq!(m.pet_level, 0);
+            assert_eq!(m.max_pet_level, 5, "MaxPetLevel = 1 + Level*2 = 5");
+            assert_eq!(m.hp, 100, "野生怪驯服不清空血量");
+            assert_eq!(m.shock_time_ms, 0);
+            assert_eq!(m.operate_time_ms, 0);
+        }
+
+        // 门槛失败（1 级技能 Next(3) != 0）：只按 Next(2) == 0 训练，不麻痹也不驯服。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("electric").unwrap().characters[0].magics[0] = learned(33, 1);
+            let mut m = test_monster(921, 22, 20, 100, 0);
+            m.level = 5;
+            guard.world.monsters.insert(921, m);
+            ready_caster(&mut guard, "electric", 1_000_000);
+            guard.time_ms = 10_000;
+            guard.rng = find_seed(|s| {
+                peek_rand_n(s, 0) % 3 != 0 && peek_rand_n(s, 1) % 2 == 0
+            });
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 33, direction: 2, target_id: 921, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        let (direct, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 10_500)
+        };
+        assert!(direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+            ServerMessage::MagicLeveled { spell: 33, .. })),
+            "门槛失败时 Next(2)==0 仍应训练: {direct:?}");
+        assert!(!broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectHealth { object_id: 921, .. })),
+            "门槛失败不应产生驯服广播: {broadcast:?}");
+        {
+            let guard = state.lock().unwrap();
+            let m = guard.world.monsters.get(&921).unwrap();
+            assert!(!m.is_pet, "门槛失败不应驯服");
+            assert_eq!(m.owner_session, None);
+            assert_eq!(m.hp, 100);
+            assert_eq!(m.shock_time_ms, 0, "门槛失败也不麻痹");
+        }
+
+        // 可驯服=false（分身 info 13）：通过门槛与麻痹判定后仍在 CanTame 处返回。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("electric").unwrap().characters[0].magics[0] = learned(33, 3);
+            guard.world.monsters.remove(&921);
+            let mut m = test_monster(922, 21, 21, 100, 0);
+            m.info_id = 13;
+            m.name = "分身".into();
+            m.level = 10;
+            guard.world.monsters.insert(922, m);
+            ready_caster(&mut guard, "electric", 1_000_000);
+            guard.time_ms = 20_000;
+            guard.rng = find_seed(|s| peek_rand_n(s, 2) % 2 == 0);
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 33, direction: 2, target_id: 922, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        let (_, broadcast) = {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 20_500)
+        };
+        assert!(!broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectHealth { object_id: 922, .. })),
+            "CanTame=false 不应驯服: {broadcast:?}");
+        {
+            let guard = state.lock().unwrap();
+            let m = guard.world.monsters.get(&922).unwrap();
+            assert!(!m.is_pet, "分身不可被诱惑之光驯服");
+            assert_eq!(m.owner_session, None);
+        }
+    }
+
+    /// 分身术(48)：C# `HumanObject.Mirroring`（`HumanObject.cs:4322-4355`）与
+    /// `Map.CompleteMagic` Mirroring（`Map.cs:1675-1687`）——无存活分身时 `LevelMagic` 后
+    /// +500ms 在朝向前一格生成 `CloneName`（"分身"）宠物；已有分身则 +500ms 让其 `Die()`
+    /// （不训练、不生成）；`NoPets` 地图只提示；落点不可走时落回施法者当前位置。
+    #[test]
+    fn mirroring_spawns_clone_kills_existing_and_respects_no_pets() {
+        let state = local_shared("mirroring");
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        let clone_info;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            if let Some(entry) = guard.maps.iter_mut().find(|m| m.file == "0") {
+                entry.safe_zones.clear();
+            }
+            let mut c = base_character(1, "分身", 1, 45, 20, 20);
+            c.mp = 1_000_000;
+            c.magics.push(learned(48, 1));
+            rx = add_character(&mut guard, "mirroring", c, 1, 7);
+            guard.world.monsters.clear();
+            clone_info = guard.entities.monsters.values()
+                .find(|m| m.name == "分身").cloned()
+                .expect("真实怪物表应含 分身（CloneName）");
+            guard.time_ms = 5_000;
+        }
+        // 1. 无分身：+500ms 在方向 2 的前一格 (21,20) 生成分身，并训练。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 48, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 48, cast: true, .. })),
+            "分身术应回 S.Magic(48, cast=true): {msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::MagicLeveled { spell: 48, .. })),
+            "生成新分身应训练分身术: {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            let p = &guard.pending_magic[0];
+            assert_eq!((p.spell, p.due_ms, p.map.as_str()), (48, 5_500, "0"));
+            match &p.kind {
+                PendingMagicKind::MirroringSpawn { pet, front_x, front_y } => {
+                    assert_eq!((*front_x, *front_y), (21, 20));
+                    assert_eq!(pet.name, "分身");
+                    assert!(pet.is_pet);
+                    assert_eq!(pet.owner_session, Some(1));
+                    assert_eq!(pet.pet_level, 0, "GetMonster 的 PetLevel 为 0");
+                    assert_eq!(pet.max_pet_level, 1);
+                    assert_eq!(pet.max_hp, clone_info.max_hp);
+                    assert_eq!(pet.hp, pet.max_hp);
+                }
+                other => panic!("应排入 MirroringSpawn，实际 {other:?}"),
+            }
+        }
+        let clone_id;
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 5_500);
+            let clone = guard.world.monsters.values()
+                .find(|m| m.name == "分身").cloned()
+                .expect("500ms 后应生成分身");
+            clone_id = clone.object_id;
+            assert!(clone.is_pet);
+            assert_eq!(clone.owner_session, Some(1));
+            assert_eq!((clone.x, clone.y), (21, 20));
+            assert_eq!(clone.hp, clone.max_hp);
+            assert_eq!(clone.pet_level, 0);
+            assert_eq!(clone.max_pet_level, 1);
+            assert_eq!(clone.max_hp, clone_info.max_hp);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectMonster(p) if p.object_id == clone_id)),
+                "生成分身应广播 ObjectMonster: {broadcast:?}");
+        }
+
+        // 2. 已有存活分身：+500ms 让分身 Die，不训练也不生成新分身。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "mirroring", 1_000_000);
+            guard.time_ms = 9_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 48, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 48, cast: true, .. })));
+        assert!(!msgs.iter().any(|m| matches!(m,
+            ServerMessage::MagicLeveled { spell: 48, .. })),
+            "解散已有分身不训练: {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1);
+            assert_eq!(guard.pending_magic[0].due_ms, 9_500);
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::MirroringKill { pet_id } if pet_id == clone_id),
+                "应排入 MirroringKill({clone_id})：{:?}", guard.pending_magic[0].kind);
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 9_500);
+            assert!(!guard.world.monsters.contains_key(&clone_id), "已有分身应被移除");
+            assert_eq!(guard.world.monsters.values().filter(|m| m.name == "分身").count(), 0);
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectDied { object_id, .. } if *object_id == clone_id)),
+                "解散分身应广播 ObjectDied: {broadcast:?}");
+            assert!(broadcast.iter().any(|m| matches!(m,
+                ServerMessage::ObjectRemove { object_id } if *object_id == clone_id)),
+                "解散分身应广播 ObjectRemove: {broadcast:?}");
+        }
+
+        // 3. 朝向前一格是墙：`ValidPoint(front)` 为假时落回施法者当前位置。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[(21, 20)]));
+            ready_caster(&mut guard, "mirroring", 1_000_000);
+            guard.time_ms = 15_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 48, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let _ = drain(&rx);
+        {
+            let mut guard = state.lock().unwrap();
+            let _ = pump(&mut guard, 15_500);
+            let clone = guard.world.monsters.values()
+                .find(|m| m.name == "分身").expect("墙格应回退到施法者位置");
+            assert_eq!((clone.x, clone.y), (20, 20), "前格不可走时落在施法者处");
+        }
+
+        // 4. NoPets 地图：只提示，不排入动作（C# cast 仍为 true）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            for m in guard.maps.iter_mut().filter(|m| m.file == "0") {
+                m.no_pets = true;
+            }
+            ready_caster(&mut guard, "mirroring", 1_000_000);
+            guard.time_ms = 20_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 48, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Chat { message, chat_type: 1 } if message == "无法在此地图召唤宠物。")),
+            "NoPets 地图应提示无法召唤宠物: {msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m,
+            ServerMessage::Magic { spell: 48, cast: true, .. })),
+            "NoPets 分支 C# 的 cast 仍为 true: {msgs:?}");
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.pending_magic.is_empty(), "NoPets 不应排入延时动作");
+        }
+    }
+
+    #[test]
+    fn weapon_attack_resolution_matches_csharp_switch() {
+        let mut guard = test_guard();
+        let mut ch = base_character(1, "战士甲", 0, 30, 10, 10);
+        ch.hp = 1000;
+        ch.mp = 1000;
+        ch.magics = vec![
+            learned(spell::SLAYING, 1),
+            learned(spell::THRUSTING, 2),
+            learned(spell::HALF_MOON, 1),
+            learned(spell::CROSS_HALF_MOON, 0),
+            learned(spell::DOUBLE_SLASH, 1),
+            learned(spell::TWIN_DRAKE_BLADE, 1),
+            learned(spell::FLAMING_SWORD, 1),
+        ];
+        let _rx = add_character(&mut guard, "war_a", ch, 1, 100);
+        let cost = |guard: &RuntimeState, sp: u8, lv: u8| -> i32 {
+            let info = guard.entities.magics.get(&sp).cloned()
+                .expect("技能表应包含武器技能");
+            info.base_cost as i32 + info.level_cost as i32 * lv as i32
+        };
+        let mp_now = |guard: &RuntimeState| -> i32 {
+            guard.accounts.get("war_a").unwrap().characters[0].mp
+        };
+        let mut direct = Vec::new();
+
+        // 1. 未开启攻杀剑术：请求 Slaying 退回普通攻击（`spell = None`）。
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::SLAYING, &mut direct).unwrap();
+        assert_eq!(wa.spell, 0, "未开启 Slaying 时应退回普通攻击");
+
+        // 2. DoubleSlash：扣蓝 `BaseCost + Level * LevelCost`，level 取用户技能等级。
+        let before = mp_now(&guard);
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::DOUBLE_SLASH, &mut direct).unwrap();
+        assert_eq!((wa.spell, wa.level), (spell::DOUBLE_SLASH, 1));
+        assert_eq!(mp_now(&guard), before - cost(&guard, spell::DOUBLE_SLASH, 1));
+
+        // 3. 蓝量不足：DoubleSlash 退回普通攻击且不扣蓝。
+        guard.accounts.get_mut("war_a").unwrap().characters[0].mp = 0;
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::DOUBLE_SLASH, &mut direct).unwrap();
+        assert_eq!(wa.spell, 0);
+        assert_eq!(mp_now(&guard), 0);
+
+        // 4. Thrusting：学会即可用，不扣蓝。
+        guard.accounts.get_mut("war_a").unwrap().characters[0].mp = 500;
+        let before = mp_now(&guard);
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::THRUSTING, &mut direct).unwrap();
+        assert_eq!((wa.spell, wa.level), (spell::THRUSTING, 2));
+        assert_eq!(mp_now(&guard), before);
+
+        // 5. FlamingSword / TwinDrakeBlade 需先由 SpellToggle 置位。
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::FLAMING_SWORD, &mut direct).unwrap();
+        assert_eq!(wa.spell, 0, "FlamingSword 未开启标记时应退回普通攻击");
+        guard.player_skills.entry(1).or_default().flaming_sword = true;
+        let before = mp_now(&guard);
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::FLAMING_SWORD, &mut direct).unwrap();
+        assert_eq!((wa.spell, wa.level), (spell::FLAMING_SWORD, 1));
+        assert_eq!(mp_now(&guard), before, "FlamingSword 出手不再扣蓝（开关时已扣）");
+
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::TWIN_DRAKE_BLADE, &mut direct).unwrap();
+        assert_eq!(wa.spell, 0, "TwinDrakeBlade 未开启标记时应退回普通攻击");
+        guard.player_skills.entry(1).or_default().twin_drake_blade = true;
+        let before = mp_now(&guard);
+        let wa = resolve_weapon_attack(&mut guard, 1, spell::TWIN_DRAKE_BLADE, &mut direct).unwrap();
+        assert_eq!((wa.spell, wa.level), (spell::TWIN_DRAKE_BLADE, 1));
+        assert_eq!(mp_now(&guard), before - cost(&guard, spell::TWIN_DRAKE_BLADE, 1));
+    }
+
+    #[test]
+    fn weapon_attack_passives_apply_fatal_sword_and_hemorrhage() {
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let mut ch = base_character(1, "刺客甲", 3, 30, 10, 10);
+        ch.hp = 1000;
+        ch.mp = 500;
+        ch.magics = vec![
+            learned(spell::FATAL_SWORD, 1),
+            learned(spell::HEMORRHAGE, 1),
+            learned(spell::MPEATER, 1),
+            learned(spell::FENCING, 1),
+            learned(spell::SPIRIT_SWORD, 1),
+        ];
+        let _rx = add_character(&mut guard, "ass_a", ch, 1, 100);
+        guard.world.monsters.insert(900, test_monster(900, 11, 10, 5000, 0));
+        {
+            let st = guard.player_skills.entry(1).or_default();
+            st.fatal_sword = true;
+        }
+        let max_dc = {
+            let c = guard.accounts.get("ass_a").unwrap().characters.first().unwrap();
+            guard.derived_stats(c).max_dc
+        };
+        // 仅 FatalSword：数据为 魔威下限 20 / 倍率 1.0 → `GetPower = round(20/4*2) = 10`，
+        // `GetDamage(100) = (100 + 10) * 1.0 = 110`。
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let hit = apply_weapon_attack_passives(
+            &mut guard, 1, 0, MagicTargetRef::Monster(900), 100, &mut direct, &mut broadcast,
+        );
+        assert!(hit.fatal_sword, "FatalSword 标记生效于本击");
+        assert_eq!(hit.power, 110, "FatalSword 的 GetDamage 应为 (100+10)*1.0");
+        assert!(guard.world.monsters.get(&900).unwrap().poisons.is_empty(),
+            "未触发 Hemorrhage 不应上毒");
+
+        // 再叠加 Hemorrhage：数据为 倍率 0.2+0.05*1 / 威力 0 → `GetDamage(110) = 27`。
+        guard.player_skills.entry(1).or_default().hemorrhage = true;
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let hit = apply_weapon_attack_passives(
+            &mut guard, 1, 0, MagicTargetRef::Monster(900), 100, &mut direct, &mut broadcast,
+        );
+        assert!(hit.fatal_sword, "FatalSword 标记生效于本击");
+        assert_eq!(hit.power, 27, "Hemorrhage 的 GetDamage(110) 应为 110*0.25=27（实际 {}）", hit.power);
+        {
+            let monster = guard.world.monsters.get(&900).unwrap();
+            let bleeding = monster.poisons.iter()
+                .find(|p| p.ptype == poison_type::BLEEDING)
+                .expect("Hemorrhage 应施加流血毒");
+            assert_eq!(bleeding.tick_speed, 1000);
+            assert_eq!(bleeding.value, max_dc + 1);
+        }
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectEffect { object_id: 900, effect, .. }
+                if *effect == spell_effect::HEMORRHAGE)),
+            "应广播 Hemorrhage 特效: {broadcast:?}");
+
+        let mut direct2 = Vec::new();
+        let mut broadcast2 = Vec::new();
+        confirm_weapon_hit(
+            &mut guard, 1, MagicTargetRef::Monster(900), true, true, &mut direct2, &mut broadcast2,
+        );
+        assert!(!guard.player_skills.get(&1).unwrap().fatal_sword, "命中后应清除 FatalSword");
+        assert!(broadcast2.iter().any(|m| matches!(m,
+            ServerMessage::ObjectEffect { object_id: 900, effect, .. }
+                if *effect == spell_effect::FATAL_SWORD)),
+            "命中后应广播 FatalSword 特效: {broadcast2:?}");
+
+        // 未命中同样清掉 FatalSword 标记（C# `CompleteAttack:6849`）。
+        guard.player_skills.entry(1).or_default().fatal_sword = true;
+        let mut direct3 = Vec::new();
+        let mut broadcast3 = Vec::new();
+        confirm_weapon_hit(
+            &mut guard, 1, MagicTargetRef::Monster(900), true, false, &mut direct3, &mut broadcast3,
+        );
+        assert!(!guard.player_skills.get(&1).unwrap().fatal_sword);
+        assert!(!broadcast3.iter().any(|m| matches!(m,
+            ServerMessage::ObjectEffect { effect, .. } if *effect == spell_effect::FATAL_SWORD)));
+    }
+
+    #[test]
+    fn weapon_attack_sweeps_hit_expected_tiles() {
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let mut ch = base_character(1, "战士乙", 0, 30, 10, 10);
+        ch.direction = 2;
+        ch.magics = vec![
+            learned(spell::THRUSTING, 1),
+            learned(spell::HALF_MOON, 1),
+            learned(spell::CROSS_HALF_MOON, 1),
+        ];
+        let _rx = add_character(&mut guard, "war_b", ch, 1, 100);
+        // Thrusting：正前 2 格（12,10）首个目标受击。
+        guard.world.monsters.insert(901, test_monster(901, 12, 10, 5000, 0));
+        // HalfMoon（朝向 Right=2）：从 PreviousDir 起 4 格跳过正前 → (11,9)/(11,11)/(10,11)。
+        guard.world.monsters.insert(902, test_monster(902, 11, 11, 5000, 0));
+        // CrossHalfMoon：除正前 (11,10) 外 7 格。
+        guard.world.monsters.insert(903, test_monster(903, 10, 9, 5000, 0));
+
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        weapon_attack_sweep(
+            &mut guard, 1, spell::THRUSTING, 2, 100, &mut direct, &mut broadcast, &mut logs,
+        );
+        assert!(guard.world.monsters.get(&901).unwrap().hp < 5000, "Thrusting 应命中正前 2 格目标");
+        assert_eq!(guard.world.monsters.get(&902).unwrap().hp, 5000, "Thrusting 不应波及侧面");
+
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        weapon_attack_sweep(
+            &mut guard, 1, spell::HALF_MOON, 2, 100, &mut direct, &mut broadcast, &mut logs,
+        );
+        assert!(guard.world.monsters.get(&902).unwrap().hp < 5000, "HalfMoon 应命中 (11,11)");
+        assert_eq!(guard.world.monsters.get(&903).unwrap().hp, 5000, "HalfMoon 不应波及 (10,9)");
+
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        weapon_attack_sweep(
+            &mut guard, 1, spell::CROSS_HALF_MOON, 2, 100, &mut direct, &mut broadcast, &mut logs,
+        );
+        assert!(guard.world.monsters.get(&903).unwrap().hp < 5000, "CrossHalfMoon 应命中 (10,9)");
+    }
+
+    #[test]
+    fn battle_cry_uses_level_threshold_and_skips_cool_eye_monsters() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let _rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut c = base_character(1, "战吼", 0, 30, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(spell::BATTLE_CRY, 3));
+            _rx = add_character(&mut guard, "cry", c, 1, 7);
+            let mut normal = test_monster(2001, 21, 20, 500, 0);
+            normal.operate_time_ms = 777;
+            guard.world.monsters.insert(2001, normal);
+            let mut immune = test_monster(2002, 21, 21, 500, 0);
+            // 真实怪物表 505（精灵1）的 `反隐`（CoolEye）为 100。
+            immune.info_id = 505;
+            immune.operate_time_ms = 888;
+            guard.world.monsters.insert(2002, immune);
+            assert_eq!(guard.entities.monsters.get(&505).map(|i| i.cool_eye), Some(100),
+                "真实怪物表 505 应为 CoolEye=100");
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::BATTLE_CRY, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(matches!(guard.pending_magic.first().map(|p| &p.kind),
+                Some(PendingMagicKind::LionRoar { battle_cry: true, .. })),
+                "战吼应排入 LionRoar{{battle_cry:true}}");
+            assert!(drain(&_rx).iter().any(|m| matches!(m, ServerMessage::Magic { spell: 153, cast: true, .. })));
+            // 3 级战吼阈值 30：掷 0..99 不超过 30 才生效。
+            guard.rng = seed_for_mod_at(100, 0, |r| r <= 30);
+            pump(&mut guard, 5_500);
+        }
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&2001).unwrap().operate_time_ms, 0,
+                "战吼命中普通怪物应 `OperateTime = 0`");
+            assert_eq!(guard.world.monsters.get(&2002).unwrap().operate_time_ms, 888,
+                "`CoolEye == 100` 的怪物应免疫战吼");
+        }
+        // 未过阈值：全部怪物都不受影响。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.get_mut(&2001).unwrap().operate_time_ms = 555;
+            ready_caster(&mut guard, "cry", 1000);
+            guard.time_ms = 6_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::BATTLE_CRY, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            guard.rng = seed_for_mod_at(100, 0, |r| r > 30);
+            pump(&mut guard, 6_500);
+            assert_eq!(guard.world.monsters.get(&2001).unwrap().operate_time_ms, 555,
+                "未过战吼阈值时不应影响怪物");
+        }
+    }
+
+    #[test]
+    fn portal_creates_spell_objects_and_pairs_teleport() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let _rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut c = base_character(1, "传送门", 1, 30, 20, 20);
+            c.mp = 1000;
+            c.direction = 4;
+            c.magics.push(learned(spell::PORTAL, 2));
+            _rx = add_character(&mut guard, "portal", c, 1, 7);
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::PORTAL, direction: 4, target_id: 0, x: 22, y: 20, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(matches!(guard.pending_magic.first().map(|p| &p.kind),
+                Some(PendingMagicKind::Portal { x: 22, y: 20, duration: 90, passthrough: 3 })),
+                "2 级传送门应为 90 秒、可通过 3 次");
+            pump(&mut guard, 5_500);
+            let portals: Vec<_> = guard.spell_objects.iter()
+                .filter(|s| s.spell == spell::PORTAL).collect();
+            assert_eq!(portals.len(), 1, "第一个传送门应已生成");
+            assert_eq!(
+                (portals[0].x, portals[0].y, portals[0].value, portals[0].tick_speed_ms),
+                (22, 20, 3, 2000),
+            );
+            assert_eq!(portals[0].expire_time_ms, 5_500 + 90_000);
+            ready_caster(&mut guard, "portal", 1000);
+            guard.time_ms = 6_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::PORTAL, direction: 4, target_id: 0, x: 20, y: 24, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            pump(&mut guard, 6_500);
+            assert_eq!(guard.spell_objects.iter()
+                .filter(|s| s.spell == spell::PORTAL).count(), 2, "第二座传送门应已生成");
+        }
+        // 站上第一座传送门，朝下（4）→ 传送到第二座传送门下方 (20,25)。
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(ch) = guard.accounts.get_mut("portal")
+                .and_then(|a| a.characters.first_mut())
+            {
+                ch.x = 22;
+                ch.y = 20;
+                ch.direction = 4;
+            }
+            guard.time_ms = 7_500;
+            pump(&mut guard, 7_500);
+            assert_eq!(guard.pending_teleports.len(), 1, "踩上传送门应排一次传送");
+            let tp = &guard.pending_teleports[0];
+            assert_eq!(
+                (tp.session_id, tp.map.as_str(), tp.x, tp.y, tp.spell),
+                (1, "0", 20, 25, spell::PORTAL),
+            );
+            let first = guard.spell_objects.iter()
+                .find(|s| s.spell == spell::PORTAL && s.x == 22)
+                .expect("第一座传送门应仍在");
+            assert_eq!(first.value, 2, "使用一次后 Value 应递减");
+        }
+    }
+
+    #[test]
+    fn counter_attack_strikes_back_when_player_is_hit() {
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let mut c = base_character(1, "反击", 0, 35, 20, 20);
+        c.hp = 1000;
+        c.mp = 1000;
+        c.magics.push(learned(spell::COUNTER_ATTACK, 3));
+        let _rx = add_character(&mut guard, "ctr", c, 1, 7);
+        guard.world.monsters.insert(900, test_monster(900, 21, 20, 5000, 0));
+        guard.time_ms = 10_000;
+        let mut fired = false;
+        for attempt in 0..64u64 {
+            {
+                let st = guard.player_skills.entry(1).or_default();
+                st.counter_attack = true;
+                st.counter_attack_until_ms = 17_000;
+            }
+            guard.rng = 0x1234_5678_9ABC_DEF1u64.wrapping_add(attempt);
+            let mut direct = Vec::new();
+            let mut broadcast = Vec::new();
+            counter_attack_cast(
+                &mut guard, 1, MagicTargetRef::Monster(900), &mut direct, &mut broadcast,
+            );
+            if direct.iter().any(|(sid, m)| *sid == 1 && matches!(m,
+                ServerMessage::ObjectMagic { spell, cast: true, .. }
+                    if *spell == spell::COUNTER_ATTACK))
+            {
+                fired = true;
+                break;
+            }
+            guard.pending_magic.clear();
+            guard.player_skills.entry(1).or_default().counter_attack = false;
+        }
+        assert!(fired, "反击应在若干随机种子下成功触发");
+        assert!(!guard.player_skills.get(&1).unwrap().counter_attack,
+            "触发后应清除 CounterAttack 标记");
+        assert!(matches!(guard.pending_magic.first().map(|p| &p.kind),
+            Some(PendingMagicKind::CounterAttack { .. })), "应排入延时 AC 反击伤害");
+        let hp_before = guard.world.monsters.get(&900).unwrap().hp;
+        pump(&mut guard, 10_000);
+        assert!(guard.world.monsters.get(&900).map(|m| m.hp).unwrap_or(0) < hp_before,
+            "反击应造成 AC 伤害");
+    }
+
+    #[test]
+    fn focus_and_meditation_roll_from_real_skills() {
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[]));
+        let mut c = base_character(1, "专注", 4, 30, 20, 20);
+        c.magics.push(learned(spell::FOCUS, 1));
+        c.magics.push(learned(spell::MEDITATION, 3));
+        let _rx = add_character(&mut guard, "archer", c, 1, 7);
+        // Focus：`Random.Next(5) <= Level`。
+        guard.rng = seed_for_mod_at(5, 0, |r| r <= 1);
+        let mut direct = Vec::new();
+        assert!(range_focus_roll(&mut guard, 1, &mut direct), "专注应在概率命中时触发");
+        guard.rng = seed_for_mod_at(5, 0, |r| r > 1);
+        assert!(!range_focus_roll(&mut guard, 1, &mut direct), "未过专注判定应返回 false");
+
+        // Meditation：`Random.Next(10) >= 8 - 等级 - 集中加持`（3 级 → >= 5）。
+        guard.rng = seed_for_mod_at(10, 0, |r| r >= 5);
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        gather_element(&mut guard, 1, &mut direct, &mut broadcast);
+        let skill = guard.player_skills.get(&1).unwrap();
+        assert_eq!(skill.elements_level, 1, "冥想术 3 级应收集到 1 点元素值");
+        assert!(!skill.has_elemental, "不足 50 点尚不显示元素球");
+        guard.rng = seed_for_mod_at(10, 0, |r| r < 5);
+        gather_element(&mut guard, 1, &mut direct, &mut broadcast);
+        assert_eq!(guard.player_skills.get(&1).unwrap().elements_level, 1, "未过判定不应收集");
+    }
+
+    #[test]
+    fn fast_move_is_a_no_op_cast() {
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut c = base_character(1, "快速移动", 1, 30, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(spell::FAST_MOVE, 2));
+            rx = add_character(&mut guard, "fastmove", c, 1, 7);
+            guard.world.monsters.insert(2101, test_monster(2101, 21, 20, 500, 0));
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::FAST_MOVE, direction: 2, target_id: 2101, x: 21, y: 20, spell_target_lock: false,
+        });
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::Magic { spell: 54, cast: false, .. })),
+            "快速移动应回 S.Magic{{cast:false}}: {msgs:?}");
+        let guard = state.lock().unwrap();
+        assert!(guard.pending_magic.is_empty(), "快速移动不应排入任何延时动作");
+        assert_eq!(guard.world.monsters.get(&2101).unwrap().hp, 500, "快速移动不应造成伤害");
     }

@@ -1563,7 +1563,7 @@ mod tests {
                 inventory: crate::state::empty_bag(), equipment: vec![None; 14],
                 magics, buffs: vec![], lover_index: 0, lover_date: 0,
                 mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
-                heal_amount: 0, heal_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
+                heal_amount: 0, heal_time_ms: 0, vamp_amount: 0, vamp_time_ms: 0, action_time_ms: 0, spell_time_ms: 0,
                 attack_time_ms: 0,
                 operate_time_ms: 0,
                 enter_seq: 0,

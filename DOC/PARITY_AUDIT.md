@@ -21,7 +21,7 @@
 - 服务端明显领先于客户端：大量服务端包/逻辑已经存在，但 Rust 客户端没有对应界面、请求或响应处理。
 - 与完整 Crystal 相比仍有数量级差距，最大的空白是：
   1. 200+ 怪物特殊 AI 基本未移植；
-  2. 110 个可玩法术只有约 34 个显式逐技能分支；
+  2. 110 个可玩法术全部有显式逐技能分支或显式空处理（2027-01-01 补齐战士 1-17 / 刺客 91-107 / 弓手 121-141，并补齐 `FastMove(54)` 显式 `cast=false`、`Focus(121)`/`Meditation(126)` 远程/命中挂钩、`Portal(152)` 双传送门与 `BattleCry(153)` 阈值判定），`legacy_effect` 仅作未知技能号兜底；
   3. 客户端已接通 NPC 商店/出售/普通与特殊修理/买回、背包格操作（移动/合并/拆分/整理/丢弃与交易栏换位，2026-12-27 日志）、PK/宠物模式切换与死亡/复活/复生确认（2026-12-27），但仍缺任务/英雄/宠物/坐骑/钓鱼/行会战等大量界面；本表部分统计行为 2026-12-26 审计快照，最新进度见 `.workbuddy/memory/2026-12-27.md`；
   4. 仓库、精炼、合成/觉醒、租赁、寄售市场、商城、排行榜、攻城等完整系统未实现；
   5. 行会仅内存简化版，账号仍是演示级文本存储。
@@ -35,8 +35,8 @@
 | 客户端场景源码 | `Client/MirScenes` 46 文件 / 42,367 行 | `client/src/main.rs` + `ui.rs` + `gfx.rs` + `audio.rs` | C# `GameScene.cs` 单文件 13,509 行 |
 | 客户端对话框 | `Client/MirScenes/Dialogs` 39 文件 / 25,445 行 | 约 18 个区域有对应绘制函数 | 很多是简化面板 |
 | 协议消息类型 | `ClientPacketIds` 165 / `ServerPacketIds` 287 | `ClientMessage` 77 / `ServerMessage` 122 | Rust 含扩展包，不是 1:1 同名映射 |
-| 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 约 34 项显式逐技能分支 | 其余走通用 `legacy_effect` 近似或未实现 |
-| 自动化测试 | 原版独立测试项目 | workspace 242 项串行通过（client 70、common 43、server 87、tools 13、microgateway 29） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
+| 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 全部原版可玩法术均有显式对齐分支或显式空处理（2027-01-01）；`legacy_effect` 仅作未知技能兜底 | 无已知技能落入 `legacy_effect`；远程普攻命中率/延时弹道仍为简化公式 |
+| 自动化测试 | 原版独立测试项目 | workspace 382 项串行通过（client 102、common 56、guiedit 24、microgateway 30、server 156、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
 
 协议数量只能说明“消息覆盖面”，不能等同于功能完成度。例如 Rust 实现了 78 种入站消息，但其中 `BuyItemBack` 是空处理；反之一个复杂系统也可能只复用少数消息。
 
@@ -49,8 +49,8 @@
 | 地图、移动、传送、视野 | ◐ | 走路/跑步、格子可达性、换图、NPC 传送、大地图搜索/坐标传送、`DataRange=16`、视野增量同步、空间桶 tick 同步 | 地图门/机关 `Opendoor`、地震/天气/昼夜、地图事件脚本、全部 `MapInfo` 属性尚未生效 |
 | 刷怪、巡逻、波次、稀有度 | ✅ | `RESPAWN`、路线巡逻、`ROUTE`、`TICKS`、`SAVETIME` 跨重启、`RespawnSaves`、玩家数波次倍率、`SpawnMultiplier`、稀有度缩放 | 特殊怪物自身 AI 不在此项；部分高级刷怪限制未覆盖 |
 | 怪物 AI、宠物 AI | ◐ | 通用近战/远程、守卫、出生保护、移动/攻击冷却、巡逻、基础召唤兽随主人/攻击、部分 Buff/中毒 | 原版 212 个怪物类文件的特殊阶段、召唤、反伤、分裂、麻痹、冰冻、遁地、陷阱、攻城怪等绝大多数未移植；智能宠物系统未实现 |
-| 普攻、远程、升级、耐久 | ◐ | 近战/弓手远程、武器技能（刺杀/半月/烈火等通过 `Attack.spell`）、命中/防御/暴击/吸血、装备耐久、经验与多级升级、背包/装备属性汇总 | 刺客/弓手多数专属技能、完整属性表、全部装备专属效果未对齐 |
-| 施法系统 | ◐ | 死亡/时间锁/重试队列、冷却、MP 消耗、射程、熟练度升级、`S.Magic`/`ObjectMagic`；13 个基础/群攻技能 + 火墙(39)/寒冰掌(41)/魔法盾(43)/魔力强化(51)/冰刺术(53)/天霜冰环(50)/流星打击(52)/风暴逃脱(55)/瞬息移动(37)（2026-12-27）+ 约 21 个道士分支显式实现；`Teleport` 支持 `NOTELEPORT`、绑定地图随机落点与延后换图队列；寒冰掌与冰刺术共用命中后 SLOW/FROZEN；StormEscape 复用延后换图并广播 `SpellEffect(23)` | 110 个原版可玩法术仅约 39 个有显式对齐分支；其余走 `legacy_effect` 通用近似或未实现；麻痹/冰冻/眩晕禁止施法未完整建模；技能音效/特效表未全接 |
+| 普攻、远程、升级、耐久 | ◐ | 近战/弓手远程、武器技能（刺杀/半月/十字半月/攻杀/双刀/双龙斩/烈火通过 `Attack.spell` 解析与 `C.SpellToggle` 开关，2027-01-01）、近战被动（`FatalSword`/`MPEater`/`Hemorrhage`/`Fencing`/`SpiritSword`）与剑术范围清扫、`RefreshSkills` 属性加成、命中/防御/暴击/吸血、装备耐久、经验与多级升级、背包/装备属性汇总 | 普攻本体仍是旧纵切伤害公式（未改为 C# 300ms 延时 `DelayedType.Damage` 与 `CompleteAttack` 两段式）；`CounterAttack` 被击反击、弓手 `Focus` 专注与命中率判定、`Meditation` 命中收集元素球已接入（2027-01-01）；完整属性表与全部装备专属效果未对齐 |
+| 施法系统 | ◐ | 死亡/时间锁/重试队列、冷却、MP 消耗、射程、熟练度升级、`S.Magic`/`ObjectMagic`；13 个基础/群攻技能 + 火墙(39)/寒冰掌(41)/魔法盾(43)/魔力强化(51)/冰刺术(53)/天霜冰环(50)/流星打击(52)/风暴逃脱(55)/瞬息移动(37)/圣言术(44)/吸血术(45)/抗拒火环(32)/诱惑之光(33)/分身术(48)（2027-01-01）+ 约 21 个道士分支显式实现；`Teleport` 支持 `NOTELEPORT`、绑定地图随机落点与延后换图队列；寒冰掌与冰刺术共用命中后 SLOW/FROZEN；StormEscape 复用延后换图并广播 `SpellEffect(23)`；吸血术 `VampAmount` 每 500ms 最多 10 点转入生命回复；抗拒火环复用 `Repulsion` 并读取 `MonsterInfo.CanPush`；诱惑之光按 `CanTame`/`IsBoss` 驯服为宠物；分身术按 `CloneName` 生成/解散宠物分身；2027-01-01 补齐战士(1-17)/刺客(91-107)/弓手(121-141)全部施法分支与 `complete_warrior_magic` 延时结算（野蛮冲撞/移形换位/后撤/逐日剑法/陷阱/爆炸陷阱/束缚箭/召唤/元素球/战斗模式），新增 11 个服务端包（`S.SpellToggle` 及冲刺/后撤/瞬步/`RemoveDelayedExplosion`/`SetBindingShot`）与 `C.SpellToggle` 开关 | 2027-01-01 续作补齐剩余 5 项：`FastMove(54)` 按 C# `default: cast=false` 显式空处理、`Focus(121)` 接入远程普攻（触发时命中率翻倍/广播 `Spell=Focus`/`LevelMagic`）、`Meditation(126)` 命中后 `GatherElement` 收集元素球、`Portal(152)` 双传送门 `SpellObject` 配对传送（`TickSpeed=2000`、`Value` 次数递减、Despawn 联动）、`BattleCry(153)` 5×5 阈值判定（`MonsterInfo.CoolEye` 取数据库反隐列，`==100` 免疫）；战士 `CounterAttack` 被击反击（`counter_attack_cast`，怪物/玩家命中触发、延时到 `AttackTime` 结算 AC 伤害）已接入；剩余缺口：麻痹/冰冻/眩晕禁止施法未完整建模；诱惑之光 `RageTime`/`TameTime` 与宠物名 `S.ObjectName` 广播未建模；`BattleCry` 的 `target.Target = player` 未建模（Rust 怪物逐帧按最近玩家选目标）；弓手召唤兽存活时限（`AliveTime`）只计算未落到怪物状态、同名召唤兽 `Recall` 语义未实现；技能音效/特效表未全接（客户端只接 `SpellToggle` 状态与攻击技能选择，无武器技能开关 UI） |
 | Buff/中毒/SpellObject | ◐ | 59 项 `BuffInfo`、叠层/时长/安全区暂停、属性合并、`AddBuff/RemoveBuff/PauseBuff`；毒/绿毒/麻痹等基础；火墙/毒云/治疗圈等地面法术对象和 tick 框架 | 多数 Buff 仍只在少数技能中接入；常驻循环特效、完整投射物轨迹、全部状态图标/持续时间与客户端同步不足 |
 | 背包、装备、物品格操作 | ◐ | 86 格定长背包、交换/合并/拆分/整理/刷新、穿戴/卸下、条件/腕力/负重、鉴定、绑定、诅咒、婚戒、持久、修理、拾取/丢弃、交易栏格操作 | 仓库/随身仓库未实现；英雄背包、鱼竿、精炼、镶嵌、装备强化/觉醒/降级/重置/合成、租赁、限时/过期、自动回收、任务背包未实现；客户端拖拽未接入 |
 | 使用消耗品、技能书 | ◐ | 技能书前置校验/学习/回包；药水基础回复；神秘水解锁诅咒；部分卷轴基础 | 药品仍主要为旧纵切回包路径；卷轴各 Shape、随机传送/回城/祝福油等完整效果未对齐；`CanUseItem` 全量校验未覆盖所有物品类型 |
@@ -83,7 +83,7 @@
 | PK 模式、死亡/复活、转生交互 | ◐ | 服务端已有模式、死亡、回城复活、转生协议逻辑；客户端 `Ctrl + H` 循环 `ChangeAMode`（300ms 节流）、`Ctrl + A` 循环 `ChangePMode`（500ms 节流）并显示原版模式提示；`S.Death` 播放 Die→Dead、动画播完弹 DiedTip（Yes 发 `TownRevive`）、死亡期间禁止移动/攻击/施法；`S.Revived`/`S.ObjectRevived` 复活动作与 `Magic2/1220` 光效；`S.RequestReincarnation` 确认框（Yes 发 `AcceptReincarnation`）与 `S.CancelReincarnation` 关闭；`ColourChanged`/`ObjectColourChanged` 名字颜色、`ObjectHidden` 半透明隐身；服务端视野同步补发其他玩家颜色 | 原版独立双弹窗（DiedTip 与复生确认同时存在）简化为单模态确认框；无图形模式按钮（沿用原版快捷键）；行会战名字颜色、死亡掉落展示、原地复活药水交互未实现 |
 | 任务、英雄、智能宠物、坐骑、钓鱼、攻城/领地、寄售、商城、排行榜、举报、精炼、觉醒、合成、租赁 | ⬜ | 无对应界面/面板 | 原版 `QuestDialog`、`HeroDialogs`、`IntelligentCreatureDialogs`、`MountDialog`、`FishingDialog`、`GuildTerritoryDialog`、`TrustMerchantDialog`、`GameshopDialog`、`RankingDialog`、`ReportDialog`、`SocketDialog`、`ItemRental*` 等未实现 |
 | 设置、按键、辅助 | ◐ | `Mir2Config.ini` 子集读写（`client/src/config.rs`）：`DoorAnimation`、音量、`SkillMode/SkillBar/Effect/DropView/NameView/HPMPView/TransparentChat/NewMove/UIScalePercent`、8 项聊天过滤、`AccountID/Password` 自动填充与自动登录、`[Network] UseConfig`；保留注释/未知键/BOM/CRLF，缩放切换即时保存、退出保存；游戏内选项面板（技能模式/技能栏/特效/掉落名/角色名/HP 文本/音量条/窗口缩放） | `KeyboardLayoutDialog`、GraphicsDialog 完整分页（全屏/ScaleMode/文字后端/后处理）、自动吃药/自动拾取/自动回收/辅助设置未实现 |
-| 协议响应完整性 | ◐ | 94 个 `ServerMessage` 变体在客户端源码中有引用（123 个中） | 仍有 29 个服务端消息变体客户端未引用；见第 5 节 |
+| 协议响应完整性 | ✅ | 全部 `ServerMessage` 变体在客户端有匹配分支（2027-01-01 补齐 `LevelChanged`/`ObjectLeveled`/`GainedGold`/`MagicLeveled`/`MagicDelay`/`RemoveMagic` 以及 `SpellToggle`/冲刺/后撤/瞬步/`RemoveDelayedExplosion`/`SetBindingShot`，移除兜底 `_` 分支），并实现技能冷却提示与 `SpellToggle` 武器技能状态跟踪 | 部分回包仅做最小状态更新（如 `RefreshItem`/`PauseBuff` 无界面表现）；`RemoveDelayedExplosion`/`SetBindingShot` 仅有空占位；客户端发送侧仍有 `MagicKey`/`ChangeTrade`/`BuyItemBack` 三个变体未发，且无武器技能开关（半数以上需要 `C.SpellToggle` 主动开启）的交互 |
 
 ## 4. 原版客户端 Dialog 对照
 
@@ -149,16 +149,16 @@ MagicKey, ChangeTrade, BuyItemBack
 
 `DropItem/MoveItem/MergeItem/SplitItem/SortInventory/RefreshInventory/ChangeAMode/ChangePMode/TownRevive/AcceptReincarnation/CancelReincarnation` 已由客户端发送。剩余三项：`MagicKey`（快捷技能绑定 UI）、`ChangeTrade`（图形化允许交易开关，仍由 `@allowtrade` 驱动）、`BuyItemBack`（原版买回走 `@BuyBack` + `BuyItem`，该包保持空处理）。
 
-### 5.3 服务端已定义但 Rust 客户端源码未引用的 `ServerMessage`（2026-12-27 复核）
+### 5.3 服务端已定义但 Rust 客户端源码未引用的 `ServerMessage`（2027-01-01 复核）
 
 ```text
-RemoveMagic, MagicDelay, MagicLeveled, LevelChanged, ObjectLeveled, GainedGold
+无
 ```
 
-高影响断点：
+高影响断点状态：
 
 1. NPC `BuyItemBack` 包仍为空处理；原版客户端买回实际使用 `@BuyBack` 页面的 `NpcGoods` + `BuyItem(Type=Buy)`，这条路径与购买/出售/修理面板现已可用。
-2. `S.LevelChanged`/`S.ObjectLeveled`/`S.GainedGold`/`S.MagicDelay`/`S.MagicLeveled`/`S.RemoveMagic` 客户端仍未消费：升级/金币变化依赖 `CharacterStats`、`GainExperience` 等旁路包刷新，技能升级延迟与 `RemoveMagic`（转职/遗忘技能）没有客户端表现。
+2. `S.LevelChanged`/`S.ObjectLeveled`/`S.GainedGold`/`S.MagicDelay`/`S.MagicLeveled`/`S.RemoveMagic` 已由客户端消费（`client/src/main.rs`）：升级更新等级/经验/上限并播放 `Magic2/1200` 光效与 LevelUp 音效；其他对象升级播放 `Magic2/1180`；`GainedGold` 累加金币并提示；`MagicLeveled` 更新技能等级/熟练度；`MagicDelay` 写入冷却时长，客户端按 `CastTime + Delay` 阻止重复施法并提示剩余秒数；`RemoveMagic` 按 `PlaceId` 删除技能并清理冷却。
 3. `InventoryRefresh`/`UseItem`/`MoveItem`/`MergeItem`/`SplitItem`/`SplitItem1`、攻击/宠物模式、死亡/复活/复生、名字颜色与隐身包已在 2026-12-27 接入客户端（对应测试见 `.workbuddy/memory/2026-12-27.md`）。
 
 ### 5.4 原版有但 Rust 协议枚举尚未覆盖的主要客户端包组
@@ -190,7 +190,7 @@ RequestHeroSkills / UpdateHeroSkills
 - [x] 移动、传送、视野裁剪、增量可见性同步、空间桶 tick 同步。
 - [x] RESPAWN/ROUTE/TICKS/SAVETIME/稀有度/SpawnMultiplier。
 - [x] 通用怪物战斗、弓手远程、武器技能、经验升级、装备耐久。
-- [x] 34 个左右显式对齐技能分支 + 通用纵切回退框架。
+- [x] 战士/法师/道士/刺客/弓手原版可玩法术均已有显式对齐分支（2027-01-01 补齐战士 1-17 / 刺客 91-107 / 弓手 121-141 与武器技能普攻接入）+ 通用纵切回退框架。
 - [x] Buff/中毒/SpellObject/效果包基础框架。
 - [x] 86 格背包操作、装备穿戴/卸下/鉴定/绑定/诅咒/婚戒/耐久/修理。
 - [x] 面对面交易核心闭环、邮件与附件、基础好友/组队/婚姻/师徒/行会。
@@ -209,7 +209,8 @@ RequestHeroSkills / UpdateHeroSkills
 
 ### P1：服务端功能缺口
 
-- [ ] 110 个原版可玩法术剩余约 76 个的逐技能对齐（刺客/弓手/战士/法师/道士完整分支）。
+- [x] 剩余 `FastMove(54)`、`Focus(121)`、`Meditation(126)`、`Portal(152)`、`BattleCry(153)` 的逐技能对齐（2027-01-01：原版可玩法术已无技能落入 `legacy_effect`）。
+- [~] 普攻本体改为 C# `HumanObject.Attack` 原版流程：`CounterAttack` 被击反击、远程 `Focus` 专注与命中率判定、命中 `GatherElement` 已接入（2027-01-01）；`DelayedType.Damage` 300ms 延时结算与 `CompleteAttack` 两段式仍未改，弓手箭矢技能未走独立箭矢 Buff 链路。
 - [ ] 200+ 怪物类特殊 AI（阶段、召唤、反伤、分裂、麻痹、冰冻、陷阱、攻城怪等）。
 - [ ] 仓库、精炼、合成、觉醒、分解、镶嵌、租赁、时装/翅膀/变身。
 - [ ] NPC 脚本完整命令/条件/变量/任务接口/输入框。

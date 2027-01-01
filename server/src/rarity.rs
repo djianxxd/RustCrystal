@@ -257,6 +257,8 @@ mod tests {
             view: 5, exp: 100, min_ac: 4, max_ac: 6, min_dc: 5, max_dc: 8,
             min_mac: 0, max_mac: 0, undead: false, magic_resist: 0,
             max_hp: 100, attack_speed: 2000, move_speed: 1800,
+            can_push: true, can_tame: true, is_boss: false, accuracy: 5, agility: 15,
+            cool_eye: 0,
         };
         let (hp, min_ac, max_ac, min_dc, max_dc, exp) = rarity.scaled_monster(&info, RARITY_ELITE);
         assert_eq!(hp, 225);

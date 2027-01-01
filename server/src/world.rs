@@ -1206,12 +1206,13 @@ fn process_route(
 }
 
 /// 玩家近战攻击：面向格子上的怪物受击，命中后结算经验与复活计时。
+/// 武器技能（`Attack.spell`）按 C# `HumanObject.Attack` 解析开关/蓝量并走被动技能修正。
 pub fn player_attack(
     state: &SharedState,
     logs: &SharedLog,
     session_id: u64,
     direction: u8,
-    _spell: u8,
+    spell: u8,
 ) {
     if direction >= 8 {
         return;
@@ -1243,6 +1244,14 @@ pub fn player_attack(
             (character.x, character.y, character.level,
              (effects.min_dc, effects.max_dc), effects)
         };
+        // C# `HumanObject.Attack:2937-3042`：武器技能解析（开关/蓝量/攻杀自动开启/隐身加成）。
+        let weapon = match crate::magic::resolve_weapon_attack(
+            &mut guard, session_id, spell, &mut to_session,
+        ) {
+            Some(weapon) => weapon,
+            None => return,
+        };
+        let (spell, spell_level, damage_bonus) = (weapon.spell, weapon.level, weapon.damage_bonus);
         // 原版 `AttackTime = CMain.Time + User.AttackSpeed`，最低 550ms。
         let cooldown = Duration::from_millis(effects.attack_speed_ms.max(550) as u64);
         if let Some(session) = guard.sessions.get_mut(&session_id) {
@@ -1264,7 +1273,7 @@ pub fn player_attack(
         }
         broadcast.push(ServerMessage::ObjectTurn { object_id, direction });
         broadcast.push(ServerMessage::ObjectAttack {
-            object_id, x: px, y: py, direction, spell: 0, level: 1, kind: 0,
+            object_id, x: px, y: py, direction, spell, level: spell_level, kind: 0,
         });
 
         let target = guard.world.monsters.iter()
@@ -1281,9 +1290,10 @@ pub fn player_attack(
                 .map(|s| s.id)
         } else { None };
         if let Some(target_id) = target {
+            let target_ref = crate::state::MagicTargetRef::Monster(target_id);
             let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
-                 monster_y, monster_level, monster_rarity, dead) = {
-                let (monster_level, defence, armour_rate, damage_rate) = {
+                 monster_y, monster_level, monster_rarity, dead, fatal_sword) = {
+                let (monster_level, mut defence, armour_rate, damage_rate) = {
                     let monster = guard.world.monsters.get(&target_id).unwrap();
                     (monster.level, monster.min_ac.max(0).min(30),
                      crate::magic::monster_armour_rate(&monster.poisons),
@@ -1294,9 +1304,19 @@ pub fn player_attack(
                     guard.rand_between(min_dc, max_dc)
                 } else {
                     min_dc.max(1)
-                };
+                } + damage_bonus;
+                // C# `HumanObject.Attack:3080-3253`：不死系圣属性、FatalSword / MPEater /
+                // Hemorrhage 与武器技能 `GetDamage` 修正。
+                let weapon_hit = crate::magic::apply_weapon_attack_passives(
+                    &mut guard, session_id, spell, target_ref, hit,
+                    &mut to_session, &mut broadcast,
+                );
+                // `FatalSword` 生效时 `CompleteAttack` 把防御降为 `DefenceType.Agility`（无护甲）。
+                if weapon_hit.fatal_sword {
+                    defence = 0;
+                }
                 let defence = (defence as f32 * armour_rate) as i32;
-                let mut damage = (hit + 2 + level as i32 * 2
+                let mut damage = (weapon_hit.power + 2 + level as i32 * 2
                     + guard.rand_between(0, 3) - defence).max(1);
                 damage = (damage as f32 * damage_rate) as i32;
                 if effects.crit > 0 && guard.rand() as i32 % 100 < effects.crit {
@@ -1317,6 +1337,7 @@ pub fn player_attack(
                     monster_level,
                     monster.rarity,
                     dead,
+                    weapon_hit.fatal_sword,
                 );
                 if !dead {
                     // 存活怪物下发当前血量，客户端血条与服务端一致（原版 ObjectHealth 语义）。
@@ -1328,6 +1349,14 @@ pub fn player_attack(
                 }
                 info
             };
+            crate::magic::confirm_weapon_hit(
+                &mut guard, session_id, target_ref, fatal_sword, true,
+                &mut to_session, &mut broadcast,
+            );
+            // C# `MonsterObject.Attacked`（`MonsterObject.cs:2783`）：命中后攻击者收集元素球。
+            crate::magic::gather_element(
+                &mut guard, session_id, &mut to_session, &mut broadcast,
+            );
             broadcast.push(ServerMessage::ObjectStruck {
                 object_id: target_id,
                 attacker_id: object_id,
@@ -1383,14 +1412,29 @@ pub fn player_attack(
         } else if let Some(victim_sid) = player_target {
             // C# HumanObject.Attack + HumanObject.Attacked(HumanObject)：命中/Agility 闪避/防御/PK 结算。
             let victim_oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
+            let target_ref = crate::state::MagicTargetRef::Player(victim_sid);
             let damage = crate::pk::player_melee_damage(&mut guard, session_id, victim_sid);
             match damage {
                 None => {
+                    crate::magic::confirm_weapon_hit(
+                        &mut guard, session_id, target_ref, false, false,
+                        &mut to_session, &mut broadcast,
+                    );
                     broadcast.push(ServerMessage::DamageIndicator {
                         damage: 0, kind: 1, object_id: victim_oid,
                     });
                 }
                 Some(damage) => {
+                    // 武器技能与被动技能修正（`Attack:3080-3253`）。
+                    let weapon_hit = crate::magic::apply_weapon_attack_passives(
+                        &mut guard, session_id, spell, target_ref, damage + damage_bonus,
+                        &mut to_session, &mut broadcast,
+                    );
+                    let damage = weapon_hit.power;
+                    crate::magic::confirm_weapon_hit(
+                        &mut guard, session_id, target_ref, weapon_hit.fatal_sword, true,
+                        &mut to_session, &mut broadcast,
+                    );
                     let attacker_old_colour = crate::pk::on_player_hit(
                         &mut guard, session_id, victim_sid, &mut to_session, &mut broadcast,
                     );
@@ -1440,8 +1484,36 @@ pub fn player_attack(
                     if let Some(old) = attacker_old_colour {
                         crate::pk::sync_name_colour(&mut guard, session_id, old, &mut to_session, &mut broadcast);
                     }
+                    // C# `HumanObject.Attacked(HumanObject)`：攻击者 `GatherElement()`；受击者尝试反击。
+                    crate::magic::gather_element(
+                        &mut guard, session_id, &mut to_session, &mut broadcast,
+                    );
+                    if !died {
+                        crate::magic::counter_attack_cast(
+                            &mut guard, victim_sid,
+                            crate::state::MagicTargetRef::Player(session_id),
+                            &mut to_session, &mut broadcast,
+                        );
+                    }
                     hit_name = Some(format!("{player_name} 命中玩家，造成 {damage} 伤害"));
                 }
+            }
+        } else if matches!(spell, 3 | 4 | 10) {
+            // 前方格无目标：Thrusting(3) / HalfMoon(4) / CrossHalfMoon(10) 剑术范围清扫
+            // （C# `HumanObject.Attack:3256-3341`）。
+            let (min_dc, max_dc) = attack_range;
+            let base = if max_dc > min_dc && max_dc < 500 {
+                guard.rand_between(min_dc, max_dc)
+            } else {
+                min_dc.max(1)
+            } + damage_bonus;
+            let mut skill_logs: Vec<String> = Vec::new();
+            crate::magic::weapon_attack_sweep(
+                &mut guard, session_id, spell, direction, base,
+                &mut to_session, &mut broadcast, &mut skill_logs,
+            );
+            for line in skill_logs {
+                push_log(logs, line);
             }
         }
         if let Some(acc) = account.as_deref() {
@@ -1522,6 +1594,10 @@ pub fn player_range_attack(
         };
         let distance = (mx - px).abs().max((my - py).abs());
         if distance > MAX_ATTACK_RANGE { return; }
+        // C# `HumanObject.cs:2844-2848`：非精准模式目标格须可飞行到达，否则目标无效。
+        if !crate::magic::ranged_target_reachable(&guard, session_id, px, py, mx, my) {
+            return;
+        }
         let cooldown = Duration::from_millis(attack_speed_ms.max(550) as u64 + 200);
         if let Some(session) = guard.sessions.get_mut(&session_id) {
             session.next_attack_at = Some(Instant::now() + cooldown);
@@ -1533,6 +1609,9 @@ pub fn player_range_attack(
             character.direction = direction;
         }
         // 伤害：min -= floor(min / 9 * (9 - distance))，再掷 [min, max]。
+        // C# `HumanObject.RangeAttack`（`HumanObject.cs:2850-2877`）：先判专注（Focus），
+        // 伤害经 `ApplyArcherState`（战斗模式），再按命中率掷骰（未命中只发飘字不扣血）。
+        let focus = crate::magic::range_focus_roll(&mut guard, session_id, &mut to_session);
         let min_dc = min_dc - ((min_dc.max(0) as f32 / MAX_ATTACK_RANGE as f32)
             * (MAX_ATTACK_RANGE - distance) as f32).floor() as i32;
         let hit = if max_dc > min_dc && max_dc < 500 {
@@ -1543,32 +1622,57 @@ pub fn player_range_attack(
         damage = (damage as f32 * damage_rate) as i32;
         if crit > 0 && guard.rand() as i32 % 100 < crit { damage *= 2; }
         let _ = luck;
-        let (monster_hp, dead, monster_name, exp_gain) = {
-            let Some(monster) = guard.world.monsters.get_mut(&target_id) else { return };
-            monster.hp = (monster.hp - damage).max(0);
-            let dead = monster.hp <= 0;
-            (monster.hp, dead, monster.name.clone(), if dead { monster.exp } else { 0 })
-        };
+        if let (Some(acc), Some(idx)) = (account.as_deref(), char_index) {
+            damage = crate::magic::apply_archer_state(
+                &mut guard, acc, idx, object_id, session_id, damage, &mut to_session,
+            );
+        }
+        // `chanceToHit = (100 + RangeAccuracyBonus - (100 / MaxAttackRange) * distance) * (focus ? 2 : 1)`
+        //（`RangeAccuracyBonus` 缺省 0）。
+        let mut chance_to_hit = (100 - (100 / MAX_ATTACK_RANGE) * distance)
+            * if focus { 2 } else { 1 };
+        if chance_to_hit < 0 { chance_to_hit = 0; }
+        let landed = (guard.rand() as i32) % 100 < chance_to_hit;
+        let attack_spell = if focus { crate::magic::spell::FOCUS } else { 0 };
         let dir = direction_towards(mx - px, my - py);
         broadcast.push(ServerMessage::ObjectTurn { object_id, direction: dir });
         broadcast.push(ServerMessage::ObjectRangeAttack {
             object_id, x: px, y: py, direction: dir,
-            target_id, target_x: mx, target_y: my, spell: 0,
+            target_id, target_x: mx, target_y: my, spell: attack_spell,
         });
-        if !dead {
-            let max_hp = guard.world.monsters.get(&target_id).map(|m| m.max_hp).unwrap_or(1);
-            broadcast.push(ServerMessage::ObjectHealth {
-                object_id: target_id,
-                percent: (monster_hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
-                expire: 0,
+        let (monster_hp, dead, monster_name, exp_gain) = {
+            let Some(monster) = guard.world.monsters.get_mut(&target_id) else { return };
+            if landed {
+                monster.hp = (monster.hp - damage).max(0);
+            }
+            let dead = landed && monster.hp <= 0;
+            (monster.hp, dead, monster.name.clone(), if dead { monster.exp } else { 0 })
+        };
+        if landed {
+            if !dead {
+                let max_hp = guard.world.monsters.get(&target_id).map(|m| m.max_hp).unwrap_or(1);
+                broadcast.push(ServerMessage::ObjectHealth {
+                    object_id: target_id,
+                    percent: (monster_hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
+                    expire: 0,
+                });
+            }
+            broadcast.push(ServerMessage::ObjectStruck {
+                object_id: target_id, attacker_id: object_id, x: mx, y: my, direction: dir,
             });
+            broadcast.push(ServerMessage::DamageIndicator {
+                damage, kind: 0, object_id: target_id,
+            });
+        } else {
+            // C# `DelayedAction(DamageIndicator, ..., target, DamageType.Miss)`。
+            broadcast.push(ServerMessage::DamageIndicator {
+                damage: 0, kind: 1, object_id: target_id,
+            });
+            to_session.push((session_id, ServerMessage::Chat {
+                message: format!("远程攻击未命中 {monster_name}"),
+                chat_type: 1,
+            }));
         }
-        broadcast.push(ServerMessage::ObjectStruck {
-            object_id: target_id, attacker_id: object_id, x: mx, y: my, direction: dir,
-        });
-        broadcast.push(ServerMessage::DamageIndicator {
-            damage, kind: 0, object_id: target_id,
-        });
         if dead {
             remove_monster(&mut guard, target_id);
             broadcast.push(ServerMessage::ObjectDied {
@@ -2090,6 +2194,14 @@ fn process_monster_batch(
             }
             // C# `HumanObject.Struck`：命中后缩短魔法盾/元素屏障剩余时长。
             crate::magic::decay_shield_on_hit(guard, session_id, damage, direct, broadcast);
+            // C# `HumanObject.Attacked(MonsterObject)`（`HumanObject.cs:7396`）：
+            // 受击者尝试 `CounterAttackCast(GetMagic(CounterAttack), LastHitter)`。
+            if !died {
+                crate::magic::counter_attack_cast(
+                    guard, session_id, crate::state::MagicTargetRef::Monster(id),
+                    direct, broadcast,
+                );
+            }
             if died {
                 crate::pk::handle_player_death(guard, session_id, direct, broadcast, logs);
             } else if let Some(acc) = account.as_deref() {

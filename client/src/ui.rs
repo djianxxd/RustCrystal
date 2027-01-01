@@ -379,6 +379,7 @@ impl App {
                 }
             });
         if let Some(magic) = magic {
+            if self.magic_cast_blocked(&magic) { return; }
             let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
@@ -450,7 +451,7 @@ impl App {
         // 经验条与百分比
         let (exp, max_exp) = self.game.stats.as_ref()
             .map(|s| (s.exp, s.max_experience))
-            .unwrap_or((self.game.exp, 0));
+            .unwrap_or((self.game.exp, self.game.max_experience));
         let exp_pct = if max_exp > 0 {
             (exp as f64 / max_exp as f64).clamp(0.0, 1.0)
         } else {

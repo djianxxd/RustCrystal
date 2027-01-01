@@ -200,6 +200,9 @@ pub struct SpellObject {
     pub decoration: bool,
     /// C# `SpellObject.CastInstanceId`：同一批火墙的编号（`FIREWALLLIMIT` 回收最旧一批用）。
     pub cast_instance_id: u32,
+    /// C# `SpellObject.ExplosiveTrapID / ExplosiveTrapCount`（爆炸陷阱联动与上限判定）。
+    pub explosive_trap_id: i32,
+    pub explosive_trap_count: u8,
 }
 
 /// 延时动作 `DelayedAction(DelayedType.Magic)` 的目标引用（C# 按对象引用，这里按对象 ID/会话）。
@@ -283,6 +286,89 @@ pub enum PendingMagicKind {
     Blizzard { x: i32, y: i32, damage: i32 },
     /// MeteorStrike：5×5 逐格生成流星地面法术（C# `Map.cs:1757-1812`）。
     MeteorStrike { x: i32, y: i32, damage: i32 },
+    /// TurnUndead：+500ms 后对不死系怪物结算 `Die()`（C# `HumanObject.cs:6265-6276`）。
+    TurnUndead { target: u32 },
+    /// 诱惑之光(ElectricShock)：+500ms 后按 C# `HumanObject.ElectricShock` 判定麻痹/驯服
+    /// （`HumanObject.cs:3569-3571,6087-6091,4060-4154`）。
+    ElectricShock { target: u32 },
+    /// 分身术(Mirroring)：+500ms 后让已有的同名分身 `Die()`（C# `Map.cs:1675-1687` `finish=true`）。
+    MirroringKill { pet_id: u32 },
+    /// 分身术(Mirroring)：+500ms 在朝向前一格生成新分身，非法格则落在施法者处
+    /// （C# `HumanObject.Mirroring` / `Map.cs:1675-1687` `finish=false`）。
+    MirroringSpawn { pet: Box<Monster>, front_x: i32, front_y: i32 },
+    /// 金刚咒/困魔咒(Entrapment)：+500ms 对目标怪物施加麻痹并拉近
+    /// （C# `HumanObject.cs:6367-6393`）。
+    Entrapment { target: u32 },
+    /// 狮吼功(LionRoar)：+500ms 5×5 范围内对不高于自身 +3 级的怪物造成 LRParalysis
+    /// （C# `Map.cs:1460-1496`）。
+    /// `battle_cry=true` 时走自定义战吼(BattleCry)：5×5 内怪物按技能等级阈值（90/70/50/30）
+    /// 判定是否被吸引目标（C# `Map.cs:2313-2352`）。
+    LionRoar { x: i32, y: i32, battle_cry: bool },
+    /// 自定义传送门(Portal)：+500ms 在目标格生成传送门法术对象
+    /// （C# `HumanObject.cs:5844-5862` / `Map.cs:2244-2266`）。
+    Portal { x: i32, y: i32, duration: i32, passthrough: i32 },
+    /// 战士反击(CounterAttack)被击反击：延时到 `AttackTime` 对攻击者结算一次 AC 伤害
+    /// （C# `HumanObject.cs:5266-5291` 的 `DelayedType.Damage`）。
+    CounterAttack { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 逐日剑法(SlashingBurst)：+500ms 沿朝向 2 格伤害并冲刺到第 2 格
+    /// （C# `HumanObject.cs:5213-5252` / `Map.cs:1640-1671`）。
+    SlashingBurst { x: i32, y: i32, direction: u8, damage: i32 },
+    /// 战士自身增益（Fury / ImmortalSkin）：+500ms 由 `CompleteMagic` 加 Buff
+    /// （C# `HumanObject.cs:6212-6238`）。
+    WarriorBuff { spell: u8 },
+    /// 刺客 Haste / LightBody：+500ms 由 `CompleteMagic` 加 Buff（`HumanObject.cs:6168-6210`）。
+    Haste { spell: u8 },
+    /// 刺客 HeavenlySword：+500ms 沿朝向 3 格造成 MAC 伤害（C# `Map.cs:1284-1314`）。
+    HeavenlySword { x: i32, y: i32, direction: u8, damage: i32 },
+    /// 刺客 MoonMist：+500ms 以自身 5×5 范围造成 AC 伤害并回复月光术
+    /// （C# `Map.cs:1409-1458`）。
+    MoonMist { x: i32, y: i32, damage: i32 },
+    /// 刺客 Trap：+500ms 使目标怪物麻痹并生成陷阱法术对象（C# `Map.cs:2109-2160`）。
+    Trap { target: u32, value: i32 },
+    /// 刺客 CatTongue：延时的单体 AC 伤害并概率眩晕/减速/冰冻（C# `HumanObject.cs:6442-6467`）。
+    CatTongue { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 刺客 CrescentSlash：+AttackSpeed 对除身后三格外的 5 格造成 AC 伤害
+    /// （C# `HumanObject.cs:5419-5464`）。
+    CrescentSlash { direction: u8, damage: i32 },
+    /// 弓手技能（StraightShot/DoubleShot/SpecialArrowShot/NapalmShot/DelayedExplosion/BindingShot）。
+    ArrowShot {
+        target: MagicTargetRef,
+        x: i32,
+        y: i32,
+        damage: i32,
+        kind: u8,
+    },
+    /// 弓手 BackStep：立即/延时后撤（由施法即时处理，不排延时）。
+    /// 弓手 ElementalShot：延时 MAC 伤害并击退，耗尽元素球（C# `HumanObject.cs:6469-6514`）。
+    ElementalShot { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 弓手 DelayedExplosion：延时 MAC 伤害并施放延时爆炸毒（C# `HumanObject.cs:6516-6539`）。
+    DelayedExplosion { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
+    /// 弓手 ElementalBarrier：+500ms 加元素屏障 Buff，消耗元素球（C# `HumanObject.cs:6469-6492`）。
+    ElementalBarrier { barrier_power: i32 },
+    /// 弓手 Concentration：即时 Buff + `S.SetConcentration`（C# `HumanObject.cs:3833-3850`）。
+    /// 弓手 BindingShot：延时使 3×3 怪物麻痹并广播 `S.SetBindingShot`（C# `HumanObject.cs:6541-6603`）。
+    BindingShot { target: MagicTargetRef, x: i32, y: i32, value: i32 },
+    /// 弓手 OneWithNature：+500ms 5×5 范围 MAC 伤害并触发箭矢 Buff（C# `Map.cs:2162-2240`）。
+    OneWithNature { x: i32, y: i32, damage: i32 },
+    /// 弓手召唤兽（SummonVampire/SummonToad/SummonSnakes/Stonetrap）：+500ms 生成宠物
+    /// （C# `HumanObject.cs:5773-5826` / `Map.cs:978-1011`）。
+    ArcherSummon {
+        pet: Box<Monster>,
+        front_x: i32,
+        front_y: i32,
+        /// 召唤兽存活截止时刻（Vampire/Toad/Snake 的 C# `AliveTime`）；Rust 怪物暂无该字段，
+        /// 目前只计算不生效（见 DOC/UNFINISHED.md）。
+        #[allow(dead_code)]
+        alive_until_ms: u64,
+        stonetrap_until_ms: u64,
+        /// 召唤完成时把宠物 `Target` 指向的目标（C# `monster.Target = target`）。
+        target: Option<MagicTargetRef>,
+    },
+    /// 弓手 ExplosiveTrap：+500ms 在目标格与左右两格生成爆炸陷阱（C# `Map.cs:1962-2032`）。
+    ExplosiveTrap { x: i32, y: i32, direction: u8, damage: i32, trap_id: i32 },
+    /// 武器技能追加一击：DoubleSlash / TwinDrakeBlade 的 +400ms 二段伤害
+    /// （C# `HumanObject.cs:3203-3237`；`TwinDrakeBlade` 命中后追加麻痹判定）。
+    WeaponFinalHit { target: MagicTargetRef, x: i32, y: i32, damage: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
@@ -383,6 +469,9 @@ pub struct Character {
     /// C# `HumanObject.HealAmount` / `HealTime`：延时治疗累计量与下次结算时刻（毫秒）。
     pub heal_amount: u16,
     pub heal_time_ms: u64,
+    /// C# `MapObject.VampAmount` / `HumanObject.VampTime`：吸血术累计回复量与下次结算时刻（毫秒）。
+    pub vamp_amount: u16,
+    pub vamp_time_ms: u64,
     /// C# `HumanObject.ActionTime` / `SpellTime`：动作与施法锁定截止时刻（毫秒）。
     pub action_time_ms: u64,
     pub spell_time_ms: u64,
@@ -1419,6 +1508,44 @@ impl GoodsConfig {
     }
 }
 
+/// 玩家运行时技能状态（C# `HumanObject` 的武器技能标记、元素球与精神专注等运行时字段，
+/// 不进存档；按会话 id 存放在 `RuntimeState::player_skills`）。
+#[derive(Clone, Debug, Default)]
+pub struct PlayerSkillState {
+    /// C# `HumanObject.FatalSword`。
+    pub fatal_sword: bool,
+    /// C# `CharacterInfo.Thrusting / HalfMoon / CrossHalfMoon / DoubleSlash`（开关型武器技能）。
+    pub thrusting: bool,
+    pub half_moon: bool,
+    pub cross_half_moon: bool,
+    pub double_slash: bool,
+    /// C# `HumanObject.Slaying`。
+    pub slaying: bool,
+    /// C# `HumanObject.TwinDrakeBlade`。
+    pub twin_drake_blade: bool,
+    /// C# `HumanObject.FlamingSword` / `FlamingSwordTime`。
+    pub flaming_sword: bool,
+    pub flaming_sword_until_ms: u64,
+    /// C# `HumanObject.MPEater` / `MPEaterCount`。
+    pub mpeater: bool,
+    pub mpeater_count: i32,
+    /// C# `HumanObject.Hemorrhage` / `HemorrhageAttackCount`。
+    pub hemorrhage: bool,
+    pub hemorrhage_count: i32,
+    /// C# `HumanObject.CounterAttack` / `CounterAttackTime`。
+    pub counter_attack: bool,
+    pub counter_attack_until_ms: u64,
+    /// C# `HumanObject.ActiveSwiftFeet`。
+    pub active_swift_feet: bool,
+    /// C# `HumanObject.HasElemental` / `ElementsLevel`。
+    pub has_elemental: bool,
+    pub elements_level: i32,
+    /// C# `CharacterInfo.MentalState`（0 强攻 / 1 精准 / 2 群攻）。
+    pub mental_state: u8,
+    /// C# `HumanObject.BindingShotCenter`：被束缚射击锁定的中心怪物。
+    pub binding_shot_target: Option<u32>,
+}
+
 pub struct RuntimeState {
     pub accounts: HashMap<String, Account>,
     pub sessions: HashMap<u64, Session>,
@@ -1451,7 +1578,10 @@ pub struct RuntimeState {
     pub guilds: Vec<GuildRecord>,
     /// 攻城状态（来自真实 `Envir/ConquestInfoList.txt`，重启后重置为初始完好状态）。
     pub conquests: Vec<ConquestState>,
+    /// 种子化随机数状态（xorshift64）。
     pub rng: u64,
+    /// 按会话 id 存放的玩家运行时技能状态（武器技能标记/元素球/精神专注等）。
+    pub player_skills: HashMap<u64, PlayerSkillState>,
     pub next_item_unique_id: u64,
     pub next_mail_id: u64,
     /// 各等级升级所需经验（`Configs/ExpList.ini` 的 `[Exp] LevelN`，索引 N-1）。
@@ -1597,6 +1727,7 @@ impl RuntimeState {
             spell_objects: Vec::new(),
             next_spell_object_id: 0x4000_0000,
             next_enter_seq: 1,
+            player_skills: HashMap::new(),
             magic_resist_weight: item_settings.i32("Items", "MagicResistWeight", 10).max(1),
             critical_rate_weight: item_settings.i32("Items", "CriticalRateWeight", 5).max(0),
             critical_damage_weight: item_settings.i32("Items", "CriticalDamageWeight", 50).max(1),
@@ -1907,6 +2038,23 @@ impl RuntimeState {
             mc_pct += info.mc_rate_percent;
             sc_pct += info.sc_rate_percent;
             as_pct += info.attack_speed_rate_percent;
+        }
+
+        // C# `HumanObject.RefreshSkills:2339`：技能等级带来的固定属性加成（在装备之后、Buff 之前）。
+        const SPIRIT_SWORD_LV_PLUS: [i32; 4] = [0, 3, 5, 8];
+        const SLAYING_LV_PLUS: [i32; 4] = [5, 6, 7, 8];
+        for magic in &character.magics {
+            let level = (magic.level as usize).min(3);
+            match magic.spell {
+                1 => d.accuracy += magic.level as i32 * 3, // Fencing
+                2 => {
+                    // Slaying
+                    d.accuracy += magic.level as i32;
+                    d.max_dc += SLAYING_LV_PLUS[level];
+                }
+                62 => d.accuracy += SPIRIT_SWORD_LV_PLUS[level], // SpiritSword
+                _ => {}
+            }
         }
 
         // 临时 Buff 属性（C# `HumanObject.RefreshBuffs:2366-2395`）：`Stats.Add(buff.Stats)`，
@@ -2550,6 +2698,8 @@ pub(crate) fn load_accounts(path: &Path) -> HashMap<String, Account> {
                     last_hit_at_ms: 0,
                     heal_amount: 0,
                     heal_time_ms: 0,
+                    vamp_amount: 0,
+                    vamp_time_ms: 0,
                     action_time_ms: 0,
                     spell_time_ms: 0,
                     attack_time_ms: 0,

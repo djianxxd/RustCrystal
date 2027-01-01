@@ -29,7 +29,7 @@ use sdl3::render::Canvas;
 use sdl3::video::Window;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -495,6 +495,8 @@ struct GameState {
     /// 紧随其后的同一次 `ObjectMagic`（广播包含自己）命中后跳过，避免特效/音效双份。
     pending_cast_dedupe: Option<(u32, u8)>,
     exp: i64,
+    /// 当前等级升级所需经验（C# `User.MaxExperience`，`S.LevelChanged` 下发；无属性面板时作兜底）。
+    max_experience: i64,
     gold: u32,
     /// 珍珠余额（C# `CharacterInfo.PearlCount`，`S.UpdateIntelligentCreatureList`）。
     pearl_count: i32,
@@ -507,6 +509,14 @@ struct GameState {
     inventory: Vec<UserItemView>,
     equipment: Vec<Option<(u8, UserItemView)>>,
     magics: Vec<ClientMagicView>,
+    /// 各技能冷却时长（C# `ClientMagic.Delay`，`S.MagicDelay` 在技能升级后下发）。
+    magic_delay_ms: HashMap<u8, i64>,
+    /// 各技能最近一次成功施放时刻（C# `ClientMagic.CastTime`，来自 `S.Magic{Cast=true}` / `S.MagicCast`），
+    /// 本地据此在 `CastTime + Delay` 内阻止重复施法并提示剩余秒数（C# `GameScene.UseMagic` / `UseSpell`）。
+    magic_cast_at: HashMap<u8, Instant>,
+    /// 服务端 `S.SpellToggle` 已激活的武器技能（C# `User.Slaying / TwinDrakeBlade / FlamingSword` 等），
+    /// 下一次近战攻击按原版 `PlayerObject` 优先级写入 `C.Attack.Spell`。
+    weapon_spells: HashSet<u8>,
     ground_items: HashMap<u32, ObjectItemPacket>,
     ground_gold: HashMap<u32, (u32, i32, i32)>,
     stats: Option<CharacterStatsView>,
@@ -545,6 +555,24 @@ struct GameState {
 }
 
 impl GameState {
+    /// 本次近战攻击使用的武器技能（C# `PlayerObject.cs:1372-1450`）：
+    /// 依次按 Slaying → Thrusting → HalfMoon → CrossHalfMoon → DoubleSlash →
+    /// TwinDrakeBlade → FlamingSword 覆盖，取优先级最高者；Slaying/TwinDrakeBlade/
+    /// FlamingSword 是一次性标记，发出后立即清除（服务端 `Attack` 也会清除）。
+    pub(crate) fn take_attack_spell(&mut self) -> u8 {
+        const ORDER: [u8; 7] = [2, 3, 4, 10, 92, 6, 8];
+        let mut chosen = 0u8;
+        for sp in ORDER {
+            if self.weapon_spells.contains(&sp) {
+                chosen = sp;
+            }
+        }
+        if matches!(chosen, 2 | 6 | 8) {
+            self.weapon_spells.remove(&chosen);
+        }
+        chosen
+    }
+
     /// 追加一条聊天并把历史限制在 100 条（与 `chat` 同步裁剪）。
     pub(crate) fn push_chat(&mut self, text: String, kind: u8) {
         self.chat.push(text);
@@ -934,6 +962,8 @@ struct App {
     /// 切换攻击/宠物模式的节流时间（原版 `GameScene.ChangeAModeTime` / `ChangePModeTime`）。
     next_attack_mode_at: Instant,
     next_pet_mode_at: Instant,
+    /// 技能冷却提示的节流时间（原版 `GameScene.OutputDelay`：1 秒内不重复刷提示）。
+    next_cast_hint_at: Instant,
     /// 实体绘制透明度（255 = 正常；隐身对象按原版 `DXManager.SetOpacity(0.5F)` 取 128）。
     draw_alpha: u8,
     /// 脚步左右脚交替（原版 WalkGroundL/R、RunGroundL/R 交替）。
@@ -1077,6 +1107,7 @@ impl App {
             next_attack_at: Instant::now(),
             next_attack_mode_at: Instant::now(),
             next_pet_mode_at: Instant::now(),
+            next_cast_hint_at: Instant::now(),
             draw_alpha: 255,
             footstep_left: false,
             auto_path: Vec::new(),
@@ -1811,6 +1842,53 @@ impl App {
                 }
                 self.game.x = x; self.game.y = y; self.game.direction = direction;
             }
+            ServerMessage::UserDash { x, y, direction }
+            | ServerMessage::UserDashFail { x, y, direction }
+            | ServerMessage::UserBackStep { x, y, direction } => {
+                // 冲刺/后撤：服务端已定好落点，直接更新本人位置。
+                self.game.x = x; self.game.y = y; self.game.direction = direction;
+            }
+            ServerMessage::UserDashAttack { x, y, direction } => {
+                let (ox, oy) = (self.game.x, self.game.y);
+                self.game.self_anim = Some(AnimState {
+                    action: ACT_DASH_ATTACK, at: Instant::now(), from: (ox, oy),
+                });
+                self.game.x = x; self.game.y = y; self.game.direction = direction;
+            }
+            ServerMessage::ObjectDash { object_id, x, y, direction }
+            | ServerMessage::ObjectDashFail { object_id, x, y, direction }
+            | ServerMessage::ObjectBackStep { object_id, x, y, direction, .. } => {
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.x = x; p.y = y; p.direction = direction;
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.x = x; m.y = y; m.direction = direction;
+                }
+            }
+            ServerMessage::ObjectDashAttack { object_id, x, y, direction, .. } => {
+                if let Some(p) = self.game.others.get_mut(&object_id) {
+                    p.x = x; p.y = y; p.direction = direction;
+                    p.action = ACT_DASH_ATTACK; p.action_at = Instant::now();
+                }
+                if let Some(m) = self.game.monsters.get_mut(&object_id) {
+                    m.x = x; m.y = y; m.direction = direction;
+                    m.action = ACT_DASH_ATTACK; m.action_at = Instant::now();
+                }
+            }
+            ServerMessage::SpellToggle { object_id, spell, can_use } => {
+                // 服务端武器技能开关（C# `S.SpellToggle`）：仅处理自己的 `ObjectID`。
+                if object_id == self.game.object_id {
+                    if can_use {
+                        self.game.weapon_spells.insert(spell);
+                    } else {
+                        self.game.weapon_spells.remove(&spell);
+                    }
+                }
+            }
+            ServerMessage::RemoveDelayedExplosion { object_id } => { let _ = object_id; }
+            ServerMessage::SetBindingShot { object_id, enabled, value } => {
+                let _ = (object_id, enabled, value);
+            }
             ServerMessage::ObjectPlayer(p) => {
                 self.game.others.insert(p.object_id, OtherPlayer {
                     name: p.name, x: p.x, y: p.y, direction: p.direction,
@@ -2164,6 +2242,61 @@ impl App {
                 self.game.exp += amount as i64;
                 self.game.push_chat(format!("获得 {amount} 点经验"), 3);
             }
+            ServerMessage::LevelChanged { level, experience, max_experience } => {
+                // C# `GameScene.LevelChanged`：写入 User.Level/Experience/MaxExperience，
+                // 播放升级光效 Magic2/1200（20 帧 2000ms）与 LevelUp 音效，聊天栏输出 LevelUp 类型提示；
+                // 属性刷新由服务端随后下发的 `S.CharacterStats` 完成。
+                self.game.level = level;
+                self.game.exp = experience;
+                self.game.max_experience = max_experience;
+                let (x, y, object_id) = (self.game.x, self.game.y, self.game.object_id);
+                self.spawn_magic_effect(object_id, x, y, 1200, 20, 2000);
+                self.play_sound(10156); // SoundList.LevelUp
+                self.game.push_chat("恭喜！你升级了，生命值和魔法值已恢复。".into(), 10);
+            }
+            ServerMessage::ObjectLeveled { object_id } => {
+                // C# `GameScene.ObjectLeveled`：仅对场景内其他对象播放升级光效
+                // Magic2/1180（16 帧 2500ms）与音效；自己由 `LevelChanged` 处理。
+                if object_id != self.game.object_id {
+                    let pos = self.game.others.get(&object_id).map(|p| (p.x, p.y))
+                        .or_else(|| self.game.monsters.get(&object_id).map(|m| (m.x, m.y)));
+                    if let Some((x, y)) = pos {
+                        self.spawn_magic_effect(object_id, x, y, 1180, 16, 2500);
+                        self.play_sound(10156); // SoundList.LevelUp
+                    }
+                }
+            }
+            ServerMessage::GainedGold { gold } => {
+                // C# `GameScene.GainedGold`：0 忽略；增加金币、Gold 音效并输出获得金币提示。
+                if gold > 0 {
+                    self.game.gold = self.game.gold.saturating_add(gold);
+                    self.play_sound(10106); // SoundList.Gold
+                    self.game.push_chat(format!("你获得了 {} 金币", gold), 3);
+                }
+            }
+            ServerMessage::RemoveMagic { place_id } => {
+                // C# `GameScene.RemoveMagic`：按技能栏下标从 User.Magics 移除（转职/遗忘技能）。
+                if place_id >= 0 && (place_id as usize) < self.game.magics.len() {
+                    let removed = self.game.magics.remove(place_id as usize);
+                    self.game.magic_delay_ms.remove(&removed.spell);
+                    self.game.magic_cast_at.remove(&removed.spell);
+                }
+            }
+            ServerMessage::MagicLeveled { object_id, spell, level, experience } => {
+                // C# `GameScene.MagicLeveled`：更新对应技能的等级与熟练度（无英雄时作用于本人）。
+                if object_id == self.game.object_id || self.game.object_id == 0 {
+                    if let Some(m) = self.game.magics.iter_mut().find(|m| m.spell == spell) {
+                        m.level = level;
+                        m.experience = experience;
+                    }
+                }
+            }
+            ServerMessage::MagicDelay { object_id, spell, delay } => {
+                // C# `GameScene.MagicDelay`：写入 ClientMagic.Delay，供施法冷却判定使用。
+                if object_id == self.game.object_id || self.game.object_id == 0 {
+                    self.game.magic_delay_ms.insert(spell, delay);
+                }
+            }
             ServerMessage::NpcInfoList { npcs } => {
                 for npc in npcs {
                     self.game.npc_info.insert(npc.id, npc);
@@ -2481,6 +2614,7 @@ impl App {
             ServerMessage::Magic { spell, cast, .. } => {
                 // C# `S.Magic`：施法者本人的施法结果（方向取本地当前朝向）。
                 if cast {
+                    self.game.magic_cast_at.insert(spell, Instant::now());
                     let object_id = self.game.object_id;
                     let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
                     self.game.pending_cast_dedupe = Some((object_id, spell));
@@ -2488,7 +2622,8 @@ impl App {
                 }
             }
             ServerMessage::MagicCast { spell } => {
-                // C# `S.MagicCast` 仅带 Spell；按本人对象播放施法动作。
+                // C# `S.MagicCast` 仅带 Spell；按本人对象播放施法动作并记录 CastTime。
+                self.game.magic_cast_at.insert(spell, Instant::now());
                 let object_id = self.game.object_id;
                 let (x, y, direction) = (self.game.x, self.game.y, self.game.direction);
                 self.game.pending_cast_dedupe = Some((object_id, spell));
@@ -2744,7 +2879,6 @@ impl App {
                     _ => {}
                 }
             }
-            _ => {}
         }
     }
 
@@ -2975,16 +3109,24 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// 在 `anchor_id` 处挂上复活特效（C# `new Effect(Libraries.Magic2, 1220, 20, 2000, owner)`）。
-    fn spawn_revive_effect(&mut self, anchor_id: u32, x: i32, y: i32, now: Instant) {
+    /// 在 `anchor_id` 处挂一个 `Magic2/<base>` 图库特效（C# `Effect(Libraries.Magic2, base, count, duration, anchor)`）。
+    fn spawn_magic_effect(
+        &mut self, anchor_id: u32, x: i32, y: i32,
+        base: usize, count: usize, duration_ms: u64,
+    ) {
         self.game.spell_effects.push(SpellFx {
-            lib: "Magic2", base: 1220, count: 20, duration_ms: 2000, delay_ms: 0,
-            anchor_id, x, y, at: now,
+            lib: "Magic2", base, count, duration_ms, delay_ms: 0,
+            anchor_id, x, y, at: Instant::now(),
         });
         if self.game.spell_effects.len() > 64 {
             let drop = self.game.spell_effects.len() - 64;
             self.game.spell_effects.drain(0..drop);
         }
+    }
+
+    /// 在 `anchor_id` 处挂上复活特效（C# `new Effect(Libraries.Magic2, 1220, 20, 2000, owner)`）。
+    fn spawn_revive_effect(&mut self, anchor_id: u32, x: i32, y: i32, _now: Instant) {
+        self.spawn_magic_effect(anchor_id, x, y, 1220, 20, 2000);
     }
 
     /// C# `GameScene.ChangeAttackMode`：Peace→Group→Guild→EnemyGuild→RedBrown→All→Peace，
@@ -3368,7 +3510,8 @@ impl App {
             }
             // 空格只在游戏画面生效，避免在输入框里打空格触发攻击。
             Keycode::Space if self.screen == Screen::Game && !self.game.dead => {
-                self.send(ClientMessage::Attack { direction: self.game.direction, spell: 0 });
+                let spell = self.game.take_attack_spell();
+                self.send(ClientMessage::Attack { direction: self.game.direction, spell });
             }
             Keycode::B if self.screen == Screen::Game => { self.show_bag = !self.show_bag; }
             Keycode::C if self.screen == Screen::Game => { self.toggle_character_page(0); }
@@ -3442,7 +3585,8 @@ impl App {
             });
             self.play_sound(10052); // 弓弦/远程攻击起手
         } else {
-            self.send(ClientMessage::Attack { direction, spell: 0 });
+            let spell = self.game.take_attack_spell();
+            self.send(ClientMessage::Attack { direction, spell });
             let swing = self.weapon_swing_sound();
             self.play_sound(swing);
         }
@@ -3502,7 +3646,8 @@ impl App {
             });
             self.play_sound(10052);
         } else {
-            self.send(ClientMessage::Attack { direction, spell: 0 });
+            let spell = self.game.take_attack_spell();
+            self.send(ClientMessage::Attack { direction, spell });
             let swing = self.weapon_swing_sound();
             self.play_sound(swing);
         }
@@ -3605,6 +3750,7 @@ impl App {
         if self.screen != Screen::Game { return; }
         if self.game.dead { return; }
         if let Some(magic) = self.game.magics.get(slot).cloned() {
+            if self.magic_cast_blocked(&magic) { return; }
             let (x, y, direction) = self.magic_cast_target();
             self.send(ClientMessage::Magic {
                 object_id: self.game.object_id,
@@ -3613,6 +3759,30 @@ impl App {
                 x, y, spell_target_lock: false,
             });
         }
+    }
+
+    /// C# `GameScene.UseMagic` / `UseSpell`：`CMain.Time <= magic.CastTime + magic.Delay`
+    /// 时阻止本地施法并提示剩余秒数（同一秒内只提示一次）。
+    fn magic_cast_blocked(&mut self, magic: &ClientMagicView) -> bool {
+        let delay = self.game.magic_delay_ms.get(&magic.spell).copied().unwrap_or(0);
+        if delay <= 0 {
+            return false;
+        }
+        let Some(cast_at) = self.game.magic_cast_at.get(&magic.spell).copied() else {
+            return false;
+        };
+        let ready = cast_at + Duration::from_millis(delay as u64);
+        let now = Instant::now();
+        if now >= ready {
+            return false;
+        }
+        if now >= self.next_cast_hint_at {
+            self.next_cast_hint_at = now + Duration::from_secs(1);
+            let remain_ms = ready.saturating_duration_since(now).as_millis() as i64;
+            let secs = ((remain_ms.max(1) - 1) / 1000) + 1;
+            self.game.push_chat(format!("您在 {} 秒内无法施放 {}。", secs, magic.name), 2);
+        }
+        true
     }
 
     /// C# `GameScene.UseSpell`：`location = target != null ? target.CurrentLocation : actor.NextMagicLocation`，
@@ -9108,5 +9278,84 @@ mod tests {
         app.cast_slot(0);
         app.cast_bar_slot(0, 0);
         assert!(app.test_sent.borrow().is_empty());
+    }
+
+    /// 补齐审计中客户端未消费的 6 个服务端消息：升级/对象升级/金币/技能升级/技能延迟/移除技能，
+    /// 按 C# `GameScene` 对应处理器更新本地状态、特效、提示与施法冷却。
+    #[test]
+    fn client_consumes_level_gold_magic_and_remove_messages() {
+        let mut app = test_app();
+        app.screen = Screen::Game;
+        app.game.object_id = 7;
+        app.game.x = 10; app.game.y = 20;
+        app.game.level = 1; app.game.exp = 10;
+        app.game.gold = 100;
+        app.game.magics.push(ClientMagicView {
+            spell: 31, name: "火球术".into(), level: 0, key: 1, ..Default::default()
+        });
+
+        // S.LevelChanged：等级/经验/上限 + Magic2/1200（20 帧 2000ms）+ 升级聊天提示。
+        app.handle_event(Ok(ServerMessage::LevelChanged {
+            level: 2, experience: 0, max_experience: 200,
+        }));
+        assert_eq!((app.game.level, app.game.exp, app.game.max_experience), (2, 0, 200));
+        assert!(app.game.spell_effects.iter().any(|fx|
+            (fx.lib, fx.base, fx.count, fx.duration_ms, fx.anchor_id)
+                == ("Magic2", 1200, 20, 2000, 7)),
+            "升级应播放 Magic2/1200 光效");
+        assert!(app.game.chat.iter().any(|c| c.contains("升级")), "应输出升级提示");
+
+        // S.ObjectLeveled：其他对象播放 Magic2/1180（16 帧 2500ms）；自己忽略。
+        app.game.monsters.insert(10, MonsterView {
+            name: "骷髅".into(), x: 12, y: 22, hp: 100, max_hp: 100, buffs: Vec::new(),
+            name_colour: None, hidden: false, level: 5, image: 3, ai: 9, rarity: 0,
+            direction: 0, stage: 0, dead: false, action: ACT_STANDING, action_at: Instant::now(),
+            stand_phase_ms: 0, move_from: (12, 22),
+        });
+        app.handle_event(Ok(ServerMessage::ObjectLeveled { object_id: 10 }));
+        assert!(app.game.spell_effects.iter().any(|fx|
+            (fx.lib, fx.base, fx.count, fx.duration_ms, fx.anchor_id)
+                == ("Magic2", 1180, 16, 2500, 10)),
+            "其他对象升级应播放 Magic2/1180 光效");
+        let before = app.game.spell_effects.len();
+        app.handle_event(Ok(ServerMessage::ObjectLeveled { object_id: 7 }));
+        app.handle_event(Ok(ServerMessage::ObjectLeveled { object_id: 999 }));
+        assert_eq!(app.game.spell_effects.len(), before, "自己或未知对象不播放 ObjectLeveled 光效");
+
+        // S.GainedGold：0 忽略，否则累加并提示。
+        app.handle_event(Ok(ServerMessage::GainedGold { gold: 50 }));
+        assert_eq!(app.game.gold, 150);
+        assert!(app.game.chat.iter().any(|c| c.contains("50") && c.contains("金币")));
+        app.handle_event(Ok(ServerMessage::GainedGold { gold: 0 }));
+        assert_eq!(app.game.gold, 150);
+
+        // S.MagicLeveled / S.MagicDelay：更新技能等级/经验与冷却时长。
+        app.handle_event(Ok(ServerMessage::MagicLeveled {
+            object_id: 7, spell: 31, level: 2, experience: 12,
+        }));
+        assert_eq!((app.game.magics[0].level, app.game.magics[0].experience), (2, 12));
+        app.handle_event(Ok(ServerMessage::MagicDelay { object_id: 7, spell: 31, delay: 1800 }));
+        app.game.magic_cast_at.insert(31, Instant::now());
+        app.test_sent.borrow_mut().clear();
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().is_empty(), "CastTime + Delay 内不应发送 C.Magic");
+        assert!(app.game.chat.iter().any(|c| c.contains("秒内无法施放")), "应提示剩余冷却秒数");
+        // 冷却结束后恢复施法。
+        app.game.magic_cast_at.insert(31, Instant::now() - Duration::from_millis(2000));
+        app.cast_slot(0);
+        assert!(app.test_sent.borrow().iter().any(|m| matches!(m,
+            ClientMessage::Magic { spell: 31, .. })), "冷却结束应可再次施法");
+
+        // S.RemoveMagic：按 PlaceId 下标删除技能并清理本地冷却记录；越界忽略。
+        app.game.magics.push(ClientMagicView {
+            spell: 34, name: "大火球".into(), level: 0, key: 2, ..Default::default()
+        });
+        app.handle_event(Ok(ServerMessage::RemoveMagic { place_id: 0 }));
+        assert_eq!(app.game.magics.len(), 1);
+        assert_eq!(app.game.magics[0].spell, 34);
+        assert!(!app.game.magic_delay_ms.contains_key(&31));
+        assert!(!app.game.magic_cast_at.contains_key(&31));
+        app.handle_event(Ok(ServerMessage::RemoveMagic { place_id: 99 }));
+        assert_eq!(app.game.magics.len(), 1, "越界 PlaceId 应忽略");
     }
 }

@@ -412,6 +412,17 @@ pub struct MonsterInfo {
     pub max_mac: i32,
     /// 数据库 `Monsters."属性_魔法躲避"`（C# `MonsterInfo.Stats[MagicResist]`：MAC 受击判定 miss）。
     pub magic_resist: i32,
+    /// 数据库 `Monsters."属性_准确"` / `"属性_敏捷"`（C# `MonsterObject.Stats[Accuracy/Agility]`）。
+    pub accuracy: i32,
+    pub agility: i32,
+    /// 数据库 `Monsters."可推动"`（C# `MonsterInfo.CanPush`，缺省 `true`）。
+    pub can_push: bool,
+    /// 数据库 `Monsters."可驯服"`（C# `MonsterInfo.CanTame`，诱惑之光判定，缺省 `true`）。
+    pub can_tame: bool,
+    /// 数据库 `Monsters."是Boss"`（C# `MonsterInfo.IsBoss`，Boss 驯服上限判定，缺省 `false`）。
+    pub is_boss: bool,
+    /// 数据库 `Monsters."反隐"`（C# `MonsterInfo.CoolEye`，战吼 BattleCry 判定 `== 100` 免疫）。
+    pub cool_eye: u8,
 }
 
 /// GameData.db 中 NPC 表的展示相关字段。
@@ -901,6 +912,20 @@ fn db_monster_image(row: &rusqlite::Row<'_>, index: usize) -> u16 {
     0
 }
 
+/// 布尔列：`0/1` 整数或 `"true"/"false"` 文本均可；列缺失/为空时返回 `default`。
+fn db_bool_or(row: &rusqlite::Row<'_>, index: usize, default: bool) -> bool {
+    if let Ok(v) = row.get::<_, i64>(index) {
+        return v != 0;
+    }
+    if let Ok(s) = row.get::<_, String>(index) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return matches!(t.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+    }
+    default
+}
+
 fn db_str(row: &rusqlite::Row<'_>, index: usize) -> String {
     row.get::<_, String>(index).unwrap_or_default()
 }
@@ -922,7 +947,8 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
     let mut stmt = conn.prepare(
         "SELECT \"怪物编号\",\"怪物名称\",\"外观\",\"AI\",\"效果\",\"等级\",\"光照\",\"视野\",\"经验\", \
          \"属性_最小防御\",\"属性_最大防御\",\"属性_最小攻击\",\"属性_最大攻击\",\"属性_生命上限\", \
-         \"攻击速度\",\"移动速度\",\"不死系\",\"属性_最小魔防\",\"属性_最大魔防\",\"属性_魔法躲避\" FROM \"Monsters\""
+         \"攻击速度\",\"移动速度\",\"不死系\",\"属性_最小魔防\",\"属性_最大魔防\",\"属性_魔法躲避\", \
+         \"可推动\",\"可驯服\",\"是Boss\",\"属性_准确\",\"属性_敏捷\",\"反隐\" FROM \"Monsters\""
     ).map_err(|e| format!("查询 Monsters 失败：{e}"))?;
     let rows = stmt.query_map([], |row| Ok(MonsterInfo {
         id: db_i64(row, 0) as i32,
@@ -945,6 +971,14 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
         min_mac: db_i64(row, 17) as i32,
         max_mac: db_i64(row, 18) as i32,
         magic_resist: db_i64(row, 19) as i32,
+        // C# `MonsterInfo.CanPush = true, CanTame = true` / `IsBoss = false` 为默认值，
+        // 数据库列缺失时保持同样的缺省行为。
+        can_push: db_bool_or(row, 20, true),
+        can_tame: db_bool_or(row, 21, true),
+        is_boss: db_bool_or(row, 22, false),
+        accuracy: db_i64(row, 23) as i32,
+        agility: db_i64(row, 24) as i32,
+        cool_eye: db_i64(row, 25) as u8,
     })).map_err(|e| e.to_string())?;
     for row in rows {
         let info = row.map_err(|e| e.to_string())?;

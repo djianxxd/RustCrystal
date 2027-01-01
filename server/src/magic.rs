@@ -15,8 +15,18 @@
 //! 本轮已逐条对齐的技能：FireBall(31) / GreatFireBall(34) / ThunderBolt(36) /
 //! FlameDisruptor(47) / Healing(61) / SoulFireBall(64)；阶段 34 续作补齐
 //! HellFire(35) / FireBang(38) / Lightning(40) / ThunderStorm(42) / IceStorm(46) /
-//! FlameField(49) / MassHealing(75) 的 `Map.CompleteMagic` 延时结算。
-//! 其余技能仍走下方的 `legacy_effect` 纵切近似实现（已在 `DOC/UNFINISHED.md` 报备）。
+//! FlameField(49) / MassHealing(75) 的 `Map.CompleteMagic` 延时结算；
+//! 2027-01-01 补齐圣言术(44) / 吸血术(45)，随后补齐法师抗拒火环(32)（复用
+//! `Repulsion`）/ 诱惑之光(33) / 分身术(48)，再补齐战士(1-17) / 刺客(91-107) /
+//! 弓手(121-141)全部技能分支与 `complete_warrior_magic` 延时结算；同时把
+//! `HumanObject.Attack` 的武器技能解析/被动（`FatalSword`/`MPEater`/`Hemorrhage`）与
+//! 剑术范围清扫接入普攻（`resolve_weapon_attack` / `apply_weapon_attack_passives` /
+//! `confirm_weapon_hit` / `weapon_attack_sweep` / `spell_toggle`）。
+//! 2027-01-01 续作补齐剩余 5 项：`FastMove(54)` 按 C# `default: cast=false` 显式空处理、
+//! `Focus(121)` 接入远程普攻命中判定、`Meditation(126)` 命中后 `GatherElement` 收集元素球、
+//! `Portal(152)` 双传送门 `SpellObject` 配对传送（`SpellObject.ProcessSpell` / Despawn 联动）、
+//! `BattleCry(153)` 5×5 阈值判定（`CoolEye == 100` 免疫），并接入战士 `CounterAttack` 被击反击
+//! （`counter_attack_cast`，怪物/玩家攻击命中时触发）；`legacy_effect` 仅作为未知技能号兜底。
 
 use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
@@ -38,6 +48,8 @@ pub const MOVE_DELAY: u64 = 600;
 pub const SPELL_DELAY: u64 = 1800;
 pub const FLAME_FIELD_SPELL_DELAY: u64 = 2500;
 pub const HEAL_DELAY: u64 = 600;
+/// C# `HumanObject.VampDelay`（`HumanObject.cs:186`）：吸血回复每 500ms 结算一次。
+pub const VAMP_DELAY: u64 = 500;
 /// C# `Globals.DataRange`：视野/广播半径（`MapObject.Broadcast` 的 `Functions.InRange`）。
 pub const DATA_RANGE: i32 = 16;
 /// `C.Magic` 的 `Location` 用于范围校验的距离（`FindObject(targetID, 10)`）。
@@ -45,10 +57,33 @@ const FIND_TARGET_DIST: i32 = 10;
 
 #[allow(dead_code)]
 pub mod spell {
+    // ---- 战士 ----
+    pub const FENCING: u8 = 1;
+    pub const SLAYING: u8 = 2;
+    pub const THRUSTING: u8 = 3;
+    pub const HALF_MOON: u8 = 4;
     pub const SHOULDER_DASH: u8 = 5;
+    pub const TWIN_DRAKE_BLADE: u8 = 6;
+    pub const ENTRAPMENT: u8 = 7;
+    pub const FLAMING_SWORD: u8 = 8;
+    pub const LION_ROAR: u8 = 9;
+    pub const CROSS_HALF_MOON: u8 = 10;
+    pub const BLADE_AVALANCHE: u8 = 11;
+    pub const PROTECTION_FIELD: u8 = 12;
+    pub const RAGE: u8 = 13;
+    pub const COUNTER_ATTACK: u8 = 14;
+    pub const SLASHING_BURST: u8 = 15;
+    pub const FURY: u8 = 16;
+    pub const IMMORTAL_SKIN: u8 = 17;
+    // ---- 法师 ----
     pub const FIREBALL: u8 = 31;
+    pub const REPULSION: u8 = 32;
+    pub const ELECTRIC_SHOCK: u8 = 33;
     pub const TELEPORT: u8 = 37;
     pub const FROST_CRUNCH: u8 = 41;
+    pub const TURN_UNDEAD: u8 = 44;
+    pub const VAMPIRISM: u8 = 45;
+    pub const MIRRORING: u8 = 48;
     pub const GREAT_FIREBALL: u8 = 34;
     pub const HELL_FIRE: u8 = 35;
     pub const THUNDERBOLT: u8 = 36;
@@ -64,8 +99,11 @@ pub mod spell {
     pub const FLAME_FIELD: u8 = 49;
     pub const BLIZZARD: u8 = 50;
     pub const METEOR_STRIKE: u8 = 52;
+    pub const FAST_MOVE: u8 = 54;
     pub const STORM_ESCAPE: u8 = 55;
+    // ---- 道士 ----
     pub const HEALING: u8 = 61;
+    pub const SPIRIT_SWORD: u8 = 62;
     pub const POISONING: u8 = 63;
     pub const SOUL_FIREBALL: u8 = 64;
     pub const SUMMON_SKELETON: u8 = 65;
@@ -89,11 +127,48 @@ pub mod spell {
     pub const ENERGY_SHIELD: u8 = 84;
     pub const PET_ENHANCER: u8 = 85;
     pub const HEALING_CIRCLE: u8 = 86;
+    // ---- 刺客 ----
+    pub const FATAL_SWORD: u8 = 91;
+    pub const DOUBLE_SLASH: u8 = 92;
+    pub const HASTE: u8 = 93;
     pub const FLASH_DASH: u8 = 94;
+    pub const LIGHT_BODY: u8 = 95;
+    pub const HEAVENLY_SWORD: u8 = 96;
+    pub const FIRE_BURST: u8 = 97;
     pub const TRAP: u8 = 98;
+    pub const POISON_SWORD: u8 = 99;
+    pub const MOON_LIGHT: u8 = 100;
+    pub const MPEATER: u8 = 101;
+    pub const SWIFT_FEET: u8 = 102;
+    pub const DARK_BODY: u8 = 103;
+    pub const HEMORRHAGE: u8 = 104;
+    pub const CRESCENT_SLASH: u8 = 105;
+    pub const MOON_MIST: u8 = 106;
+    pub const CAT_TONGUE: u8 = 107;
+    // ---- 弓手 ----
+    pub const FOCUS: u8 = 121;
+    pub const STRAIGHT_SHOT: u8 = 122;
+    pub const DOUBLE_SHOT: u8 = 123;
     pub const EXPLOSIVE_TRAP: u8 = 124;
+    pub const DELAYED_EXPLOSION: u8 = 125;
+    pub const MEDITATION: u8 = 126;
     pub const BACK_STEP: u8 = 127;
+    pub const ELEMENTAL_SHOT: u8 = 128;
+    pub const CONCENTRATION: u8 = 129;
+    pub const STONETRAP: u8 = 130;
     pub const ELEMENTAL_BARRIER: u8 = 131;
+    pub const SUMMON_VAMPIRE: u8 = 132;
+    pub const VAMPIRE_SHOT: u8 = 133;
+    pub const SUMMON_TOAD: u8 = 134;
+    pub const POISON_SHOT: u8 = 135;
+    pub const CRIPPLE_SHOT: u8 = 136;
+    pub const SUMMON_SNAKES: u8 = 137;
+    pub const NAPALM_SHOT: u8 = 138;
+    pub const ONE_WITH_NATURE: u8 = 139;
+    pub const BINDING_SHOT: u8 = 140;
+    pub const MENTAL_STATE: u8 = 141;
+    // ---- 自定义 ----
+    pub const BATTLE_CRY: u8 = 153;
     pub const PORTAL: u8 = 152;
 }
 
@@ -174,6 +249,30 @@ fn merge_stats(target: &mut Vec<(u8, i32)>, source: &[(u8, i32)]) {
 const SKELETON_NAME: &str = "变异骷髅";
 const SHINSU_NAME: &str = "神兽";
 const ANGEL_NAME: &str = "精灵";
+/// C# `Settings.CloneName` 默认值（`Server/Settings.cs:447`）：分身术召唤的怪物名。
+const CLONE_NAME: &str = "分身";
+/// C# `Globals.MaxPets` 默认值（`Shared/Globals.cs:23`）：诱惑之光宠物上限基数。
+const MAX_PETS: i32 = 5;
+/// C# `Settings.MaxBossTames` 默认值（`Server/Settings.cs:398`）：可驯服 Boss 数量上限。
+const MAX_BOSS_TAMES: usize = 1;
+/// C# `Settings.AssassinCloneName` / `VampireName` / `ToadName` / `SnakeTotemName` / `StoneName`
+/// 默认值（`Server/Settings.cs`）。
+const ASSASSIN_CLONE_NAME: &str = "刺客分身";
+const VAMPIRE_NAME: &str = "吸血蜘蛛";
+const TOAD_NAME: &str = "蟾蜍";
+const SNAKE_TOTEM_NAME: &str = "蛇图腾";
+const STONE_NAME: &str = "石陷阱";
+/// C# `Settings.OrbsExpList / OrbsDefList / OrbsDmgList`（`Configs/OrbsExpList.ini` 默认值）：
+/// 1~4 级珠子所需经验、防御/攻击加成。
+const ORBS_EXP: [i32; 4] = [50, 100, 150, 200];
+const ORBS_DEF: [i32; 4] = [2, 4, 6, 8];
+const ORBS_DMG: [i32; 4] = [4, 8, 12, 16];
+/// C# `Settings.GatherOrbsPerLevel` 默认值：珠子按冥想等级累积。
+const GATHER_ORBS_PER_LEVEL: bool = true;
+/// C# `Settings.PoisonAttackWeight` 默认值（`Setup.ini [Items]`）。
+const POISON_ATTACK_WEIGHT: i32 = 10;
+/// C# `Settings.PvpCanFreeze` 默认值（`Setup.ini [Items]`，默认关闭）。
+const PVP_CAN_FREEZE: bool = false;
 
 /// `PoisonType` 位掩码（`ObjectMonster.Poison`）。
 pub fn poison_mask(poisons: &[Poison]) -> u16 {
@@ -1202,6 +1301,8 @@ pub fn spawn_spell_object(
         show,
         decoration: false,
         cast_instance_id,
+        explosive_trap_id: 0,
+        explosive_trap_count: 0,
     };
     let (mx, my) = if matches!(spell,
         spell::POISON_CLOUD | spell::HEALING_CIRCLE | spell::BLIZZARD | spell::METEOR_STRIKE)
@@ -1245,8 +1346,9 @@ fn spell_object_attacker(so: &SpellObject) -> PendingMagic {
 /// C# `SpellObject.ProcessSpell`（`SpellObject.cs:123-500`）当前已接入的分支。
 fn spell_object_process(
     guard: &mut RuntimeState,
-    so: &SpellObject,
+    so: &mut SpellObject,
     target: MagicTargetRef,
+    all_portals: &[(u32, u64, String, i32, i32)],
     direct: &mut Vec<(u64, ServerMessage)>,
     broadcast: &mut Vec<ServerMessage>,
     logs: &mut Vec<String>,
@@ -1490,7 +1592,43 @@ fn spell_object_process(
                 }
             }
         }
-        // 其余地面法术（ExplosiveTrap/Portal 等）在后续阶段接入（见 UNFINISHED）。
+        spell::PORTAL => {
+            // C# `SpellObject.cs:304-327`：只对玩家生效；施法者本人或同队成员可传送；
+            // 目标是同一施法者的另一座传送门朝向前方一格，传送后 `Value -= 1`、`< 1` 即到期。
+            let MagicTargetRef::Player(sid) = target else { return };
+            if sid != so.caster_session && !same_group(guard, so.caster_session, sid) {
+                return;
+            }
+            let other = all_portals.iter()
+                .find(|(oid, caster, ..)| *oid != so.object_id && *caster == so.caster_session)
+                .map(|(_, _, map, x, y)| (map.clone(), *x, *y));
+            if let Some((omap, ox, oy)) = other {
+                let dir = get_character(guard, sid).map(|c| c.direction).unwrap_or(0);
+                let (ex, ey) = point_move(ox, oy, dir);
+                let valid = if omap == so.map {
+                    cell_valid(guard, ex, ey)
+                } else {
+                    guard.grids.get(&omap).map(|g| g.is_walkable(ex, ey)).unwrap_or(false)
+                };
+                if !valid {
+                    return;
+                }
+                let pending = guard.sessions.get(&sid).and_then(|s| {
+                    Some((s.account.clone()?, s.char_index?, s.object_id))
+                });
+                if let Some((account, char_index, object_id)) = pending {
+                    guard.pending_teleports.push(PendingTeleport {
+                        session_id: sid, account, char_index, object_id,
+                        spell: spell::PORTAL, map: omap, x: ex, y: ey,
+                    });
+                }
+            }
+            so.value -= 1;
+            if so.value < 1 {
+                so.expire_time_ms = 0;
+            }
+        }
+        // 其余地面法术（如未接入的 ExplosiveTrap 非触发态）保持空处理。
         _ => {}
     }
 }
@@ -1508,6 +1646,13 @@ fn process_spell_objects(
 ) {
     let now = guard.time_ms;
     let mut kept = Vec::new();
+    // C# `SpellObject.cs:599-609`（Despawn）：Portal 消失时同一施法者的另一座传送门一并到期。
+    let mut expired_portal_casters: Vec<u64> = Vec::new();
+    // `Envir.Spells` 在 Rust 里会被 `mem::take` 借走，这里先快照所有传送门供 `ProcessSpell` 配对。
+    let all_portals: Vec<(u32, u64, String, i32, i32)> = guard.spell_objects.iter()
+        .filter(|so| so.spell == spell::PORTAL)
+        .map(|so| (so.object_id, so.caster_session, so.map.clone(), so.x, so.y))
+        .collect();
     for mut so in std::mem::take(&mut guard.spell_objects) {
         if so.map != current_map {
             kept.push(so);
@@ -1515,7 +1660,7 @@ fn process_spell_objects(
         }
         // TrapHexagon / Trap：目标仍被 ShockTime 覆盖且未到 ExpireTime 时保留
         // （`SpellObject.cs:61-66`：`if (Envir.Time < ExpireTime && ob.ShockTime != 0) return;`）。
-        if so.spell == spell::TRAP_HEXAGON && so.target_object_id != 0 {
+        if (so.spell == spell::TRAP || so.spell == spell::TRAP_HEXAGON) && so.target_object_id != 0 {
             let target = guard.world.monsters.get(&so.target_object_id);
             let keep = now < so.expire_time_ms
                 && target.map(|m| m.shock_time_ms != 0 && m.hp > 0).unwrap_or(false);
@@ -1523,6 +1668,8 @@ fn process_spell_objects(
                 kept.push(so);
                 continue;
             }
+            broadcast.push(ServerMessage::ObjectRemove { object_id: so.object_id });
+            continue;
         }
         let caster_alive = guard.sessions.get(&so.caster_session)
             .map(|s| s.stage == Stage::Game).unwrap_or(false);
@@ -1554,6 +1701,9 @@ fn process_spell_objects(
             }
             broadcast.push(ServerMessage::ObjectRemove { object_id: so.object_id });
             logs.push(format!("[技能] 地面法术 {} 消失", so.spell));
+            if so.spell == spell::PORTAL {
+                expired_portal_casters.push(so.caster_session);
+            }
             continue;
         }
         // C# `SpellObject.Process`：`Spell == Reincarnation && !Caster.ActiveReincarnation`
@@ -1582,12 +1732,55 @@ fn process_spell_objects(
             continue;
         }
         so.tick_time_ms = now + so.tick_speed_ms;
+        if so.spell == spell::EXPLOSIVE_TRAP && !so.param {
+            // C# `SpellObject.ProcessSpell`（`SpellObject.cs:194-201,411-417`）：
+            // 首个踏入的可攻击目标触发 `DetonateTrapNow`（广播 `Param=true`、1 秒后消失）并受 MAC 伤害。
+            let first = cell_targets(guard, so.x, so.y).into_iter().find(|t| match t {
+                MagicTargetRef::Monster(id) => {
+                    monster_is_attack_target(guard, so.caster_session, *id)
+                        && guard.world.monsters.get(id).map(|m| m.hp > 0).unwrap_or(false)
+                }
+                MagicTargetRef::Player(sid) => {
+                    pk::is_attack_target(guard, so.caster_session, *sid)
+                        && get_character(guard, *sid).map(|c| !c.dead).unwrap_or(false)
+                }
+            });
+            if let Some(target) = first {
+                so.param = true;
+                so.expire_time_ms = now + 1000;
+                broadcast.push(ServerMessage::ObjectSpell {
+                    object_id: so.object_id, x: so.x, y: so.y, spell: so.spell,
+                    direction: so.direction, param: true,
+                });
+                let attacker = spell_object_attacker(&so);
+                apply_magic_damage_target_with(
+                    guard, &attacker, target, so.x, so.y, so.value, DefenceKind::Mac,
+                    direct, broadcast, logs,
+                );
+            }
+            kept.push(so);
+            continue;
+        }
         for target in cell_targets(guard, so.x, so.y) {
-            spell_object_process(guard, &so, target, direct, broadcast, logs);
+            spell_object_process(guard, &mut so, target, &all_portals, direct, broadcast, logs);
         }
         kept.push(so);
     }
     guard.spell_objects = kept;
+    if !expired_portal_casters.is_empty() {
+        let mut removed_ids: Vec<u32> = Vec::new();
+        guard.spell_objects.retain(|so| {
+            let linked = so.spell == spell::PORTAL
+                && expired_portal_casters.contains(&so.caster_session);
+            if linked {
+                removed_ids.push(so.object_id);
+            }
+            !linked
+        });
+        for oid in removed_ids {
+            broadcast.push(ServerMessage::ObjectRemove { object_id: oid });
+        }
+    }
 }
 
 /// C# `target.OperateTime = 0`：把目标的调度时刻清零，使其下一帧立即被处理
@@ -2146,6 +2339,681 @@ pub fn set_magic_key(state: &SharedState, session_id: u64, spell: u8, key: u8, o
     guard.save_account(&snap.account);
 }
 
+/// 客户端 `C.SpellToggle`(69)：`MirConnection.SpellToggle` → `HumanObject.SpellToggle`
+/// （`HumanObject.cs:8785-8865`）。`toggle_state` 按 `SpellToggleState`：
+/// `0xFF`(-1)=切换、`0`=关、`1`=开。
+pub fn spell_toggle(state: &SharedState, session_id: u64, spell: u8, toggle_state: u8) {
+    let mut direct: Vec<(u64, ServerMessage)> = Vec::new();
+    let mut broadcast: Vec<ServerMessage> = Vec::new();
+    {
+        let mut guard = state.lock_recover();
+        let Some(snap) = snapshot_caster(&guard, session_id) else { return };
+        if get_character(&guard, session_id).map(|c| c.dead).unwrap_or(true) {
+            return;
+        }
+        let Some(magic) = snap_magic(&guard, &snap, spell) else { return };
+        let level = magic.level;
+        let st = toggle_state as i8;
+        let enable = |current: bool| if st == -1 { !current } else { st == 1 };
+        match spell {
+            spell::THRUSTING | spell::HALF_MOON | spell::CROSS_HALF_MOON | spell::DOUBLE_SLASH => {
+                let skill = guard.player_skills.entry(session_id).or_default();
+                match spell {
+                    spell::THRUSTING => skill.thrusting = enable(skill.thrusting),
+                    spell::HALF_MOON => skill.half_moon = enable(skill.half_moon),
+                    spell::CROSS_HALF_MOON => skill.cross_half_moon = enable(skill.cross_half_moon),
+                    _ => skill.double_slash = enable(skill.double_slash),
+                }
+            }
+            spell::TWIN_DRAKE_BLADE => {
+                let on = guard.player_skills.get(&session_id).map(|s| s.twin_drake_blade).unwrap_or(false);
+                if on {
+                    return;
+                }
+                let Some(info) = guard.entities.magics.get(&spell).cloned() else { return };
+                let cost = info.base_cost as i32 + level as i32 * info.level_cost as i32;
+                let mp = get_character(&guard, session_id).map(|c| c.mp).unwrap_or(0);
+                if cost >= mp {
+                    return;
+                }
+                guard.player_skills.entry(session_id).or_default().twin_drake_blade = true;
+                if let Some(c) = character_mut(&mut guard, &snap.account, snap.char_index) {
+                    c.mp -= cost;
+                }
+                direct.push((session_id, ServerMessage::HealthChanged { hp: snap.hp, mp: mp - cost }));
+                direct.push((session_id, ServerMessage::ObjectMagic {
+                    object_id: snap.object_id, x: snap.x, y: snap.y, direction: snap.direction,
+                    spell, target_id: 0, target_x: 0, target_y: 0, cast: true, level,
+                    self_broadcast: false, secondary_target_ids: Vec::new(),
+                }));
+            }
+            spell::FLAMING_SWORD => {
+                let now = guard.time_ms;
+                let (on, until) = guard.player_skills.get(&session_id)
+                    .map(|s| (s.flaming_sword, s.flaming_sword_until_ms))
+                    .unwrap_or((false, 0));
+                if on || now < until {
+                    return;
+                }
+                let Some(info) = guard.entities.magics.get(&spell).cloned() else { return };
+                let cost = info.base_cost as i32 + level as i32 * info.level_cost as i32;
+                let mp = get_character(&guard, session_id).map(|c| c.mp).unwrap_or(0);
+                if cost >= mp {
+                    return;
+                }
+                if let Some(s) = guard.player_skills.get_mut(&session_id) {
+                    s.flaming_sword = true;
+                    s.flaming_sword_until_ms = now + 10_000;
+                }
+                direct.push((session_id, ServerMessage::SpellToggle {
+                    object_id: snap.object_id, spell, can_use: true,
+                }));
+                if let Some(c) = character_mut(&mut guard, &snap.account, snap.char_index) {
+                    c.mp -= cost;
+                }
+                direct.push((session_id, ServerMessage::HealthChanged { hp: snap.hp, mp: mp - cost }));
+            }
+            spell::COUNTER_ATTACK => {
+                let now = guard.time_ms;
+                let (on, until) = guard.player_skills.get(&session_id)
+                    .map(|s| (s.counter_attack, s.counter_attack_until_ms))
+                    .unwrap_or((false, 0));
+                if on || now < until {
+                    return;
+                }
+                let Some(info) = guard.entities.magics.get(&spell).cloned() else { return };
+                let cost = info.base_cost as i32 + level as i32 * info.level_cost as i32;
+                let mp = get_character(&guard, session_id).map(|c| c.mp).unwrap_or(0);
+                if cost >= mp {
+                    return;
+                }
+                if let Some(s) = guard.player_skills.get_mut(&session_id) {
+                    s.counter_attack = true;
+                    s.counter_attack_until_ms = now + 7_000;
+                }
+                let bonus = 11 + level as i32 * 3;
+                caster_buff(
+                    &mut guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                    buff_type::COUNTER_ATTACK, 7_000,
+                    vec![
+                        (stat::MIN_AC, bonus), (stat::MAX_AC, bonus),
+                        (stat::MIN_MAC, bonus), (stat::MAX_MAC, bonus),
+                    ],
+                    Vec::new(), &mut direct, &mut broadcast,
+                );
+                if let Some(c) = character_mut(&mut guard, &snap.account, snap.char_index) {
+                    c.mp -= cost;
+                }
+                direct.push((session_id, ServerMessage::HealthChanged { hp: snap.hp, mp: mp - cost }));
+            }
+            spell::MENTAL_STATE => {
+                let next = {
+                    let s = guard.player_skills.entry(session_id).or_default();
+                    s.mental_state = (s.mental_state + 1) % 3;
+                    s.mental_state
+                };
+                let hint = match next {
+                    0 => "攻击模式：强攻",
+                    1 => "攻击模式：精准",
+                    _ => "攻击模式：群攻",
+                };
+                direct.push((session_id, ServerMessage::Chat {
+                    message: hint.to_string(), chat_type: 1,
+                }));
+                caster_buff(
+                    &mut guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                    buff_type::MENTAL_STATE, 0, Vec::new(), vec![next as i32],
+                    &mut direct, &mut broadcast,
+                );
+            }
+            _ => {}
+        }
+    }
+    let guard = state.lock_recover();
+    for (id, message) in direct {
+        if let Some(session) = guard.sessions.get(&id) {
+            let _ = session.tx.send(message.encode());
+        }
+    }
+    drop(guard);
+    if !broadcast.is_empty() {
+        let mut guard = state.lock_recover();
+        world::broadcast_locked(&mut guard, broadcast, None);
+    }
+}
+
+/// `HumanObject.Attack(dir, spell)` 的武器技能解析结果（C# `HumanObject.cs:2937-3042`）。
+pub(crate) struct WeaponAttack {
+    /// 实际生效的武器技能（0 = 普通攻击）。
+    pub spell: u8,
+    /// 生效技能的 `UserMagic.Level`（普通攻击为 0）。
+    pub level: u8,
+    /// 隐身状态下 `MoonLight / DarkBody` 的攻击加成（`magic.GetPower()`）。
+    pub damage_bonus: i32,
+}
+
+/// C# `HumanObject.Attack` 开头（`HumanObject.cs:2918-3014`）：
+/// - 隐身时取 `MoonLight / DarkBody` 加成并移除对应 Buff；
+/// - 按 `spell` 校验开关/魔法/蓝量并扣蓝（`Slaying` 清标记、`FlamingSword` 清标记）；
+/// - 未开启攻杀剑术时按 `Random.Next(12) <= Level` 自动开启并下发 `S.SpellToggle`。
+pub(crate) fn resolve_weapon_attack(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    requested_spell: u8,
+    direct: &mut Vec<(u64, ServerMessage)>,
+) -> Option<WeaponAttack> {
+    let snap = snapshot_caster(guard, session_id)?;
+    let (hidden, mut mp, magics) = {
+        let c = get_character(guard, session_id)?;
+        (
+            c.hidden,
+            c.mp,
+            c.magics.iter().map(|m| (m.spell, m.level)).collect::<Vec<_>>(),
+        )
+    };
+    let level_of = |spell: u8| magics.iter().find(|(s, _)| *s == spell).map(|(_, l)| *l);
+
+    // 隐身：`MoonLight / DarkBody` 参与攻击后立即移除（`HumanObject.cs:2918-2935`）。
+    let mut damage_bonus = 0;
+    if hidden {
+        let moon = has_buff_player(guard, &snap.account, snap.char_index, buff_type::MOON_LIGHT);
+        let dark = has_buff_player(guard, &snap.account, snap.char_index, buff_type::DARK_BODY);
+        if moon || dark {
+            let (buff, ms) = if moon {
+                (buff_type::MOON_LIGHT, spell::MOON_LIGHT)
+            } else {
+                (buff_type::DARK_BODY, spell::DARK_BODY)
+            };
+            remove_buff_player(guard, &snap.account, snap.char_index, buff);
+            if let (Some(lv), Some(info)) = (level_of(ms), guard.entities.magics.get(&ms).cloned()) {
+                damage_bonus = magic_power(guard, &info, lv);
+            }
+        }
+    }
+
+    let mut spell = requested_spell;
+    let mut level: u8 = 0;
+    let cost_of = |guard: &RuntimeState, sp: u8, lv: u8| -> Option<i32> {
+        guard.entities.magics.get(&sp)
+            .map(|info| info.base_cost as i32 + lv as i32 * info.level_cost as i32)
+    };
+    match spell {
+        spell::SLAYING => {
+            let armed = guard.player_skills.get(&session_id).map(|s| s.slaying).unwrap_or(false);
+            if !armed {
+                spell = 0;
+            } else if let Some(lv) = level_of(spell::SLAYING) {
+                level = lv;
+            }
+            guard.player_skills.entry(session_id).or_default().slaying = false;
+        }
+        spell::DOUBLE_SLASH => {
+            let lv = level_of(spell);
+            let cost = lv.and_then(|lv| cost_of(guard, spell, lv));
+            match (lv, cost) {
+                (Some(lv), Some(cost)) if cost <= mp => {
+                    level = lv;
+                    mp -= cost;
+                }
+                _ => spell = 0,
+            }
+        }
+        spell::THRUSTING | spell::FLAMING_SWORD => {
+            let armed = guard.player_skills.get(&session_id)
+                .map(|s| s.flaming_sword).unwrap_or(false);
+            let valid = level_of(spell).is_some()
+                && (spell != spell::FLAMING_SWORD || armed);
+            if valid {
+                level = level_of(spell).unwrap_or(0);
+            } else {
+                spell = 0;
+            }
+        }
+        spell::HALF_MOON | spell::CROSS_HALF_MOON => {
+            let lv = level_of(spell);
+            let cost = lv.and_then(|lv| cost_of(guard, spell, lv));
+            match (lv, cost) {
+                (Some(lv), Some(cost)) if cost <= mp => {
+                    level = lv;
+                    mp -= cost;
+                }
+                _ => spell = 0,
+            }
+        }
+        spell::TWIN_DRAKE_BLADE => {
+            let armed = guard.player_skills.get(&session_id)
+                .map(|s| s.twin_drake_blade).unwrap_or(false);
+            let lv = level_of(spell);
+            let cost = lv.and_then(|lv| cost_of(guard, spell, lv));
+            match (armed, lv, cost) {
+                (true, Some(lv), Some(cost)) if cost <= mp => {
+                    level = lv;
+                    mp -= cost;
+                }
+                _ => spell = 0,
+            }
+        }
+        _ => spell = 0,
+    }
+
+    // 蓝耗结算（`ChangeMP`）。
+    let cur_mp = get_character(guard, session_id).map(|c| c.mp).unwrap_or(mp);
+    if cur_mp != mp {
+        if let Some(c) = character_mut_by_session(guard, session_id) {
+            c.mp = mp;
+        }
+        let (hp, mp_now) = get_character(guard, session_id)
+            .map(|c| (c.hp, c.mp)).unwrap_or((snap.hp, mp));
+        direct.push((session_id, ServerMessage::HealthChanged { hp, mp: mp_now }));
+    }
+
+    // 攻杀剑术自动开启（`HumanObject.cs:3005-3014`）。
+    if !guard.player_skills.get(&session_id).map(|s| s.slaying).unwrap_or(false) {
+        if let Some(lv) = level_of(spell::SLAYING) {
+            if next_int(guard, 12) <= lv as i32 {
+                guard.player_skills.entry(session_id).or_default().slaying = true;
+                direct.push((session_id, ServerMessage::SpellToggle {
+                    object_id: snap.object_id, spell: spell::SLAYING, can_use: true,
+                }));
+            }
+        }
+    }
+
+    Some(WeaponAttack { spell, level, damage_bonus })
+}
+
+/// 武器技能追加一击（DoubleSlash / TwinDrakeBlade 的 +400ms 二段伤害）。
+fn push_weapon_final_hit(
+    guard: &mut RuntimeState,
+    snap: &CasterSnapshot,
+    spell: u8,
+    level: u8,
+    target: MagicTargetRef,
+    damage: i32,
+) {
+    let (x, y) = target_position(guard, target)
+        .map(|(_, x, y)| (x, y))
+        .unwrap_or((snap.x, snap.y));
+    guard.pending_magic.push(PendingMagic {
+        due_ms: guard.time_ms + 400,
+        map: snap.map.clone(),
+        caster_session: snap.session_id,
+        caster_account: snap.account.clone(),
+        caster_index: snap.char_index,
+        caster_object_id: snap.object_id,
+        spell,
+        level,
+        kind: PendingMagicKind::WeaponFinalHit { target, x, y, damage },
+    });
+}
+
+/// 武器攻击单体修正结果（C# `HumanObject.Attack:3080-3253`）。
+pub(crate) struct WeaponHit {
+    /// 最终攻击力（`damageFinal`，调用方继续走防御与伤害结算）。
+    pub power: i32,
+    /// 本击 `FatalSword` 生效：防御按 Agility 处理，命中后需广播特效并清标记。
+    pub fatal_sword: bool,
+}
+
+/// C# `HumanObject.Attack` 对单个目标的被动技能与武器技能修正：
+/// 不死系圣属性加成 → `FatalSword` → `MPEater` → `Hemorrhage` → 技能 `GetDamage`。
+/// 命中/未命中收尾由 [`confirm_weapon_hit`] 处理。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_weapon_attack_passives(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    spell: u8,
+    target: MagicTargetRef,
+    damage_base: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) -> WeaponHit {
+    let Some(snap) = snapshot_caster(guard, session_id) else {
+        return WeaponHit { power: damage_base, fatal_sword: false };
+    };
+    let (magics, stats) = match get_character(guard, session_id) {
+        Some(c) => {
+            let magics: Vec<(u8, u8)> = c.magics.iter().map(|m| (m.spell, m.level)).collect();
+            (magics, guard.derived_stats(c))
+        }
+        None => return WeaponHit { power: damage_base, fatal_sword: false },
+    };
+    let level_of = |sp: u8| magics.iter().find(|(s, _)| *s == sp).map(|(_, l)| *l);
+    let (target_oid, target_undead) = match target {
+        MagicTargetRef::Monster(id) => (
+            id,
+            guard.world.monsters.get(&id).map(|m| m.undead).unwrap_or(false),
+        ),
+        MagicTargetRef::Player(sid) => (
+            guard.sessions.get(&sid).map(|s| s.object_id).unwrap_or(0),
+            false,
+        ),
+    };
+
+    let mut damage_base = damage_base;
+    if target_undead {
+        damage_base = damage_base.saturating_add(stats.holy);
+    }
+    let mut damage_final = damage_base;
+
+    // FatalSword（`HumanObject.cs:3112-3124`）：`Random.Next(10) == 0` 激活，激活期间 `GetDamage`。
+    let mut fatal_sword_hit = false;
+    if let Some(info) = guard.entities.magics.get(&spell::FATAL_SWORD).cloned() {
+        if let Some(lv) = level_of(spell::FATAL_SWORD) {
+            let already = guard.player_skills.get(&session_id)
+                .map(|s| s.fatal_sword).unwrap_or(false);
+            if !already && next_int(guard, 10) == 0 {
+                guard.player_skills.entry(session_id).or_default().fatal_sword = true;
+            }
+            if guard.player_skills.get(&session_id).map(|s| s.fatal_sword).unwrap_or(false) {
+                damage_base = magic_damage(guard, &info, lv, damage_base);
+                damage_final = damage_base;
+                fatal_sword_hit = true;
+            }
+        }
+    }
+
+    // MPEater（`HumanObject.cs:3127-3158`）：累计计数满 100 后在下一击吸蓝并造成 `GetDamage`。
+    if let Some(info) = guard.entities.magics.get(&spell::MPEATER).cloned() {
+        if let Some(lv) = level_of(spell::MPEATER) {
+            let base_count = 1 + stats.accuracy / 2;
+            let max_count = base_count + lv as i32 * 5;
+            let inc = base_count + next_int(guard, max_count - base_count);
+            guard.player_skills.entry(session_id).or_default().mpeater_count += inc;
+            let active = guard.player_skills.get(&session_id)
+                .map(|s| s.mpeater).unwrap_or(false);
+            if active {
+                grant_level(
+                    guard, &snap.account, snap.char_index, snap.object_id,
+                    session_id, spell::MPEATER, direct,
+                );
+                damage_final = magic_damage(guard, &info, lv, damage_base);
+                broadcast.push(ServerMessage::ObjectEffect {
+                    object_id: target_oid,
+                    effect: spell_effect::MPEATER,
+                    effect_type: snap.object_id,
+                    delay_time: 0,
+                    time: 0,
+                });
+                let add_mp = 5 * (lv as i32 + stats.accuracy / 4);
+                if let MagicTargetRef::Player(victim_sid) = target {
+                    if let Some(victim) = character_mut_by_session(guard, victim_sid) {
+                        victim.mp = (victim.mp - add_mp).max(0);
+                    }
+                }
+                if let Some(c) = character_mut_by_session(guard, session_id) {
+                    c.mp = (c.mp + add_mp).min(stats.max_mp);
+                }
+                if let Some(c) = get_character(guard, session_id) {
+                    direct.push((session_id, ServerMessage::HealthChanged { hp: c.hp, mp: c.mp }));
+                }
+                if let MagicTargetRef::Player(victim_sid) = target {
+                    if let Some(v) = get_character(guard, victim_sid) {
+                        direct.push((victim_sid, ServerMessage::HealthChanged { hp: v.hp, mp: v.mp }));
+                    }
+                }
+                let st = guard.player_skills.entry(session_id).or_default();
+                st.mpeater_count = 0;
+                st.mpeater = false;
+            } else if guard.player_skills.get(&session_id)
+                .map(|s| s.mpeater_count >= 100).unwrap_or(false)
+            {
+                guard.player_skills.entry(session_id).or_default().mpeater = true;
+            }
+        }
+    }
+
+    // Hemorrhage（`HumanObject.cs:3160-3193`）：累计计数满 55 后下一击造成 `GetDamage` 并施加流血毒。
+    if let Some(info) = guard.entities.magics.get(&spell::HEMORRHAGE).cloned() {
+        if let Some(lv) = level_of(spell::HEMORRHAGE) {
+            let inc = 1 + next_int(guard, lv as i32 * 2);
+            guard.player_skills.entry(session_id).or_default().hemorrhage_count += inc;
+            let active = guard.player_skills.get(&session_id)
+                .map(|s| s.hemorrhage).unwrap_or(false);
+            if active {
+                damage_final = magic_damage(guard, &info, lv, damage_base);
+                grant_level(
+                    guard, &snap.account, snap.char_index, snap.object_id,
+                    session_id, spell::HEMORRHAGE, direct,
+                );
+                broadcast.push(object_effect(target_oid, spell_effect::HEMORRHAGE));
+                let calc_duration = lv as i64 * 2 + stats.luck as i64 / 6;
+                let duration = if calc_duration <= 0 { 1 } else { calc_duration };
+                let poison = Poison {
+                    owner_session: Some(session_id),
+                    owner_object_id: snap.object_id,
+                    ptype: poison_type::BLEEDING,
+                    value: stats.max_dc + 1,
+                    duration,
+                    time: 0,
+                    tick_time: 0,
+                    tick_speed: 1000,
+                };
+                apply_poison_target(
+                    guard, target, poison, Some(session_id), false, false, broadcast,
+                );
+                reset_operate_time(guard, target);
+                let st = guard.player_skills.entry(session_id).or_default();
+                st.hemorrhage_count = 0;
+                st.hemorrhage = false;
+            } else if guard.player_skills.get(&session_id)
+                .map(|s| s.hemorrhage_count >= 55).unwrap_or(false)
+            {
+                guard.player_skills.entry(session_id).or_default().hemorrhage = true;
+            }
+        }
+    }
+
+    // switch (spell)（`HumanObject.cs:3196-3248`）。
+    match spell {
+        spell::SLAYING => {
+            if let Some(info) = guard.entities.magics.get(&spell::SLAYING).cloned() {
+                if let Some(lv) = level_of(spell::SLAYING) {
+                    damage_final = magic_damage(guard, &info, lv, damage_base);
+                    grant_level(
+                        guard, &snap.account, snap.char_index, snap.object_id,
+                        session_id, spell::SLAYING, direct,
+                    );
+                }
+            }
+        }
+        spell::DOUBLE_SLASH => {
+            if let Some(info) = guard.entities.magics.get(&spell::DOUBLE_SLASH).cloned() {
+                if let Some(lv) = level_of(spell::DOUBLE_SLASH) {
+                    damage_final = magic_damage(guard, &info, lv, damage_base);
+                    push_weapon_final_hit(guard, &snap, spell, lv, target, damage_final);
+                    grant_level(
+                        guard, &snap.account, snap.char_index, snap.object_id,
+                        session_id, spell::DOUBLE_SLASH, direct,
+                    );
+                }
+            }
+        }
+        spell::THRUSTING | spell::HALF_MOON | spell::CROSS_HALF_MOON => {
+            grant_level(
+                guard, &snap.account, snap.char_index, snap.object_id,
+                session_id, spell, direct,
+            );
+        }
+        spell::TWIN_DRAKE_BLADE => {
+            if let Some(info) = guard.entities.magics.get(&spell::TWIN_DRAKE_BLADE).cloned() {
+                if let Some(lv) = level_of(spell::TWIN_DRAKE_BLADE) {
+                    damage_final = magic_damage(guard, &info, lv, damage_base);
+                    guard.player_skills.entry(session_id).or_default().twin_drake_blade = false;
+                    push_weapon_final_hit(guard, &snap, spell, lv, target, damage_final);
+                    grant_level(
+                        guard, &snap.account, snap.char_index, snap.object_id,
+                        session_id, spell::TWIN_DRAKE_BLADE, direct,
+                    );
+                }
+            }
+        }
+        spell::FLAMING_SWORD => {
+            if let Some(info) = guard.entities.magics.get(&spell::FLAMING_SWORD).cloned() {
+                if let Some(lv) = level_of(spell::FLAMING_SWORD) {
+                    damage_final = magic_damage(guard, &info, lv, damage_base);
+                    guard.player_skills.entry(session_id).or_default().flaming_sword = false;
+                    grant_level(
+                        guard, &snap.account, snap.char_index, snap.object_id,
+                        session_id, spell::FLAMING_SWORD, direct,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
+    WeaponHit { power: damage_final, fatal_sword: fatal_sword_hit }
+}
+
+/// 近战命中收尾（C# `HumanObject.CompleteAttack:6843-6885`）：
+/// 命中时广播 `FatalSword` 特效清标记，并训练 `Fencing / SpiritSword`；未命中只清 `FatalSword`。
+pub(crate) fn confirm_weapon_hit(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    target: MagicTargetRef,
+    fatal_sword_hit: bool,
+    hit: bool,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    if fatal_sword_hit {
+        guard.player_skills.entry(session_id).or_default().fatal_sword = false;
+        if hit {
+            let target_oid = match target {
+                MagicTargetRef::Monster(id) => id,
+                MagicTargetRef::Player(sid) => guard.sessions.get(&sid)
+                    .map(|s| s.object_id).unwrap_or(0),
+            };
+            broadcast.push(object_effect(target_oid, spell_effect::FATAL_SWORD));
+            if let Some(snap) = snapshot_caster(guard, session_id) {
+                grant_level(
+                    guard, &snap.account, snap.char_index, snap.object_id,
+                    session_id, spell::FATAL_SWORD, direct,
+                );
+            }
+        }
+    }
+    if !hit {
+        return;
+    }
+    let (account, index, object_id, magics) = match guard.sessions.get(&session_id)
+        .and_then(|s| Some((s.account.clone()?, s.char_index?, s.object_id)))
+    {
+        Some((account, index, object_id)) => {
+            let magics: Vec<u8> = guard.accounts.get(&account)
+                .and_then(|a| a.characters.iter().find(|c| c.index == index))
+                .map(|c| c.magics.iter().map(|m| m.spell).collect())
+                .unwrap_or_default();
+            (account, index, object_id, magics)
+        }
+        None => return,
+    };
+    for sp in magics {
+        if sp == spell::FENCING || sp == spell::SPIRIT_SWORD {
+            grant_level(guard, &account, index, object_id, session_id, sp, direct);
+        }
+    }
+}
+
+/// 剑术范围清扫（C# `HumanObject.Attack:3256-3341`）：
+/// 前方格无目标时 `Thrusting` 打正前 2 格首个目标（`AI==49` 用 Repulsion，否则 Agility）；
+/// `HalfMoon` 从 `PreviousDir(dir)` 起顺时针检查 4 格；`CrossHalfMoon` 检查 8 格；
+/// 两者都跳过正前格，每格只打首个可攻击目标。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weapon_attack_sweep(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    spell: u8,
+    direction: u8,
+    damage_base: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    let Some(snap) = snapshot_caster(guard, session_id) else { return };
+    let magic_of = |guard: &RuntimeState, sp: u8| -> Option<(u8, MagicInfo)> {
+        let lv = guard.accounts.get(&snap.account)
+            .and_then(|a| a.characters.iter().find(|c| c.index == snap.char_index))
+            .and_then(|c| c.magics.iter().find(|m| m.spell == sp))
+            .map(|m| m.level)?;
+        guard.entities.magics.get(&sp).cloned().map(|info| (lv, info))
+    };
+    let (cx, cy) = (snap.x, snap.y);
+    let front = point_move(cx, cy, direction);
+
+    let single = |guard: &mut RuntimeState,
+                  x: i32, y: i32, defence_for: &dyn Fn(&RuntimeState, u32) -> DefenceKind,
+                  magic: &Option<(u8, MagicInfo)>,
+                  direct: &mut Vec<(u64, ServerMessage)>,
+                  broadcast: &mut Vec<ServerMessage>,
+                  logs: &mut Vec<String>| {
+        for target in cell_targets(guard, x, y) {
+            if !is_attack_target(guard, session_id, target) {
+                continue;
+            }
+            if let MagicTargetRef::Player(sid) = target {
+                if sid == session_id { continue; }
+            }
+            let Some((lv, info)) = magic.as_ref() else { break };
+            let damage = magic_damage(guard, info, *lv, damage_base);
+            let defence = match target {
+                MagicTargetRef::Monster(id) => defence_for(guard, id),
+                MagicTargetRef::Player(_) => DefenceKind::Agility,
+            };
+            let _ = direct_hit(
+                guard, &snap, spell, *lv, target, damage, defence, direct, broadcast, logs,
+            );
+            break;
+        }
+    };
+
+    match spell {
+        spell::THRUSTING => {
+            let (tx, ty) = point_move(front.0, front.1, direction);
+            if !cell_valid(guard, tx, ty) {
+                return;
+            }
+            let magic = magic_of(guard, spell);
+            let defence_for = |guard: &RuntimeState, id: u32| -> DefenceKind {
+                let ai = guard.world.monsters.get(&id)
+                    .and_then(|m| guard.entities.monsters.get(&m.info_id))
+                    .map(|i| i.ai)
+                    .unwrap_or(0);
+                if ai == 49 { DefenceKind::None } else { DefenceKind::Agility }
+            };
+            single(guard, tx, ty, &defence_for, &magic, direct, broadcast, logs);
+        }
+        spell::HALF_MOON => {
+            let magic = magic_of(guard, spell);
+            let defence_for = |_: &RuntimeState, _: u32| DefenceKind::Agility;
+            let mut dir = (direction + 7) % 8;
+            for _ in 0..4 {
+                let (tx, ty) = point_move(cx, cy, dir);
+                dir = (dir + 1) % 8;
+                if (tx, ty) == front || !cell_valid(guard, tx, ty) {
+                    continue;
+                }
+                single(guard, tx, ty, &defence_for, &magic, direct, broadcast, logs);
+            }
+        }
+        spell::CROSS_HALF_MOON => {
+            let magic = magic_of(guard, spell);
+            let defence_for = |_: &RuntimeState, _: u32| DefenceKind::Agility;
+            let mut dir = direction;
+            for _ in 0..8 {
+                let (tx, ty) = point_move(cx, cy, dir);
+                dir = (dir + 1) % 8;
+                if (tx, ty) == front || !cell_valid(guard, tx, ty) {
+                    continue;
+                }
+                single(guard, tx, ty, &defence_for, &magic, direct, broadcast, logs);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 执行一次施法（`CanCast` → 学会/射程 → 时间锁定 → 冷却 → 蓝耗 → 分技能分支 → 发包）。
 #[allow(clippy::too_many_arguments)]
 fn attempt_cast(
@@ -2272,6 +3140,68 @@ fn attempt_cast(
                         guard, &snap, &info, level, &stats, Some(t), DamageKind::FlameDisruptor,
                     ) {
                         guard.pending_magic.push(pending);
+                    }
+                }
+            }
+        }
+        spell::VAMPIRISM => {
+            // C# `Vampirism(target, magic)`（`HumanObject.cs:4183-4191`）：目标为攻击目标时
+            // 排入 +500ms 延时动作；目标非法直接返回（`targetID` 不清零）。
+            if let Some(t) = target {
+                if let Some(pending) = build_single_damage(
+                    guard, &snap, &info, level, &stats, Some(t), DamageKind::Vampirism,
+                ) {
+                    guard.pending_magic.push(pending);
+                }
+            }
+        }
+        spell::TURN_UNDEAD => {
+            // C# `TurnUndead(target, magic)`（`HumanObject.cs:4267-4292`）：仅对不死系怪物、
+            // 且 `IsAttackTarget` 成立时判定；宠物主人按条件染棕；两级随机都通过才排入
+            // +500ms 的 `CompleteMagic` 击杀动作。
+            let monster = match target {
+                Some(MagicTargetRef::Monster(mid)) => guard.world.monsters.get(&mid)
+                    .map(|m| (mid, m.level, m.undead, m.is_pet, m.owner_session, m.hp > 0)),
+                _ => None,
+            };
+            if let Some((mid, mlevel, undead, is_pet, owner, alive)) = monster {
+                if alive && undead && is_attack_target(guard, session_id, MagicTargetRef::Monster(mid)) {
+                    if is_pet {
+                        if let Some(master_sid) = owner {
+                            if master_sid != session_id {
+                                let now = guard.time_ms;
+                                let master_state = get_character(guard, master_sid)
+                                    .map(|c| (c.brown_until_ms, c.pk_points));
+                                if let Some((brown, pk)) = master_state {
+                                    // `master.PKPoints < 200 && master.BrownTime == 0 && !AtWar`（行会战未建模）。
+                                    if pk < 200 && now >= brown {
+                                        if let Some(caster) = character_mut_by_session(guard, session_id) {
+                                            caster.brown_until_ms = now + 60_000;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // `Random.Next(2) + Level - 1 <= target.Level` → 失败（怪物转向施法者）。
+                    let first_fail = next_int(guard, 2) + snap.level as i32 - 1 <= mlevel as i32;
+                    if !first_fail {
+                        let dif = snap.level as i32 - mlevel as i32 + 15;
+                        let threshold = ((level as i32 + 1) << 3) + dif;
+                        // `Random.Next(100) >= (magic.Level + 1 << 3) + dif` → 失败。
+                        if next_int(guard, 100) < threshold {
+                            guard.pending_magic.push(PendingMagic {
+                                due_ms: now + 500,
+                                map: snap.map.clone(),
+                                caster_session: session_id,
+                                caster_account: snap.account.clone(),
+                                caster_index: snap.char_index,
+                                caster_object_id: snap.object_id,
+                                spell: req.spell,
+                                level,
+                                kind: PendingMagicKind::TurnUndead { target: mid },
+                            });
+                        }
                     }
                 }
             }
@@ -2587,7 +3517,1015 @@ fn attempt_cast(
                 });
             }
         }
-        spell::ENERGY_REPULSOR | spell::POISONING | spell::SUMMON_SKELETON
+        spell::ELECTRIC_SHOCK => {
+            // C# `HumanObject.cs:3569-3571`：`ActionList.Add(new DelayedAction(DelayedType.Magic,
+            // Envir.Time + 500, magic, target as MonsterObject));`
+            // 目标不是怪物（空或玩家）时 C# 的 `data[1]` 为 null，延时结算直接 return，这里不排入。
+            if let Some(MagicTargetRef::Monster(mid)) = target {
+                guard.pending_magic.push(PendingMagic {
+                    due_ms: now + 500,
+                    map: snap.map.clone(),
+                    caster_session: session_id,
+                    caster_account: snap.account.clone(),
+                    caster_index: snap.char_index,
+                    caster_object_id: snap.object_id,
+                    spell: req.spell,
+                    level,
+                    kind: PendingMagicKind::ElectricShock { target: mid },
+                });
+            }
+        }
+        spell::MIRRORING => {
+            // C# `HumanObject.Mirroring`（`HumanObject.cs:4322-4355`）：`NoPets` 地图只提示；
+            // 已存在存活分身则 +500ms 让它 `Die()`（不训练）；否则 `LevelMagic` 并创建新分身，
+            // +500ms 在 `Front`（施法瞬间朝向前一格）出现，非法格落回施法者当前位置。
+            let no_pets = guard.maps.iter()
+                .find(|m| m.file == snap.map)
+                .map(|m| m.no_pets)
+                .unwrap_or(false);
+            if no_pets {
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "无法在此地图召唤宠物。".to_string(), chat_type: 1,
+                }));
+            } else {
+                let existing = guard.world.monsters.values()
+                    .filter(|m| m.is_pet && m.owner_session == Some(session_id)
+                        && m.hp > 0 && m.name == CLONE_NAME)
+                    .map(|m| m.object_id)
+                    .min();
+                if let Some(pet_id) = existing {
+                    guard.pending_magic.push(PendingMagic {
+                        due_ms: now + 500,
+                        map: snap.map.clone(),
+                        caster_session: session_id,
+                        caster_account: snap.account.clone(),
+                        caster_index: snap.char_index,
+                        caster_object_id: snap.object_id,
+                        spell: req.spell,
+                        level,
+                        kind: PendingMagicKind::MirroringKill { pet_id },
+                    });
+                } else if let Some(clone_info) = guard.entities.monsters.values()
+                    .find(|m| m.name == CLONE_NAME)
+                    .cloned()
+                {
+                    grant_level(
+                        guard, &snap.account, snap.char_index, snap.object_id,
+                        session_id, req.spell, direct,
+                    );
+                    // C# `MonsterObject.GetMonster(info)` 的 `PetLevel` 为 0（未经过宠物等级加成），
+                    // 因此按 0 级构造，仅带 `Master = this`。
+                    let pet = build_pet(&clone_info, session_id, 0, snap.direction % 8);
+                    let (fx, fy) = point_move(snap.x, snap.y, snap.direction % 8);
+                    guard.pending_magic.push(PendingMagic {
+                        due_ms: now + 500,
+                        map: snap.map.clone(),
+                        caster_session: session_id,
+                        caster_account: snap.account.clone(),
+                        caster_index: snap.char_index,
+                        caster_object_id: snap.object_id,
+                        spell: req.spell,
+                        level,
+                        kind: PendingMagicKind::MirroringSpawn {
+                            pet: Box::new(pet), front_x: fx, front_y: fy,
+                        },
+                    });
+                }
+            }
+        }
+        // ================= 战士 1-17 =================
+        spell::PROTECTION_FIELD => {
+            let duration = (45 + 15 * level as i64) * 1000;
+            let add = round_half_even(stats.max_ac as f32 * (0.2 + 0.03 * level as f32));
+            caster_buff(
+                guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                buff_type::PROTECTION_FIELD, duration,
+                vec![(stat::MAX_AC, add), (stat::MIN_AC, add)], Vec::new(), direct, broadcast,
+            );
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.operate_time_ms = 0;
+            }
+            grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+        }
+        spell::RAGE => {
+            let duration = (18 + 6 * level as i64) * 1000;
+            let add = round_half_even(stats.max_dc as f32 * (0.12 + 0.03 * level as f32));
+            caster_buff(
+                guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                buff_type::RAGE, duration,
+                vec![(stat::MAX_DC, add), (stat::MIN_DC, add)], Vec::new(), direct, broadcast,
+            );
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.operate_time_ms = 0;
+            }
+            grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+        }
+        spell::FURY | spell::IMMORTAL_SKIN => {
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::WarriorBuff { spell: req.spell }, now + 500,
+            );
+        }
+        spell::LION_ROAR => {
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::LionRoar { x: snap.x, y: snap.y, battle_cry: false }, now + 500,
+            );
+        }
+        spell::BATTLE_CRY => {
+            // C# `HumanObject.Magic:3667-3669`：`case Spell.LionRoar: case Spell.BattleCry:`
+            // 共用 +500ms `DelayedType.Magic`，结算走 `Map.cs:2313` 的战吼分支。
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::LionRoar { x: snap.x, y: snap.y, battle_cry: true }, now + 500,
+            );
+        }
+        spell::PORTAL => {
+            // C# `HumanObject.Portal`（`HumanObject.cs:5844-5862`）：
+            // 目标格必须 `ValidPoint`；自己已有 2 个传送门时失败；`CanFly` 通过才成功。
+            let (px, py) = (req.x, req.y);
+            let portal_count = guard.spell_objects.iter()
+                .filter(|so| so.spell == spell::PORTAL && so.caster_session == session_id)
+                .count();
+            if cell_valid(guard, px, py) && portal_count < 2 {
+                if can_fly(guard, snap.x, snap.y, px, py) {
+                    let duration = 30 + level as i32 * 30;
+                    let passthrough = level as i32 * 2 - 1;
+                    push_pending(
+                        guard, &snap, req.spell, level,
+                        PendingMagicKind::Portal { x: px, y: py, duration, passthrough },
+                        now + 500,
+                    );
+                    cast = true;
+                }
+            }
+        }
+        spell::FAST_MOVE => {
+            // C# `HumanObject.Magic` 无 `Spell.FastMove` 分支，落入 `default: cast = false; break;`
+            // （`Envir.cs:1048` 该技能定义已被注释），不产生任何效果。
+            cast = false;
+        }
+        spell::ENTRAPMENT => {
+            if let Some(t @ MagicTargetRef::Monster(mid)) = target {
+                if is_attack_target(guard, session_id, t) {
+                    push_pending(
+                        guard, &snap, req.spell, level,
+                        PendingMagicKind::Entrapment { target: mid }, now + 500,
+                    );
+                }
+            }
+        }
+        spell::BLADE_AVALANCHE => {
+            let damage_base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+            let damage_base = if next_int(guard, 100) <= 1 + stats.luck {
+                damage_base.saturating_mul(2)
+            } else {
+                damage_base
+            };
+            let damage = magic_damage(guard, &info, level, damage_base);
+            let dir = snap.direction;
+            let locs = [
+                point_move(snap.x, snap.y, (dir + 7) % 8),
+                point_move(snap.x, snap.y, dir),
+                point_move(snap.x, snap.y, (dir + 1) % 8),
+            ];
+            let mut train = false;
+            for start in locs {
+                for j in 0..3 {
+                    let (hx, hy) = point_step(start.0, start.1, dir, j);
+                    if !cell_valid(guard, hx, hy) {
+                        continue;
+                    }
+                    let value = if j <= 1 { damage } else { (damage as f64 * 0.6) as i32 };
+                    for t in cell_targets(guard, hx, hy) {
+                        if !matches!(t, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                            continue;
+                        }
+                        if !is_attack_target(guard, session_id, t) {
+                            continue;
+                        }
+                        let dealt = direct_hit(
+                            guard, &snap, req.spell, level, t, value, DefenceKind::Mac,
+                            direct, broadcast, logs,
+                        );
+                        if dealt > 0 {
+                            train = true;
+                        }
+                    }
+                }
+            }
+            if train {
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+            }
+        }
+        spell::SLASHING_BURST => {
+            let damage_base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+            let damage = magic_damage(guard, &info, level, damage_base);
+            let dir = snap.direction;
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::SlashingBurst {
+                    x: snap.x, y: snap.y, direction: dir, damage,
+                },
+                now + 500,
+            );
+            let location = point_step(snap.x, snap.y, dir, 2);
+            if cell_valid(guard, location.0, location.1) && !cell_has_blocking(guard, location.0, location.1) {
+                if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                    c.x = location.0;
+                    c.y = location.1;
+                }
+                broadcast.push(ServerMessage::ObjectRemove { object_id: snap.object_id });
+                direct.push((session_id, ServerMessage::UserLocation {
+                    x: location.0, y: location.1, direction: dir,
+                }));
+            }
+        }
+        spell::SHOULDER_DASH => {
+            // C# `ShoulderDash`（`HumanObject.cs:5026-5210`）：含提前 `return`，不再下发 `S.Magic`。
+            if player_blocked_move(guard, session_id) {
+                return;
+            }
+            let dir = snap.direction;
+            let dist = next_int(guard, 2) + level as i32 + 2;
+            let mut dash_target: Option<MagicTargetRef> = None;
+            let mut blocking = false;
+            let mut travelled = 0i32;
+            let (mut cur_x, mut cur_y) = (snap.x, snap.y);
+            for i in 0..dist {
+                if blocking {
+                    break;
+                }
+                let (nx, ny) = point_move(cur_x, cur_y, dir);
+                if !cell_valid(guard, nx, ny) || pk::in_safe_zone(guard, &snap.map, nx, ny) {
+                    break;
+                }
+                if i == 0 {
+                    for t in cell_targets(guard, nx, ny) {
+                        if is_attack_target(guard, session_id, t)
+                            && target_level(guard, t) < snap.level as i32
+                        {
+                            dash_target = Some(t);
+                            break;
+                        }
+                        // 阻挡对象直接截停（C# `ob.Blocking`）
+                        if cell_has_blocking(guard, nx, ny) {
+                            blocking = true;
+                            break;
+                        }
+                    }
+                    if blocking {
+                        break;
+                    }
+                }
+                let mut can_dash = false;
+                if dash_target.is_none() {
+                    if cell_has_blocking(guard, nx, ny) {
+                        blocking = true;
+                    } else {
+                        can_dash = true;
+                    }
+                } else {
+                    let moved = push_target(guard, dash_target.unwrap(), dir, 1, direct, broadcast);
+                    if moved == 0 {
+                        blocking = true;
+                    } else {
+                        can_dash = true;
+                    }
+                }
+                if can_dash {
+                    if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                        c.x = nx;
+                        c.y = ny;
+                    }
+                    direct.push((session_id, ServerMessage::UserDash { x: nx, y: ny, direction: dir }));
+                    broadcast.push(ServerMessage::ObjectDash {
+                        object_id: snap.object_id, x: nx, y: ny, direction: dir,
+                    });
+                    cur_x = nx;
+                    cur_y = ny;
+                    travelled += 1;
+                }
+            }
+            if travelled == 0 {
+                direct.push((session_id, ServerMessage::UserDashFail {
+                    x: snap.x, y: snap.y, direction: dir,
+                }));
+                broadcast.push(ServerMessage::ObjectDashFail {
+                    object_id: snap.object_id, x: snap.x, y: snap.y, direction: dir,
+                });
+                let msg = if pk::in_safe_zone(guard, &snap.map, snap.x, snap.y) {
+                    "安全区内不能推人"
+                } else {
+                    "推人力量不足"
+                };
+                direct.push((session_id, ServerMessage::Chat {
+                    message: msg.to_string(), chat_type: 1,
+                }));
+            } else {
+                if let Some(t) = dash_target {
+                    let damage = magic_damage(guard, &info, level, 0);
+                    direct_hit(
+                        guard, &snap, req.spell, level, t, damage, DefenceKind::None,
+                        direct, broadcast, logs,
+                    );
+                }
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+            }
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.action_time_ms = now + MOVE_DELAY;
+                if let Some(m) = c.magics.iter_mut().find(|m| m.spell == req.spell) {
+                    m.cast_time_ms = now as i64;
+                }
+            }
+            direct.push((session_id, ServerMessage::MagicCast { spell: req.spell }));
+            return;
+        }
+        // ================= 刺客 91-107 =================
+        spell::FIRE_BURST => {
+            let ctx = CastCtx {
+                snap: &snap, info: &info, level, stats: &stats, req: &req, now,
+            };
+            cast_taoist_spell(
+                guard, &ctx, req.spell, target, &mut cast, &mut target_id,
+                direct, broadcast, logs,
+            );
+        }
+        spell::HASTE | spell::LIGHT_BODY => {
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::Haste { spell: req.spell }, now + 500,
+            );
+        }
+        spell::HEAVENLY_SWORD => {
+            let base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+            let damage = magic_damage(guard, &info, level, base);
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::HeavenlySword {
+                    x: snap.x, y: snap.y, direction: snap.direction, damage,
+                },
+                now + 500,
+            );
+        }
+        spell::SWIFT_FEET => {
+            guard.player_skills.entry(session_id).or_default().active_swift_feet = true;
+            let duration = 25_000 + level as i64 * 5_000;
+            caster_buff(
+                guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                buff_type::SWIFT_FEET, duration, Vec::new(), Vec::new(), direct, broadcast,
+            );
+            grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+        }
+        spell::MOON_LIGHT => {
+            let time = get_attack_power(guard, stats.min_ac, stats.max_ac, stats.luck);
+            let duration = (time as i64 + (level as i64 + 1) * 5) * 500;
+            caster_buff(
+                guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                buff_type::MOON_LIGHT, duration, Vec::new(), Vec::new(), direct, broadcast,
+            );
+            grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+        }
+        spell::MOON_MIST => {
+            let has_moon_light = has_buff_player(guard, &snap.account, snap.char_index, buff_type::MOON_LIGHT);
+            if !has_moon_light {
+                let time = get_attack_power(guard, stats.min_ac, stats.max_ac, stats.luck);
+                let duration = (time as i64 + (level as i64 + 1) * 5) * 500;
+                caster_buff(
+                    guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                    buff_type::MOON_LIGHT, duration, Vec::new(), Vec::new(), direct, broadcast,
+                );
+                broadcast.push(object_effect(snap.object_id, spell_effect::MOON_MIST));
+                let base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+                let damage = magic_damage(guard, &info, level, base);
+                push_pending(
+                    guard, &snap, req.spell, level,
+                    PendingMagicKind::MoonMist { x: snap.x, y: snap.y, damage }, now + 500,
+                );
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+            }
+        }
+        spell::DARK_BODY => {
+            let no_pets = guard.maps.iter()
+                .find(|m| m.file == snap.map)
+                .map(|m| m.no_pets)
+                .unwrap_or(false);
+            if no_pets {
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "无法在此地图召唤宠物。".into(), chat_type: 1,
+                }));
+            } else if let Some(t) = target {
+                let _ = t;
+                let existing = guard.world.monsters.values()
+                    .filter(|m| m.is_pet && m.owner_session == Some(session_id)
+                        && m.hp > 0 && m.name == ASSASSIN_CLONE_NAME)
+                    .map(|m| m.object_id)
+                    .min();
+                if let Some(pet_id) = existing {
+                    if let Some((x, y, d)) = guard.world.monsters.get(&pet_id)
+                        .map(|m| (m.x, m.y, m.direction))
+                    {
+                        world::remove_monster(guard, pet_id);
+                        broadcast.push(ServerMessage::ObjectDied {
+                            object_id: pet_id, x, y, direction: d, kind: 0,
+                        });
+                        broadcast.push(ServerMessage::ObjectRemove { object_id: pet_id });
+                    }
+                } else if let Some(clone_info) = guard.entities.monsters.values()
+                    .find(|m| m.name == ASSASSIN_CLONE_NAME)
+                    .cloned()
+                {
+                    let mut pet = build_pet(&clone_info, session_id, 0, snap.direction);
+                    pet.max_pet_level = 0;
+                    spawn_pet_at(
+                        guard, session_id, pet, (snap.x, snap.y), (snap.x, snap.y), broadcast,
+                    );
+                    if !has_buff_player(guard, &snap.account, snap.char_index, buff_type::DARK_BODY) {
+                        grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+                    }
+                    let time = get_attack_power(guard, stats.min_ac, stats.max_ac, stats.luck);
+                    let duration = (time as i64 + (level as i64 + 1) * 5) * 500;
+                    caster_buff(
+                        guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                        buff_type::DARK_BODY, duration, Vec::new(), Vec::new(), direct, broadcast,
+                    );
+                }
+            }
+        }
+        spell::TRAP => {
+            let mut allowed = false;
+            if let Some(MagicTargetRef::Monster(mid)) = target {
+                if is_attack_target(guard, session_id, MagicTargetRef::Monster(mid)) {
+                    let mlevel = guard.world.monsters.get(&mid).map(|m| m.level as i32).unwrap_or(0);
+                    if mlevel < snap.level as i32 + 2 {
+                        allowed = true;
+                    }
+                }
+            }
+            if allowed {
+                if let Some(MagicTargetRef::Monster(mid)) = target {
+                    grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+                    push_pending(
+                        guard, &snap, req.spell, level,
+                        PendingMagicKind::Trap { target: mid, value: 60000 }, now + 500,
+                    );
+                    cast = true;
+                }
+            } else {
+                cast = false;
+            }
+        }
+        spell::POISON_SWORD => {
+            match find_poison(guard, &snap, 1, 0) {
+                None => {
+                    cast = false;
+                }
+                Some((pos, uid, _shape)) => {
+                    let base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+                    let power = magic_damage(guard, &info, level, base);
+                    let mut dir = (snap.direction + 7) % 8;
+                    for _ in 0..5 {
+                        let (hx, hy) = point_move(snap.x, snap.y, dir);
+                        dir = (dir + 1) % 8;
+                        if !cell_valid(guard, hx, hy) {
+                            continue;
+                        }
+                        for t in cell_targets(guard, hx, hy) {
+                            if !matches!(t, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                                continue;
+                            }
+                            if !is_attack_target(guard, session_id, t) {
+                                continue;
+                            }
+                            let pv = power / 10 + level as i32 + 1
+                                + next_int(guard, stats.poison_attack);
+                            let poison = Poison {
+                                owner_session: Some(session_id),
+                                owner_object_id: snap.object_id,
+                                ptype: poison_type::GREEN,
+                                value: pv,
+                                duration: 3 + power as i64 / 10 + level as i64 * 3,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 1000,
+                            };
+                            apply_poison_target(
+                                guard, t, poison, Some(session_id), false, true, broadcast,
+                            );
+                            reset_operate_time(guard, t);
+                            break;
+                        }
+                    }
+                    grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+                    consume_item(guard, &snap, pos, uid, 1, direct);
+                }
+            }
+        }
+        spell::CRESCENT_SLASH => {
+            let damage_base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+            let damage_base = if next_int(guard, 100) <= stats.accuracy {
+                damage_base.saturating_mul(2)
+            } else {
+                damage_base
+            };
+            let damage = magic_damage(guard, &info, level, damage_base);
+            let due = now + stats.attack_speed_ms.max(0) as u64;
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::CrescentSlash { direction: snap.direction, damage },
+                due,
+            );
+        }
+        spell::CAT_TONGUE => {
+            let mut ok = false;
+            if let Some(t) = target {
+                if is_attack_target(guard, session_id, t) {
+                    if let Some((map, tx, ty)) = target_position(guard, t) {
+                        if map == snap.map && can_fly(guard, snap.x, snap.y, tx, ty) {
+                            let base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+                            let damage = magic_damage(guard, &info, level, base);
+                            let dist = max_distance(snap.x, snap.y, tx, ty);
+                            push_pending(
+                                guard, &snap, req.spell, level,
+                                PendingMagicKind::CatTongue { target: t, x: tx, y: ty, damage },
+                                now + dist as u64 * 50 + 500,
+                            );
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                target_id = 0;
+            }
+        }
+        spell::FLASH_DASH => {
+            let dir = snap.direction;
+            let mut travel = 0i32;
+            let mut blocked = false;
+            let jump_distance = if level <= 1 { 0 } else { 1 };
+            let mut location = (snap.x, snap.y);
+            for _ in 0..jump_distance {
+                location = point_move(location.0, location.1, dir);
+                if !cell_valid(guard, location.0, location.1) {
+                    break;
+                }
+                if cell_has_blocking(guard, location.0, location.1) {
+                    blocked = true;
+                }
+                if blocked {
+                    break;
+                }
+                travel += 1;
+            }
+            if travel > 0 {
+                if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                    c.x = location.0;
+                    c.y = location.1;
+                }
+                direct.push((session_id, ServerMessage::UserDashAttack {
+                    x: location.0, y: location.1, direction: dir,
+                }));
+                broadcast.push(ServerMessage::ObjectDashAttack {
+                    object_id: snap.object_id, x: location.0, y: location.1,
+                    direction: dir, distance: travel,
+                });
+            } else {
+                broadcast.push(ServerMessage::ObjectAttack {
+                    object_id: snap.object_id, x: snap.x, y: snap.y,
+                    direction: dir, spell: 0, level: 0, kind: 0,
+                });
+            }
+            let attack_delay = (stats.attack_speed_ms - 120).max(300);
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.action_time_ms = now;
+                c.attack_time_ms = now + attack_delay as u64;
+                c.spell_time_ms = now + 300;
+                if let Some(m) = c.magics.iter_mut().find(|m| m.spell == req.spell) {
+                    m.cast_time_ms = now as i64;
+                }
+            }
+            let hit_cell = point_move(location.0, location.1, dir);
+            let mut success = false;
+            if cell_valid(guard, hit_cell.0, hit_cell.1) {
+                let base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+                let damage = magic_damage(guard, &info, level, base);
+                let hit_targets = cell_targets(guard, hit_cell.0, hit_cell.1);
+                for t in hit_targets {
+                    if !matches!(t, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                        continue;
+                    }
+                    if !is_attack_target(guard, session_id, t) {
+                        continue;
+                    }
+                    direct_hit(
+                        guard, &snap, req.spell, level, t, damage, DefenceKind::Ac,
+                        direct, broadcast, logs,
+                    );
+                    success = true;
+                    // C#：`(Race != Player || PvpCanResistPoison) && Random.Next(PoisonAttackWeight)
+                    //      >= PoisonResist && Random.Next(15) <= Level + 1` → 眩晕（默认配置仅怪物生效）
+                    let is_player = matches!(t, MagicTargetRef::Player(_));
+                    if !is_player {
+                        if next_int(guard, POISON_ATTACK_WEIGHT) >= 0
+                            && next_int(guard, 15) <= level as i32 + 1
+                        {
+                            let poison = Poison {
+                                owner_session: Some(session_id),
+                                owner_object_id: snap.object_id,
+                                ptype: poison_type::STUN,
+                                value: 0,
+                                duration: level as i64 + 1,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 1000,
+                            };
+                            apply_poison_target(
+                                guard, t, poison, Some(session_id), false, true, broadcast,
+                            );
+                            reset_operate_time(guard, t);
+                        }
+                    }
+                }
+            }
+            if success {
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+            }
+            direct.push((session_id, ServerMessage::MagicCast { spell: req.spell }));
+            return;
+        }
+        // ================= 弓手 121-141 =================
+        spell::STRAIGHT_SHOT | spell::DOUBLE_SHOT | spell::VAMPIRE_SHOT
+        | spell::POISON_SHOT | spell::CRIPPLE_SHOT => {
+            let mut ok = false;
+            if let Some(t) = target {
+                if is_attack_target(guard, session_id, t) {
+                    if let Some((map, tx, ty)) = target_position(guard, t) {
+                        let mental = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+                        if map == snap.map && (mental == 1 || can_fly(guard, snap.x, snap.y, tx, ty)) {
+                            let dist = max_distance(snap.x, snap.y, tx, ty);
+                            let base = range_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck, dist);
+                            let damage = magic_damage(guard, &info, level, base);
+                            let damage = apply_archer_state(
+                                guard, &snap.account, snap.char_index, snap.object_id, session_id, damage, direct,
+                            );
+                            let delay = dist as u64 * 50 + 500;
+                            push_pending(
+                                guard, &snap, req.spell, level,
+                                PendingMagicKind::ArrowShot {
+                                    target: t, x: tx, y: ty, damage, kind: 0,
+                                },
+                                now + delay,
+                            );
+                            if req.spell == spell::DOUBLE_SHOT {
+                                push_pending(
+                                    guard, &snap, req.spell, level,
+                                    PendingMagicKind::ArrowShot {
+                                        target: t, x: tx, y: ty, damage, kind: 0,
+                                    },
+                                    now + delay + 50,
+                                );
+                            }
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                target_id = 0;
+            }
+        }
+        spell::NAPALM_SHOT => {
+            let mut ok = false;
+            if let Some(t) = target {
+                if is_attack_target(guard, session_id, t) {
+                    if let Some((map, tx, ty)) = target_position(guard, t) {
+                        let mental = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+                        if map == snap.map && (mental == 1 || can_fly(guard, snap.x, snap.y, tx, ty)) {
+                            let dist = max_distance(snap.x, snap.y, tx, ty);
+                            let base = range_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck, dist);
+                            let damage = magic_damage(guard, &info, level, base);
+                            let damage = apply_archer_state(
+                                guard, &snap.account, snap.char_index, snap.object_id, session_id, damage, direct,
+                            );
+                            push_pending(
+                                guard, &snap, req.spell, level,
+                                PendingMagicKind::ArrowShot {
+                                    target: t, x: tx, y: ty, damage, kind: 1,
+                                },
+                                now + dist as u64 * 50 + 500,
+                            );
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                target_id = 0;
+            }
+        }
+        spell::EXPLOSIVE_TRAP => {
+            let dir = snap.direction;
+            let (fx, fy) = point_move(snap.x, snap.y, dir);
+            let mut trap_ids: Vec<i32> = guard.spell_objects.iter()
+                .filter(|so| so.map == snap.map && so.spell == spell::EXPLOSIVE_TRAP
+                    && so.caster_session == session_id)
+                .map(|so| so.explosive_trap_id)
+                .collect();
+            trap_ids.sort_unstable();
+            trap_ids.dedup();
+            let max = level as i32 + 1;
+            if trap_ids.len() < max as usize {
+                let mut free: Option<i32> = None;
+                for i in 0..max {
+                    if !trap_ids.contains(&i) {
+                        free = Some(i);
+                        break;
+                    }
+                }
+                if let Some(trap_id) = free {
+                    let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck);
+                    let damage = magic_damage(guard, &info, level, base);
+                    push_pending(
+                        guard, &snap, req.spell, level,
+                        PendingMagicKind::ExplosiveTrap {
+                            x: fx, y: fy, direction: dir, damage, trap_id,
+                        },
+                        now + 500,
+                    );
+                }
+            }
+        }
+        spell::DELAYED_EXPLOSION => {
+            let mut ok = false;
+            if let Some(t) = target {
+                if is_attack_target(guard, session_id, t) {
+                    if let Some((map, tx, ty)) = target_position(guard, t) {
+                        if map == snap.map && can_fly(guard, snap.x, snap.y, tx, ty) {
+                            let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck);
+                            let damage = magic_damage(guard, &info, level, base);
+                            let dist = max_distance(snap.x, snap.y, tx, ty);
+                            push_pending(
+                                guard, &snap, req.spell, level,
+                                PendingMagicKind::DelayedExplosion {
+                                    target: t, x: tx, y: ty, damage,
+                                },
+                                now + dist as u64 * 50 + 500,
+                            );
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                target_id = 0;
+            }
+        }
+        spell::CONCENTRATION => {
+            let duration = (45 + 15 * level as i64) * 1000;
+            caster_buff(
+                guard, &snap.account, snap.char_index, session_id, snap.object_id,
+                buff_type::CONCENTRATION, duration, Vec::new(), Vec::new(), direct, broadcast,
+            );
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.operate_time_ms = 0;
+            }
+            direct.push((session_id, ServerMessage::SetConcentration {
+                object_id: snap.object_id, enabled: true, interrupted: false,
+            }));
+            broadcast.push(ServerMessage::SetConcentration {
+                object_id: snap.object_id, enabled: true, interrupted: false,
+            });
+            grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+        }
+        spell::ELEMENTAL_SHOT => {
+            let has_elemental = guard.player_skills.get(&session_id).map(|s| s.has_elemental).unwrap_or(false);
+            if has_elemental {
+                let mut ok = false;
+                if let Some(t) = target {
+                    if is_attack_target(guard, session_id, t) {
+                        if let Some((map, tx, ty)) = target_position(guard, t) {
+                            let mental = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+                            if map == snap.map && (mental == 1 || can_fly(guard, snap.x, snap.y, tx, ty)) {
+                                let orb = player_orbs_power(guard, session_id, false);
+                                let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck) + orb;
+                                let damage = magic_damage(guard, &info, level, base);
+                                let dist = max_distance(snap.x, snap.y, tx, ty);
+                                push_pending(
+                                    guard, &snap, req.spell, level,
+                                    PendingMagicKind::ElementalShot { target: t, x: tx, y: ty, damage },
+                                    now + dist as u64 * 50 + 500,
+                                );
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    target_id = 0;
+                }
+            } else {
+                obtain_element(guard, &snap, true, direct, broadcast);
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+                target_id = 0;
+            }
+        }
+        spell::ELEMENTAL_BARRIER => {
+            let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck);
+            let barrier_power = magic_power_with(guard, &info, level, base);
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::ElementalBarrier { barrier_power }, now + 500,
+            );
+        }
+        spell::BINDING_SHOT => {
+            cast = false;
+            let mut ok = false;
+            if let Some(t @ MagicTargetRef::Monster(mid)) = target {
+                if is_attack_target(guard, session_id, t) {
+                    let (mlevel, shock, pos) = guard.world.monsters.get(&mid)
+                        .map(|m| (m.level as i32, m.shock_time_ms, (m.x, m.y)))
+                        .unwrap_or((i32::MAX, u64::MAX, (snap.x, snap.y)));
+                    let mental = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+                    if mlevel <= snap.level as i32 + 2
+                        && shock < now
+                        && (mental == 1 || can_fly(guard, snap.x, snap.y, pos.0, pos.1))
+                    {
+                        let value = ((level as i64 * 5 + 10) * 1000) as i32;
+                        let dist = max_distance(snap.x, snap.y, pos.0, pos.1);
+                        push_pending(
+                            guard, &snap, req.spell, level,
+                            PendingMagicKind::BindingShot {
+                                target: t, x: pos.0, y: pos.1, value,
+                            },
+                            now + dist as u64 * 50 + 500,
+                        );
+                        ok = true;
+                    }
+                }
+            }
+            if ok {
+                cast = true;
+            } else {
+                target_id = 0;
+            }
+        }
+        spell::SUMMON_VAMPIRE | spell::SUMMON_TOAD | spell::SUMMON_SNAKES => {
+            let no_pets = guard.maps.iter()
+                .find(|m| m.file == snap.map)
+                .map(|m| m.no_pets)
+                .unwrap_or(false);
+            if no_pets {
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "无法在此地图召唤宠物。".into(), chat_type: 1,
+                }));
+            } else {
+                let mut loc = (req.x, req.y);
+                if let Some(t) = target {
+                    if is_attack_target(guard, session_id, t) {
+                        if let Some((map, tx, ty)) = target_position(guard, t) {
+                            if map == snap.map {
+                                loc = (tx, ty);
+                            }
+                        }
+                    }
+                }
+                if can_fly(guard, snap.x, snap.y, loc.0, loc.1) {
+                    let name = match req.spell {
+                        spell::SUMMON_VAMPIRE => VAMPIRE_NAME,
+                        spell::SUMMON_TOAD => TOAD_NAME,
+                        _ => SNAKE_TOTEM_NAME,
+                    };
+                    if let Some(info_m) = guard.entities.monsters.values()
+                        .find(|m| m.name == name)
+                        .cloned()
+                    {
+                        let pet = build_pet(&info_m, session_id, level, snap.direction);
+                        let alive_until = now + match req.spell {
+                            spell::SUMMON_VAMPIRE => level as u64 * 1500 + 15000,
+                            spell::SUMMON_TOAD => level as u64 * 2000 + 25000,
+                            _ => level as u64 * 1500 + 20000,
+                        };
+                        let delay = max_distance(snap.x, snap.y, loc.0, loc.1) as u64 * 50 + 500;
+                        push_pending(
+                            guard, &snap, req.spell, level,
+                            PendingMagicKind::ArcherSummon {
+                                pet: Box::new(pet), front_x: loc.0, front_y: loc.1,
+                                alive_until_ms: alive_until, stonetrap_until_ms: 0,
+                                target,
+                            },
+                            now + delay + 500,
+                        );
+                    }
+                }
+            }
+        }
+        spell::STONETRAP => {
+            cast = false;
+            let no_pets = guard.maps.iter()
+                .find(|m| m.file == snap.map)
+                .map(|m| m.no_pets)
+                .unwrap_or(false);
+            if no_pets {
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "无法在此地图召唤宠物。".into(), chat_type: 1,
+                }));
+            } else {
+                let (lx, ly) = locked_location(guard, &snap, target, &req);
+                if cell_valid(guard, lx, ly) && can_fly(guard, snap.x, snap.y, lx, ly) {
+                    let stone_alive = guard.world.monsters.values().any(|m| {
+                        m.is_pet && m.owner_session == Some(session_id)
+                            && m.hp > 0 && m.name == STONE_NAME
+                    });
+                    if stone_alive {
+                        direct.push((session_id, ServerMessage::Chat {
+                            message: format!("只能存在一个存活的{STONE_NAME}"), chat_type: 1,
+                        }));
+                    } else if let Some(info_m) = guard.entities.monsters.values()
+                        .find(|m| m.name == STONE_NAME)
+                        .cloned()
+                    {
+                        let mut pet = build_pet(&info_m, session_id, 0, snap.direction);
+                        pet.max_pet_level = 1 + level * 2;
+                        let duration = (level as u64 * 5 + 10) * 1000;
+                        let delay = max_distance(snap.x, snap.y, lx, ly) as u64 * 50 + 500;
+                        push_pending(
+                            guard, &snap, req.spell, level,
+                            PendingMagicKind::ArcherSummon {
+                                pet: Box::new(pet), front_x: lx, front_y: ly,
+                                alive_until_ms: 0, stonetrap_until_ms: now + duration,
+                                target: None,
+                            },
+                            now + delay + 500,
+                        );
+                        cast = true;
+                    }
+                }
+            }
+        }
+        spell::ONE_WITH_NATURE => {
+            let base = get_attack_power(guard, stats.min_mc, stats.max_mc, stats.luck);
+            let damage = magic_damage(guard, &info, level, base);
+            push_pending(
+                guard, &snap, req.spell, level,
+                PendingMagicKind::OneWithNature { x: snap.x, y: snap.y, damage },
+                now + 500,
+            );
+        }
+        spell::BACK_STEP => {
+            let dir = snap.direction;
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                c.action_time_ms = now;
+            }
+            if player_blocked_move(guard, session_id) {
+                return;
+            }
+            let jump_dir = (dir + 4) % 8;
+            let jump_distance = if level == 0 { 1 } else { level as i32 };
+            let mut travel = 0i32;
+            let mut location = (snap.x, snap.y);
+            for _ in 0..jump_distance {
+                let next = point_move(location.0, location.1, jump_dir);
+                if !cell_valid(guard, next.0, next.1) {
+                    break;
+                }
+                if cell_has_blocking(guard, next.0, next.1) {
+                    break;
+                }
+                location = next;
+                travel += 1;
+            }
+            if travel > 0 {
+                if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                    c.x = location.0;
+                    c.y = location.1;
+                }
+                direct.push((session_id, ServerMessage::UserBackStep {
+                    x: location.0, y: location.1, direction: dir,
+                }));
+                broadcast.push(ServerMessage::ObjectBackStep {
+                    object_id: snap.object_id, x: location.0, y: location.1,
+                    direction: dir, distance: travel,
+                });
+                grant_level(guard, &snap.account, snap.char_index, snap.object_id, session_id, req.spell, direct);
+            } else {
+                broadcast.push(ServerMessage::ObjectBackStep {
+                    object_id: snap.object_id, x: snap.x, y: snap.y,
+                    direction: dir, distance: 0,
+                });
+                direct.push((session_id, ServerMessage::Chat {
+                    message: "没有足够的跳跃力".into(), chat_type: 1,
+                }));
+            }
+            if let Some(c) = character_mut(guard, &snap.account, snap.char_index) {
+                if let Some(m) = c.magics.iter_mut().find(|m| m.spell == req.spell) {
+                    m.cast_time_ms = now as i64;
+                }
+            }
+            direct.push((session_id, ServerMessage::MagicCast { spell: req.spell }));
+            return;
+        }
+        spell::REPULSION | spell::ENERGY_REPULSOR | spell::POISONING | spell::SUMMON_SKELETON
         | spell::SUMMON_SHINSU | spell::SUMMON_HOLY_DEVA | spell::HIDING | spell::MASS_HIDING
         | spell::SOUL_SHIELD | spell::BLESSED_ARMOUR | spell::PURIFICATION | spell::REVELATION
         | spell::POISON_CLOUD | spell::TRAP_HEXAGON | spell::REINCARNATION | spell::HALLUCINATION
@@ -2671,6 +4609,7 @@ enum DamageKind {
     ThunderBolt,
     FlameDisruptor,
     SoulFireBall,
+    Vampirism,
 }
 
 /// C# `Fireball` / `ThunderBolt` / `FlameDisruptor` / `SoulFireball` 的延时动作构造。
@@ -2740,6 +4679,7 @@ fn build_single_damage(
             DamageKind::ThunderBolt => spell::THUNDERBOLT,
             DamageKind::FlameDisruptor => spell::FLAME_DISRUPTOR,
             DamageKind::SoulFireBall => spell::SOUL_FIREBALL,
+            DamageKind::Vampirism => spell::VAMPIRISM,
         },
         level,
         kind: PendingMagicKind::SingleDamage {
@@ -3041,6 +4981,11 @@ fn complete_magic(
                 if pending.spell == spell::FROST_CRUNCH {
                     apply_frost_control(guard, pending, *target, broadcast);
                 }
+                // C# `HumanObject.cs:6056-6067`：吸血术命中后累加 `VampAmount`
+                // (`value * (magic.Level + 1) * 0.25F`)，首次累加时把 `VampTime` 设为 1 秒后。
+                if pending.spell == spell::VAMPIRISM {
+                    apply_vampirism(guard, pending, applied);
+                }
                 grant_level(
                     guard, &pending.caster_account, pending.caster_index,
                     pending.caster_object_id, pending.caster_session, pending.spell, direct,
@@ -3245,8 +5190,35 @@ fn complete_magic(
         | PendingMagicKind::StormEscape { .. }
         | PendingMagicKind::IceThrust { .. }
         | PendingMagicKind::Blizzard { .. }
-        | PendingMagicKind::MeteorStrike { .. } => {
+        | PendingMagicKind::MeteorStrike { .. }
+        | PendingMagicKind::TurnUndead { .. }
+        | PendingMagicKind::ElectricShock { .. }
+        | PendingMagicKind::MirroringKill { .. }
+        | PendingMagicKind::MirroringSpawn { .. } => {
             complete_wizard_magic(guard, pending, direct, broadcast, logs);
+        }
+        PendingMagicKind::Entrapment { .. }
+        | PendingMagicKind::LionRoar { .. }
+        | PendingMagicKind::SlashingBurst { .. }
+        | PendingMagicKind::WarriorBuff { .. }
+        | PendingMagicKind::Haste { .. }
+        | PendingMagicKind::HeavenlySword { .. }
+        | PendingMagicKind::MoonMist { .. }
+        | PendingMagicKind::Trap { .. }
+        | PendingMagicKind::CatTongue { .. }
+        | PendingMagicKind::CrescentSlash { .. }
+        | PendingMagicKind::ArrowShot { .. }
+        | PendingMagicKind::ElementalShot { .. }
+        | PendingMagicKind::DelayedExplosion { .. }
+        | PendingMagicKind::ElementalBarrier { .. }
+        | PendingMagicKind::BindingShot { .. }
+        | PendingMagicKind::OneWithNature { .. }
+        | PendingMagicKind::ArcherSummon { .. }
+        | PendingMagicKind::ExplosiveTrap { .. }
+        | PendingMagicKind::Portal { .. }
+        | PendingMagicKind::CounterAttack { .. }
+        | PendingMagicKind::WeaponFinalHit { .. } => {
+            complete_warrior_magic(guard, pending, direct, broadcast, logs);
         }
         PendingMagicKind::Poisoning { .. }
         | PendingMagicKind::SummonPet { .. }
@@ -3347,6 +5319,114 @@ fn complete_wizard_magic(
                 60_000, stats, Vec::new(), direct, broadcast,
             );
             grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::TurnUndead { target } => {
+            // C# `HumanObject.CompleteMagic`（`HumanObject.cs:6265-6276`）：
+            // 目标须仍为同图存活的可攻击目标；设置 `LastHitter/EXPOwner` 后 `monster.Die()`，
+            // 最后 `LevelMagic(magic)`。普通怪按 `Die()` 掉落并给 `EXPOwner` 经验；宠物无掉落/经验。
+            if pending.map != guard.current_map {
+                return;
+            }
+            let Some((mx, my, mdir, name, exp, monster_level, rarity, is_pet)) =
+                guard.world.monsters.get(target).map(|m| (
+                    m.x, m.y, m.direction, m.name.clone(), m.exp, m.level, m.rarity, m.is_pet,
+                ))
+            else { return };
+            if !is_attack_target(guard, pending.caster_session, MagicTargetRef::Monster(*target)) {
+                return;
+            }
+            world::remove_monster(guard, *target);
+            broadcast.push(ServerMessage::ObjectDied {
+                object_id: *target, x: mx, y: my, direction: mdir, kind: 0,
+            });
+            broadcast.push(ServerMessage::ObjectRemove { object_id: *target });
+            if !is_pet {
+                let luck = get_character(guard, pending.caster_session)
+                    .map(|c| guard.derived_stats(c).luck)
+                    .unwrap_or(0);
+                crate::items::roll_drops(
+                    guard, &name, mx, my, luck, monster_level, rarity, broadcast,
+                );
+                let outcome = crate::items::grant_exp(
+                    guard, &pending.caster_account, pending.caster_index,
+                    pending.caster_object_id, exp,
+                );
+                for message in outcome.messages {
+                    direct.push((pending.caster_session, message));
+                }
+                broadcast.extend(outcome.broadcast);
+                logs.push(format!("[技能] 圣言术击杀了 {name}"));
+            }
+            grant_level(
+                guard, &pending.caster_account, pending.caster_index,
+                pending.caster_object_id, pending.caster_session, pending.spell, direct,
+            );
+        }
+        PendingMagicKind::ElectricShock { target } => {
+            // C# `CompleteMagic` ElectricShock（`HumanObject.cs:6087-6091`）：目标须仍存活且
+            // `IsAttackTarget` 成立，随后执行 `ElectricShock(monster, magic)`。
+            let target = *target;
+            if pending.map != guard.current_map {
+                return;
+            }
+            let alive = guard.world.monsters.get(&target).map(|m| m.hp > 0).unwrap_or(false);
+            if !alive {
+                return;
+            }
+            if !is_attack_target(guard, pending.caster_session, MagicTargetRef::Monster(target)) {
+                return;
+            }
+            complete_electric_shock(guard, pending, target, direct, broadcast, logs);
+        }
+        PendingMagicKind::MirroringKill { pet_id } => {
+            // C# `Map.CompleteMagic` Mirroring `finish == true`（`Map.cs:1675-1687`）：`monster.Die(); return;`
+            let pet_id = *pet_id;
+            if pending.map != guard.current_map {
+                return;
+            }
+            let Some((x, y, dir)) = guard.world.monsters.get(&pet_id)
+                .filter(|m| m.hp > 0)
+                .map(|m| (m.x, m.y, m.direction))
+            else { return };
+            world::remove_monster(guard, pet_id);
+            broadcast.push(ServerMessage::ObjectDied {
+                object_id: pet_id, x, y, direction: dir, kind: 0,
+            });
+            broadcast.push(ServerMessage::ObjectRemove { object_id: pet_id });
+            logs.push("[技能] 分身术解散已有分身".to_string());
+        }
+        PendingMagicKind::MirroringSpawn { pet, front_x, front_y } => {
+            // C# `Map.CompleteMagic` Mirroring `finish == false`（`Map.cs:1675-1687`）：
+            // `ValidPoint(front)` 时 `monster.Spawn(this, front)`，
+            // 否则 `monster.Spawn(player.CurrentMap, player.CurrentLocation)`。
+            let (fx, fy) = (*front_x, *front_y);
+            if pending.map != guard.current_map {
+                return;
+            }
+            let (sx, sy) = if cell_valid(guard, fx, fy) {
+                (fx, fy)
+            } else {
+                match get_character(guard, pending.caster_session) {
+                    Some(c) => (c.x, c.y),
+                    None => return,
+                }
+            };
+            let mut pet = (**pet).clone();
+            // `Spawn` 内 `RefreshAll()` + `SetHP(Stats[HP])`：满血、属性按 0 级宠物（无加成）已由 build_pet 给出。
+            pet.hp = pet.max_hp;
+            pet.x = sx;
+            pet.y = sy;
+            pet.wake_at = Instant::now() + std::time::Duration::from_millis(1000);
+            pet.enter_seq = guard.alloc_enter_seq();
+            pet.operate_time_ms = 0;
+            let object_id = guard.world.next_object_id;
+            guard.world.next_object_id += 1;
+            pet.object_id = object_id;
+            let packet = world::monster_packet(&pet);
+            guard.world.monsters.insert(object_id, pet);
+            guard.world.occupancy_add(sx, sy);
+            broadcast.push(packet);
+            logs.push(format!("[技能] 分身术在 ({sx},{sy}) 生成分身"));
         }
         PendingMagicKind::StormEscape { x, y } => {
             // C# `HumanObject.cs:6134-6146`：当前地图 `NoTeleport` → 本地化提示并 return；
@@ -3536,6 +5616,138 @@ fn complete_wizard_magic(
         }
         _ => {}
     }
+}
+
+/// C# `HumanObject.ElectricShock(MonsterObject target, UserMagic magic)`（`HumanObject.cs:4060-4154`）：
+/// 诱惑之光(33)。先以 `Random.Next(4 - magic.Level) == 0` 作为本次生效门槛（未通过时仍有一半概率
+/// `LevelMagic`），通过后立刻 `LevelMagic`，再依次判定：目标是自己宠物 / 50% 麻痹 →
+/// `target.Level <= Level + 2` 且 `Info.CanTame` → Boss 驯服上限 → 二次概率（失败可能狂暴）→
+/// 宠物数量上限（`magic.Level + Globals.MaxPets - 3`）→ `Random.Next(rate)` 决定是否驯服成功。
+/// 成功后目标转为施法者宠物（`Master = this`、`MaxPetLevel = 1 + Level * 2`）。
+fn complete_electric_shock(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    target: u32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    let level = pending.level as i32;
+    // `if (CurrentMap.Info.NoPets) { ReceiveChat("无法在此地图召唤宠物。"); return; }`
+    let no_pets = guard.maps.iter()
+        .find(|m| m.file == pending.map)
+        .map(|m| m.no_pets)
+        .unwrap_or(false);
+    if no_pets {
+        direct.push((pending.caster_session, ServerMessage::Chat {
+            message: "无法在此地图召唤宠物。".to_string(), chat_type: 1,
+        }));
+        return;
+    }
+    let Some(caster_level) = get_character(guard, pending.caster_session).map(|c| c.level as i32)
+    else { return };
+    // `if (Envir.Random.Next(4 - magic.Level) > 0) { if (Envir.Random.Next(2) == 0) LevelMagic(magic); return; }`
+    if next_int(guard, 4 - level) > 0 {
+        if next_int(guard, 2) == 0 {
+            grant_level_for_pending(guard, pending, direct);
+        }
+        return;
+    }
+    grant_level_for_pending(guard, pending, direct);
+    let now = guard.time_ms;
+    let shock_ms = now + ((level * 5 + 10) as u64) * 1000;
+    let (t_level, t_max_hp, t_owner, t_spawn_slot, t_info_id, t_name) = {
+        let Some(m) = guard.world.monsters.get(&target) else { return };
+        (m.level, m.max_hp, m.owner_session, m.spawn_slot, m.info_id, m.name.clone())
+    };
+    // `if (target.Master == this) { ShockTime = ...; Target = null; return; }`
+    if t_owner == Some(pending.caster_session) {
+        if let Some(m) = guard.world.monsters.get_mut(&target) {
+            m.shock_time_ms = shock_ms;
+        }
+        return;
+    }
+    // `if (Envir.Random.Next(2) > 0) { ShockTime = ...; Target = null; return; }`
+    if next_int(guard, 2) > 0 {
+        if let Some(m) = guard.world.monsters.get_mut(&target) {
+            m.shock_time_ms = shock_ms;
+        }
+        return;
+    }
+    let info = guard.entities.monsters.get(&t_info_id).cloned();
+    let can_tame = info.as_ref().map(|i| i.can_tame).unwrap_or(true);
+    // `if (target.Level > Level + 2 || !target.Info.CanTame) return;`
+    if t_level as i32 > caster_level + 2 || !can_tame {
+        return;
+    }
+    // `if (target.Info.IsBoss) { int limit = Settings.MaxBossTames; ... }`
+    if info.as_ref().map(|i| i.is_boss).unwrap_or(false) {
+        if MAX_BOSS_TAMES == 0 {
+            return;
+        }
+        let boss_pets = guard.world.monsters.values()
+            .filter(|m| {
+                m.is_pet && m.hp > 0 && m.owner_session == Some(pending.caster_session)
+                    && guard.entities.monsters.get(&m.info_id)
+                        .map(|i| i.is_boss).unwrap_or(false)
+            })
+            .count();
+        if boss_pets >= MAX_BOSS_TAMES {
+            return;
+        }
+    }
+    // `if (Envir.Random.Next(Level + 20 + magic.Level * 5) <= target.Level + 10)`
+    if next_int(guard, caster_level + 20 + level * 5) <= t_level as i32 + 10 {
+        // `if (Envir.Random.Next(5) > 0 && target.Master == null)` → 设 `RageTime`（狂暴）。
+        // Rust 怪物 AI 无跨 tick 目标/狂暴状态，随机数仍按原版顺序消耗。
+        let _rage = next_int(guard, 5) > 0 && t_owner.is_none();
+        return;
+    }
+    // `if (Pets.Count(t => !t.Dead && t.Race != ObjectType.Creature) >= magic.Level + (Globals.MaxPets - 3)) return;`
+    let pet_cap = level + (MAX_PETS - 3);
+    let pet_count = guard.world.monsters.values()
+        .filter(|m| m.is_pet && m.hp > 0 && m.owner_session == Some(pending.caster_session))
+        .count() as i32;
+    if pet_count >= pet_cap {
+        return;
+    }
+    // `int rate = (int)(target.Stats[Stat.HP] / 100); if (rate <= 2) rate = 2; else rate *= 2;`
+    let mut rate = t_max_hp / 100;
+    if rate <= 2 {
+        rate = 2;
+    } else {
+        rate *= 2;
+    }
+    if next_int(guard, rate) != 0 {
+        return;
+    }
+    // 驯服成功：旧主人的目标 `SetHP(Stats[Stat.HP] / 10)`；野生怪解除刷怪点并扣减 `Respawn.Count`。
+    if t_owner.is_some() {
+        let new_hp = (t_max_hp / 10).max(1);
+        if let Some(m) = guard.world.monsters.get_mut(&target) {
+            m.hp = new_hp;
+        }
+    } else if let Some(slot) = t_spawn_slot {
+        if let Some(point) = guard.world.respawns.get_mut(slot) {
+            point.alive = (point.alive - 1).max(0);
+        }
+    }
+    let percent = {
+        let Some(m) = guard.world.monsters.get_mut(&target) else { return };
+        m.is_pet = true;
+        m.owner_session = Some(pending.caster_session);
+        m.spawn_slot = None;
+        m.pet_level = 0;
+        m.max_pet_level = 1 + pending.level * 2;
+        m.shock_time_ms = 0;
+        m.operate_time_ms = 0;
+        (m.hp * 100 / m.max_hp.max(1)).clamp(0, 100) as u8
+    };
+    // `target.BroadcastHealthChange()`；`S.ObjectName`（宠物名带主人后缀）Rust 协议未实现，略。
+    broadcast.push(ServerMessage::ObjectHealth {
+        object_id: target, percent, expire: 5,
+    });
+    logs.push(format!("[技能] 诱惑之光驯服了 {t_name}"));
 }
 
 /// C# `HumanObject.FireWall` + `TryReplaceOldestFireWallCast`（`HumanObject.cs:4200-4259`）：
@@ -4158,6 +6370,1043 @@ fn complete_taoist_magic(
 }
 
 /// 延时技能公共校验：目标存活、在施法地图且为攻击目标。
+/// 战士 / 刺客 / 弓手技能的延时结算（`HumanObject.CompleteMagic` / `Map.CompleteMagic` 对应分支）。
+fn complete_warrior_magic(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) {
+    let now = guard.time_ms;
+    match &pending.kind {
+        PendingMagicKind::WarriorBuff { spell: buff_spell } => {
+            let Some(character) = get_character(guard, pending.caster_session) else { return };
+            let stats = guard.derived_stats(character);
+            let level = pending.level as i32;
+            match *buff_spell {
+                spell::FURY => {
+                    caster_buff(
+                        guard, &pending.caster_account, pending.caster_index,
+                        pending.caster_session, pending.caster_object_id,
+                        buff_type::FURY, 60_000 + level as i64 * 10_000,
+                        vec![(stat::ATTACK_SPEED, 4)], Vec::new(), direct, broadcast,
+                    );
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                spell::IMMORTAL_SKIN => {
+                    let max_dc = -round_half_even(stats.max_dc as f32 * (0.05 + 0.01 * level as f32));
+                    let max_ac = round_half_even(stats.max_ac as f32 * (0.10 + 0.07 * level as f32));
+                    caster_buff(
+                        guard, &pending.caster_account, pending.caster_index,
+                        pending.caster_session, pending.caster_object_id,
+                        buff_type::IMMORTAL_SKIN, 60_000 + level as i64 * 1_000,
+                        vec![(stat::MAX_DC, max_dc), (stat::MAX_AC, max_ac)], Vec::new(),
+                        direct, broadcast,
+                    );
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                _ => {}
+            }
+        }
+        PendingMagicKind::Haste { spell: buff_spell } => {
+            let level = pending.level as i32;
+            match *buff_spell {
+                spell::HASTE => {
+                    caster_buff(
+                        guard, &pending.caster_account, pending.caster_index,
+                        pending.caster_session, pending.caster_object_id,
+                        buff_type::HASTE, 25_000 + level as i64 * 15_000,
+                        vec![(stat::ATTACK_SPEED, level * 2 + 2)], Vec::new(), direct, broadcast,
+                    );
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                spell::LIGHT_BODY => {
+                    let lv = level + 1;
+                    caster_buff(
+                        guard, &pending.caster_account, pending.caster_index,
+                        pending.caster_session, pending.caster_object_id,
+                        buff_type::LIGHT_BODY, lv as i64 * 30_000,
+                        vec![(stat::AGILITY, lv * 2)], Vec::new(), direct, broadcast,
+                    );
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                _ => {}
+            }
+        }
+        PendingMagicKind::Entrapment { target } => {
+            let mid = *target;
+            let Some((cx, cy, cdir, clevel)) = get_character(guard, pending.caster_session)
+                .map(|c| (c.x, c.y, c.direction, c.level as i32))
+            else { return };
+            if !monster_is_attack_target(guard, pending.caster_session, mid) {
+                return;
+            }
+            let Some((mx, my, mlevel)) = guard.world.monsters.get(&mid)
+                .filter(|m| m.hp > 0)
+                .map(|m| (m.x, m.y, m.level as i32))
+            else { return };
+            if max_distance(cx, cy, mx, my) > 7 {
+                return;
+            }
+            if mlevel >= clevel + 5 + next_int(guard, 8) {
+                return;
+            }
+            let pulldir = ((cdir as i32 - 4).rem_euclid(8)) as u8;
+            let dx = (cx - mx).abs();
+            let dy = (cy - my).abs();
+            let pulldist = if pulldir % 2 == 1 {
+                dx.min(dy)
+            } else if pulldir == 0 || pulldir == 4 {
+                dy - 2
+            } else {
+                dx - 2
+            };
+            let levelgap = clevel - mlevel + 9;
+            if next_int(guard, 30) >= (pending.level as i32 + 1) * 3 + levelgap {
+                return;
+            }
+            let pulldist = pulldist.max(0);
+            let duration = round_half_even((pending.level as f32 + 1.0) * 0.8) as i64;
+            if duration > 0 {
+                let poison = Poison {
+                    owner_session: Some(pending.caster_session),
+                    owner_object_id: pending.caster_object_id,
+                    ptype: poison_type::PARALYSIS,
+                    value: 0,
+                    duration,
+                    time: 0,
+                    tick_time: 0,
+                    tick_speed: 1000,
+                };
+                apply_poison_monster(
+                    guard, mid, poison, Some(pending.caster_session), false, true, broadcast,
+                );
+            }
+            broadcast.push(object_effect(mid, spell_effect::ENTRAPMENT));
+            let moved = push_target(
+                guard, MagicTargetRef::Monster(mid), pulldir, pulldist, direct, broadcast,
+            );
+            if moved > 0 {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::LionRoar { x, y, battle_cry } => {
+            if *battle_cry {
+                // C# `Map.cs:2313-2352`：只掷一次 `Random.Next(100)`，按技能等级阈值
+                // （0:90 / 1:70 / 2:50 / 3:30）决定是否生效；`Info.CoolEye == 100` 的怪物免疫。
+                let random_value = next_int(guard, 100);
+                let threshold = match pending.level {
+                    0 => 90,
+                    1 => 70,
+                    2 => 50,
+                    3 => 30,
+                    _ => 100,
+                };
+                let mut train = false;
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let (cx, cy) = (*x + dx, *y + dy);
+                        if !cell_valid(guard, cx, cy) {
+                            continue;
+                        }
+                        for target in cell_targets(guard, cx, cy) {
+                            let MagicTargetRef::Monster(id) = target else { continue };
+                            if random_value > threshold {
+                                continue;
+                            }
+                            let info_id = guard.world.monsters.get(&id).map(|m| m.info_id);
+                            let cool_eye = info_id
+                                .and_then(|iid| guard.entities.monsters.get(&iid))
+                                .map(|info| info.cool_eye)
+                                .unwrap_or(0);
+                            if cool_eye == 100 {
+                                continue;
+                            }
+                            // C# `target.Target = player; target.OperateTime = 0;`
+                            // Rust 怪物 AI 逐帧按最近玩家选目标，这里保留 `OperateTime = 0` 唤醒语义。
+                            reset_operate_time(guard, target);
+                            train = true;
+                        }
+                    }
+                }
+                if train {
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                return;
+            }
+            let caster_level = get_character(guard, pending.caster_session)
+                .map(|c| c.level as i32)
+                .unwrap_or(0);
+            let mut train = false;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let (cx, cy) = (*x + dx, *y + dy);
+                    if !cell_valid(guard, cx, cy) {
+                        continue;
+                    }
+                    for target in cell_targets(guard, cx, cy) {
+                        let MagicTargetRef::Monster(id) = target else { continue };
+                        if !monster_is_attack_target(guard, pending.caster_session, id) {
+                            continue;
+                        }
+                        let lvl = guard.world.monsters.get(&id)
+                            .map(|m| m.level as i32)
+                            .unwrap_or(0);
+                        if caster_level + 3 < lvl {
+                            continue;
+                        }
+                        let poison = Poison {
+                            owner_session: Some(pending.caster_session),
+                            owner_object_id: pending.caster_object_id,
+                            ptype: poison_type::LR_PARALYSIS,
+                            value: 0,
+                            duration: pending.level as i64 + 2,
+                            time: 0,
+                            tick_time: 0,
+                            tick_speed: 1000,
+                        };
+                        apply_poison_monster(
+                            guard, id, poison, Some(pending.caster_session), false, true, broadcast,
+                        );
+                        reset_operate_time(guard, target);
+                        train = true;
+                    }
+                }
+            }
+            if train {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::SlashingBurst { x, y, direction, damage } => {
+            let mut train = false;
+            let (mut lx, mut ly) = (*x, *y);
+            for _ in 0..1 {
+                let (nx, ny) = point_move(lx, ly, *direction);
+                lx = nx;
+                ly = ny;
+                if !cell_valid(guard, lx, ly) {
+                    continue;
+                }
+                for target in cell_targets(guard, lx, ly) {
+                    if !matches!(target, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                        continue;
+                    }
+                    if !is_attack_target(guard, pending.caster_session, target) {
+                        continue;
+                    }
+                    let dealt = hit_target(
+                        guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
+                    );
+                    if dealt > 0 {
+                        train = true;
+                    }
+                    break;
+                }
+            }
+            if train {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::HeavenlySword { x, y, direction, damage } => {
+            let mut train = false;
+            let (mut lx, mut ly) = (*x, *y);
+            for _ in 0..3 {
+                let (nx, ny) = point_move(lx, ly, *direction);
+                lx = nx;
+                ly = ny;
+                if !cell_valid(guard, lx, ly) {
+                    continue;
+                }
+                for target in cell_targets(guard, lx, ly) {
+                    if !matches!(target, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                        continue;
+                    }
+                    if !is_attack_target(guard, pending.caster_session, target) {
+                        continue;
+                    }
+                    let dealt = hit_target(
+                        guard, pending, target, *damage, DefenceKind::Mac, direct, broadcast, logs,
+                    );
+                    if dealt > 0 {
+                        train = true;
+                    }
+                    break;
+                }
+            }
+            if train {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::MoonMist { x, y, damage } => {
+            let mut train = false;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let (cx, cy) = (*x + dx, *y + dy);
+                    if !cell_valid(guard, cx, cy) {
+                        continue;
+                    }
+                    for target in cell_targets(guard, cx, cy) {
+                        if !is_attack_target(guard, pending.caster_session, target) {
+                            continue;
+                        }
+                        let dealt = hit_target(
+                            guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
+                        );
+                        if dealt <= 0 {
+                            if target_is_undead(guard, target) {
+                                let poison = Poison {
+                                    owner_session: Some(pending.caster_session),
+                                    owner_object_id: pending.caster_object_id,
+                                    ptype: poison_type::STUN,
+                                    value: 0,
+                                    duration: pending.level as i64 + 2,
+                                    time: 0,
+                                    tick_time: 0,
+                                    tick_speed: 1000,
+                                };
+                                apply_poison_target(
+                                    guard, target, poison, Some(pending.caster_session),
+                                    false, true, broadcast,
+                                );
+                                reset_operate_time(guard, target);
+                            }
+                            continue;
+                        }
+                        train = true;
+                    }
+                }
+            }
+            if train {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::Trap { target, value } => {
+            let mid = *target;
+            let Some(heal_level) = get_character(guard, pending.caster_session).map(|c| c.level as i32) else {
+                return;
+            };
+            let Some((mx, my, mlevel)) = guard.world.monsters.get(&mid)
+                .filter(|m| m.hp > 0)
+                .map(|m| (m.x, m.y, m.level as i32))
+            else { return };
+            if !monster_is_attack_target(guard, pending.caster_session, mid) {
+                return;
+            }
+            if mlevel >= heal_level + 2 {
+                return;
+            }
+            if !cell_valid(guard, mx, my) {
+                return;
+            }
+            if let Some(m) = guard.world.monsters.get_mut(&mid) {
+                m.shock_time_ms = now + *value as u64;
+            }
+            if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                spawn_spell_object(
+                    guard, &snap, spell::TRAP, mx, my, mx, my, snap.direction,
+                    false, 0, 100, 0, *value as u64, true, mid, 0, broadcast,
+                );
+            }
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::CatTongue { target, x, y, damage } => {
+            let target = *target;
+            if !pending_target_valid(guard, pending, target) {
+                return;
+            }
+            if let Some((map, tx, ty)) = target_position(guard, target) {
+                if map != pending.map || !in_range(tx, ty, *x, *y, 2) {
+                    return;
+                }
+            } else {
+                return;
+            }
+            let dealt = hit_target(
+                guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
+            );
+            if dealt <= 0 {
+                return;
+            }
+            let mut rnd = next_int(guard, 10);
+            let is_player = matches!(target, MagicTargetRef::Player(_));
+            let duration = (pending.level as i64 + 1) * 3;
+            if rnd >= 8 {
+                if is_player && PVP_CAN_FREEZE {
+                    let poison = Poison {
+                        owner_session: Some(pending.caster_session),
+                        owner_object_id: pending.caster_object_id,
+                        ptype: poison_type::FROZEN,
+                        value: 0,
+                        duration,
+                        time: 0,
+                        tick_time: 0,
+                        tick_speed: 1000,
+                    };
+                    apply_poison_target(
+                        guard, target, poison, Some(pending.caster_session), false, true, broadcast,
+                    );
+                    reset_operate_time(guard, target);
+                    grant_level_for_pending(guard, pending, direct);
+                    return;
+                }
+                rnd -= 4;
+            }
+            if rnd <= 4 {
+                let poison = Poison {
+                    owner_session: Some(pending.caster_session),
+                    owner_object_id: pending.caster_object_id,
+                    ptype: poison_type::STUN,
+                    value: 0,
+                    duration,
+                    time: 0,
+                    tick_time: 0,
+                    tick_speed: 1000,
+                };
+                apply_poison_target(
+                    guard, target, poison, Some(pending.caster_session), false, true, broadcast,
+                );
+                reset_operate_time(guard, target);
+            } else if rnd <= 7 {
+                let poison = Poison {
+                    owner_session: Some(pending.caster_session),
+                    owner_object_id: pending.caster_object_id,
+                    ptype: poison_type::SLOW,
+                    value: 0,
+                    duration,
+                    time: 0,
+                    tick_time: 0,
+                    tick_speed: 1000,
+                };
+                apply_poison_target(
+                    guard, target, poison, Some(pending.caster_session), false, true, broadcast,
+                );
+                reset_operate_time(guard, target);
+            }
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::CrescentSlash { direction, damage } => {
+            let Some((cx, cy)) = get_character(guard, pending.caster_session).map(|c| (c.x, c.y)) else {
+                return;
+            };
+            let back = (*direction + 4) % 8;
+            let pre_back = (back + 7) % 8;
+            let next_back = (back + 1) % 8;
+            for dir in 0..8u8 {
+                if dir == back || dir == pre_back || dir == next_back {
+                    continue;
+                }
+                let (hx, hy) = point_move(cx, cy, dir);
+                if !cell_valid(guard, hx, hy) {
+                    continue;
+                }
+                let targets = cell_targets(guard, hx, hy);
+                if targets.is_empty() {
+                    continue;
+                }
+                for target in targets {
+                    if !matches!(target, MagicTargetRef::Monster(_) | MagicTargetRef::Player(_)) {
+                        continue;
+                    }
+                    if !is_attack_target(guard, pending.caster_session, target) {
+                        continue;
+                    }
+                    hit_target(
+                        guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
+                    );
+                }
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::ArrowShot { target, x, y, damage, kind } => {
+            if *kind == 1 {
+                // NapalmShot（C# `Map.CompleteMagic` ThunderStorm 组）：5×5 范围 MAC 伤害。
+                let mut train = false;
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let (cx, cy) = (*x + dx, *y + dy);
+                        if !cell_valid(guard, cx, cy) {
+                            continue;
+                        }
+                        for t in cell_targets(guard, cx, cy) {
+                            if !is_attack_target(guard, pending.caster_session, t) {
+                                continue;
+                            }
+                            hit_target(
+                                guard, pending, t, *damage, DefenceKind::Mac,
+                                direct, broadcast, logs,
+                            );
+                            train = true;
+                        }
+                    }
+                }
+                if train {
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                return;
+            }
+            let target = *target;
+            if !pending_target_valid(guard, pending, target) {
+                return;
+            }
+            let Some((map, tx, ty)) = target_position(guard, target) else { return };
+            if map != pending.map || !in_range(tx, ty, *x, *y, 2) {
+                return;
+            }
+            let value = *damage;
+            let dealt = hit_target(
+                guard, pending, target, value, DefenceKind::Mac, direct, broadcast, logs,
+            );
+            if dealt <= 0 {
+                return;
+            }
+            match pending.spell {
+                spell::STRAIGHT_SHOT | spell::DOUBLE_SHOT => {
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                spell::VAMPIRE_SHOT | spell::POISON_SHOT | spell::CRIPPLE_SHOT => {
+                    let has_vamp = has_buff_player(
+                        guard, &pending.caster_account, pending.caster_index, buff_type::VAMPIRE_SHOT,
+                    );
+                    let has_poison = has_buff_player(
+                        guard, &pending.caster_account, pending.caster_index, buff_type::POISON_SHOT,
+                    );
+                    let buff_time = (5 + 5 * pending.level as i64) * 1000;
+                    match pending.spell {
+                        spell::VAMPIRE_SHOT => {
+                            if !has_vamp && !has_poison && next_int(guard, 20) >= 8 {
+                                caster_buff(
+                                    guard, &pending.caster_account, pending.caster_index,
+                                    pending.caster_session, pending.caster_object_id,
+                                    buff_type::VAMPIRE_SHOT, buff_time, Vec::new(), Vec::new(),
+                                    direct, broadcast,
+                                );
+                            }
+                        }
+                        spell::POISON_SHOT => {
+                            if !has_poison && !has_vamp && next_int(guard, 20) >= 8 {
+                                caster_buff(
+                                    guard, &pending.caster_account, pending.caster_index,
+                                    pending.caster_session, pending.caster_object_id,
+                                    buff_type::POISON_SHOT, buff_time, Vec::new(), Vec::new(),
+                                    direct, broadcast,
+                                );
+                            }
+                        }
+                        spell::CRIPPLE_SHOT => {
+                            if has_vamp || has_poison {
+                                let poison_attack = caster_poison_attack(guard, pending.caster_session);
+                                for dy in -1..=1 {
+                                    for dx in -1..=1 {
+                                        let (cx, cy) = (tx + dx, ty + dy);
+                                        if !cell_valid(guard, cx, cy) {
+                                            continue;
+                                        }
+                                        for t2 in cell_targets(guard, cx, cy) {
+                                            if !is_attack_target(guard, pending.caster_session, t2) {
+                                                continue;
+                                            }
+                                            if !target_on_same_map_alive(guard, pending, t2) {
+                                                continue;
+                                            }
+                                            if has_vamp {
+                                                remove_buff_player(
+                                                    guard, &pending.caster_account,
+                                                    pending.caster_index, buff_type::VAMPIRE_SHOT,
+                                                );
+                                                hit_target(
+                                                    guard, pending, target, value, DefenceKind::Mac,
+                                                    direct, broadcast, logs,
+                                                );
+                                                apply_vampirism(guard, pending, value);
+                                            }
+                                            if has_poison {
+                                                remove_buff_player(
+                                                    guard, &pending.caster_account,
+                                                    pending.caster_index, buff_type::POISON_SHOT,
+                                                );
+                                                let pv = value / 25 + pending.level as i32 + 1
+                                                    + next_int(guard, poison_attack);
+                                                let poison = Poison {
+                                                    owner_session: Some(pending.caster_session),
+                                                    owner_object_id: pending.caster_object_id,
+                                                    ptype: poison_type::GREEN,
+                                                    value: pv,
+                                                    duration: value as i64 * 2
+                                                        + (pending.level as i64 + 1) * 7,
+                                                    time: 0,
+                                                    tick_time: 0,
+                                                    tick_speed: 2000,
+                                                };
+                                                apply_poison_target(
+                                                    guard, t2, poison,
+                                                    Some(pending.caster_session), false, true, broadcast,
+                                                );
+                                                reset_operate_time(guard, t2);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if pending.spell != spell::CRIPPLE_SHOT {
+                        if pending.spell == spell::VAMPIRE_SHOT {
+                            apply_vampirism(guard, pending, value);
+                        }
+                        if pending.spell == spell::POISON_SHOT {
+                            let poison_attack = caster_poison_attack(guard, pending.caster_session);
+                            let pv = value / 25 + pending.level as i32 + 1
+                                + next_int(guard, poison_attack);
+                            let poison = Poison {
+                                owner_session: Some(pending.caster_session),
+                                owner_object_id: pending.caster_object_id,
+                                ptype: poison_type::GREEN,
+                                value: pv,
+                                duration: value as i64 * 2 + (pending.level as i64 + 1) * 7,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 2000,
+                            };
+                            apply_poison_target(
+                                guard, target, poison, Some(pending.caster_session),
+                                false, true, broadcast,
+                            );
+                            reset_operate_time(guard, target);
+                        }
+                    }
+                    grant_level_for_pending(guard, pending, direct);
+                }
+                _ => {
+                    grant_level_for_pending(guard, pending, direct);
+                }
+            }
+        }
+        PendingMagicKind::ElementalShot { target, x, y, damage } => {
+            let target = *target;
+            let valid = pending_target_valid(guard, pending, target)
+                && target_position(guard, target)
+                    .map(|(map, tx, ty)| map == pending.map && in_range(tx, ty, *x, *y, 2))
+                    .unwrap_or(false);
+            if !valid {
+                if let Some(s) = guard.player_skills.get_mut(&pending.caster_session) {
+                    s.elements_level = 0;
+                }
+                if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                    obtain_element(guard, &snap, false, direct, broadcast);
+                }
+                return;
+            }
+            let dealt = hit_target(
+                guard, pending, target, *damage, DefenceKind::Mac, direct, broadcast, logs,
+            );
+            if dealt > 0 {
+                grant_level_for_pending(guard, pending, direct);
+            }
+            // DoKnockback
+            let elements_level = guard.player_skills
+                .get(&pending.caster_session)
+                .map(|s| s.elements_level)
+                .unwrap_or(0);
+            if let (Some((cx, cy, clevel)), Some((tx, ty, tlevel))) = (
+                get_character(guard, pending.caster_session).map(|c| (c.x, c.y, c.level as i32)),
+                target_position(guard, target).map(|(_, tx, ty)| {
+                    (tx, ty, target_level(guard, target))
+                }),
+            ) {
+                if is_attack_target(guard, pending.caster_session, target)
+                    && tlevel < clevel
+                    && next_int(guard, 20)
+                        < 6 + pending.level as i32 * 3 + elements_level + clevel - tlevel
+                {
+                    let distance = 1 + (pending.level as i32 - 1).max(0) + next_int(guard, 2);
+                    let dir = direction_from_point(cx, cy, tx, ty);
+                    push_target(guard, target, dir, distance, direct, broadcast);
+                }
+            }
+            if let Some(s) = guard.player_skills.get_mut(&pending.caster_session) {
+                s.elements_level = 0;
+            }
+            if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                obtain_element(guard, &snap, false, direct, broadcast);
+            }
+        }
+        PendingMagicKind::DelayedExplosion { target, x, y, damage } => {
+            let target = *target;
+            if !pending_target_valid(guard, pending, target) {
+                return;
+            }
+            let Some((map, tx, ty)) = target_position(guard, target) else { return };
+            if map != pending.map || !in_range(tx, ty, *x, *y, 2) {
+                return;
+            }
+            let dealt = hit_target(
+                guard, pending, target, *damage, DefenceKind::Mac, direct, broadcast, logs,
+            );
+            if dealt > 0 {
+                grant_level_for_pending(guard, pending, direct);
+            }
+            let value = *damage;
+            let poison = Poison {
+                owner_session: Some(pending.caster_session),
+                owner_object_id: pending.caster_object_id,
+                ptype: poison_type::DELAYED_EXPLOSION,
+                value,
+                duration: value as i64 * 2 + (pending.level as i64 + 1) * 7,
+                time: 0,
+                tick_time: 0,
+                tick_speed: 2000,
+            };
+            apply_poison_target(
+                guard, target, poison, Some(pending.caster_session), false, true, broadcast,
+            );
+            reset_operate_time(guard, target);
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::ElementalBarrier { barrier_power } => {
+            if has_buff_player(
+                guard, &pending.caster_account, pending.caster_index, buff_type::ELEMENTAL_BARRIER,
+            ) {
+                return;
+            }
+            let has_elemental = guard.player_skills
+                .get(&pending.caster_session)
+                .map(|s| s.has_elemental)
+                .unwrap_or(false);
+            if !has_elemental {
+                if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                    obtain_element(guard, &snap, true, direct, broadcast);
+                }
+                grant_level_for_pending(guard, pending, direct);
+                return;
+            }
+            let orb_power = player_orbs_power(guard, pending.caster_session, true);
+            if let Some(s) = guard.player_skills.get_mut(&pending.caster_session) {
+                s.elements_level = 0;
+            }
+            if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                obtain_element(guard, &snap, false, direct, broadcast);
+            }
+            grant_level_for_pending(guard, pending, direct);
+            let duration = (*barrier_power as i64 + orb_power as i64) * 1000;
+            let dr = (pending.level as i32 + 1) * 10;
+            caster_buff(
+                guard, &pending.caster_account, pending.caster_index,
+                pending.caster_session, pending.caster_object_id,
+                buff_type::ELEMENTAL_BARRIER, duration,
+                vec![(stat::DAMAGE_REDUCTION_PERCENT, dr)], Vec::new(), direct, broadcast,
+            );
+        }
+        PendingMagicKind::BindingShot { target, x, y, value } => {
+            let MagicTargetRef::Monster(mid) = *target else { return };
+            if !pending_target_valid(guard, pending, *target) {
+                return;
+            }
+            let Some((map, tx, ty)) = target_position(guard, *target) else { return };
+            if map != pending.map || !in_range(tx, ty, *x, *y, 2) {
+                return;
+            }
+            let Some((place_x, place_y, shock)) = guard.world.monsters.get(&mid)
+                .filter(|m| m.hp > 0)
+                .map(|m| (m.x, m.y, m.shock_time_ms))
+            else { return };
+            let clevel = get_character(guard, pending.caster_session)
+                .map(|ch| ch.level as i32)
+                .unwrap_or(0);
+            if shock >= now {
+                return;
+            }
+            let mut center_target: Option<u32> = None;
+            for cy in (place_y - 1)..=(place_y + 1) {
+                if cy < 0 {
+                    continue;
+                }
+                for cx in (place_x - 1)..=(place_x + 1) {
+                    if cx < 0 {
+                        continue;
+                    }
+                    for t in cell_targets(guard, cx, cy) {
+                        let MagicTargetRef::Monster(id) = t else { continue };
+                        if cx == place_x && cy == place_y {
+                            center_target = Some(id);
+                        }
+                        if !monster_is_attack_target(guard, pending.caster_session, id) {
+                            continue;
+                        }
+                        let level_ok = guard.world.monsters.get(&id)
+                            .map(|m| m.hp > 0 && (m.level as i32) <= clevel + 2)
+                            .unwrap_or(false);
+                        if !level_ok {
+                            continue;
+                        }
+                        if center_target.is_none() {
+                            center_target = Some(id);
+                        }
+                        if let Some(m) = guard.world.monsters.get_mut(&id) {
+                            m.shock_time_ms = now + *value as u64;
+                        }
+                    }
+                }
+            }
+            let Some(center) = center_target else { return };
+            if let Some(s) = guard.player_skills.get_mut(&pending.caster_session) {
+                s.binding_shot_target = Some(center);
+            }
+            broadcast.push(ServerMessage::SetBindingShot {
+                object_id: center, enabled: true, value: *value as i64,
+            });
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::OneWithNature { x, y, damage } => {
+            let has_vamp = has_buff_player(
+                guard, &pending.caster_account, pending.caster_index, buff_type::VAMPIRE_SHOT,
+            );
+            let has_poison = has_buff_player(
+                guard, &pending.caster_account, pending.caster_index, buff_type::POISON_SHOT,
+            );
+            let value = *damage;
+            let mut train = false;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let (cx, cy) = (*x + dx, *y + dy);
+                    if !cell_valid(guard, cx, cy) {
+                        continue;
+                    }
+                    for t in cell_targets(guard, cx, cy) {
+                        if !is_attack_target(guard, pending.caster_session, t) {
+                            continue;
+                        }
+                        if !target_on_same_map_alive(guard, pending, t) {
+                            continue;
+                        }
+                        let dealt = hit_target(
+                            guard, pending, t, value, DefenceKind::Mac, direct, broadcast, logs,
+                        );
+                        if dealt <= 0 {
+                            continue;
+                        }
+                        if has_vamp {
+                            apply_vampirism(guard, pending, value);
+                        }
+                        if has_poison {
+                            let poison_attack = caster_poison_attack(guard, pending.caster_session);
+                            let pv = value / 15 + pending.level as i32 + 1
+                                + next_int(guard, poison_attack);
+                            let poison = Poison {
+                                owner_session: Some(pending.caster_session),
+                                owner_object_id: pending.caster_object_id,
+                                ptype: poison_type::GREEN,
+                                value: pv,
+                                duration: value as i64 * 2 + (pending.level as i64 + 1) * 7,
+                                time: 0,
+                                tick_time: 0,
+                                tick_speed: 2000,
+                            };
+                            apply_poison_target(
+                                guard, t, poison, Some(pending.caster_session),
+                                false, true, broadcast,
+                            );
+                            reset_operate_time(guard, t);
+                        }
+                        train = true;
+                    }
+                }
+            }
+            if has_vamp {
+                caster_buff(
+                    guard, &pending.caster_account, pending.caster_index,
+                    pending.caster_session, pending.caster_object_id,
+                    buff_type::VAMPIRE_SHOT, 1000, Vec::new(), Vec::new(), direct, broadcast,
+                );
+            }
+            if has_poison {
+                caster_buff(
+                    guard, &pending.caster_account, pending.caster_index,
+                    pending.caster_session, pending.caster_object_id,
+                    buff_type::POISON_SHOT, 1000, Vec::new(), Vec::new(), direct, broadcast,
+                );
+            }
+            if train {
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::ArcherSummon {
+            pet, front_x, front_y, stonetrap_until_ms, target, ..
+        } => {
+            let Some((cx, cy)) = get_character(guard, pending.caster_session)
+                .filter(|c| !c.dead)
+                .map(|c| (c.x, c.y))
+            else { return };
+            let pet_count = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(pending.caster_session))
+                .count();
+            let is_stone = *stonetrap_until_ms != 0 || pending.spell == spell::STONETRAP;
+            if is_stone {
+                if pet_count >= pending.level as usize + 1 {
+                    return;
+                }
+            } else {
+                let name = pet.name.clone();
+                let exists = guard.world.monsters.values().any(|m| {
+                    m.is_pet && m.owner_session == Some(pending.caster_session)
+                        && m.hp > 0 && m.name == name
+                });
+                if exists {
+                    // C#：同名召唤兽在场 → 改为 +500ms `DelayedType.Recall` 并设置 `Target`；
+                    // Rust 怪物无持久目标字段，此处直接返回。
+                    let _ = target;
+                    return;
+                }
+                if pet_count >= 2 {
+                    return;
+                }
+            }
+            let (sx, sy) = if cell_valid(guard, *front_x, *front_y) {
+                (*front_x, *front_y)
+            } else {
+                (cx, cy)
+            };
+            let mut p = (**pet).clone();
+            p.x = sx;
+            p.y = sy;
+            p.wake_at = Instant::now() + std::time::Duration::from_millis(1000);
+            p.enter_seq = guard.alloc_enter_seq();
+            let oid = guard.world.next_object_id;
+            guard.world.next_object_id += 1;
+            p.object_id = oid;
+            broadcast.push(world::monster_packet(&p));
+            guard.world.monsters.insert(oid, p);
+            guard.world.occupancy_add(sx, sy);
+            grant_level_for_pending(guard, pending, direct);
+        }
+        PendingMagicKind::ExplosiveTrap { x, y, direction, damage, trap_id } => {
+            if !cell_valid(guard, *x, *y) {
+                return;
+            }
+            let front_blocked = guard.spell_objects.iter().any(|so| {
+                so.map == pending.map && so.x == *x && so.y == *y
+                    && (so.spell == spell::FIRE_WALL || so.spell == spell::EXPLOSIVE_TRAP)
+            });
+            if front_blocked {
+                return;
+            }
+            grant_level_for_pending(guard, pending, direct);
+            let traps = [
+                (*x, *y),
+                point_move(*x, *y, (*direction + 6) % 8),
+                point_move(*x, *y, (*direction + 2) % 8),
+            ];
+            for (i, (tx, ty)) in traps.iter().enumerate() {
+                if i > 0 {
+                    let occupied = guard.spell_objects.iter().any(|so| {
+                        so.map == pending.map && so.x == *tx && so.y == *ty
+                            && (so.spell == spell::FIRE_WALL || so.spell == spell::EXPLOSIVE_TRAP)
+                    });
+                    if occupied {
+                        continue;
+                    }
+                }
+                let duration_ms = ((10 + *damage / 2).max(0) as u64) * 1000;
+                if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                    let oid = spawn_spell_object(
+                        guard, &snap, spell::EXPLOSIVE_TRAP, *tx, *ty, *tx, *ty,
+                        snap.direction, false, *damage, 500, 0, duration_ms, true, 0, 0, broadcast,
+                    );
+                    if let Some(so) = guard.spell_objects.iter_mut().find(|so| so.object_id == oid) {
+                        so.explosive_trap_id = *trap_id;
+                        so.explosive_trap_count = i as u8;
+                    }
+                }
+            }
+        }
+        PendingMagicKind::WeaponFinalHit { target, x, y, damage } => {
+            // C# `HumanObject.CompleteAttack:6841-6873`：DoubleSlash / TwinDrakeBlade 的第二击
+            // （`DefenceType.Agility`，`TwinDrakeBlade` 命中后追加麻痹判定）。
+            let target = *target;
+            if !pending_target_valid(guard, pending, target) {
+                return;
+            }
+            let fatal = guard.player_skills.get(&pending.caster_session)
+                .map(|s| s.fatal_sword).unwrap_or(false);
+            let dealt = apply_magic_damage_target_with(
+                guard, pending, target, *x, *y, *damage, DefenceKind::Agility,
+                direct, broadcast, logs,
+            );
+            if fatal {
+                guard.player_skills.entry(pending.caster_session).or_default().fatal_sword = false;
+            }
+            if dealt <= 0 {
+                return;
+            }
+            if pending.spell == spell::TWIN_DRAKE_BLADE {
+                let caster_level = get_character(guard, pending.caster_session)
+                    .map(|c| c.level as i32).unwrap_or(0);
+                let (is_player, target_level, poison_resist) = match target {
+                    MagicTargetRef::Monster(id) => (
+                        false,
+                        guard.world.monsters.get(&id).map(|m| m.level as i32).unwrap_or(0),
+                        0,
+                    ),
+                    MagicTargetRef::Player(sid) => {
+                        let (lv, resist) = get_character(guard, sid)
+                            .map(|c| (c.level as i32, guard.derived_stats(c).poison_resist))
+                            .unwrap_or((0, 0));
+                        (true, lv, resist)
+                    }
+                };
+                if !is_player
+                    && next_int(guard, POISON_ATTACK_WEIGHT) >= poison_resist
+                    && target_level < caster_level + 10
+                    && next_int(guard, 20) <= pending.level as i32 + 1
+                {
+                    let poison = Poison {
+                        owner_session: Some(pending.caster_session),
+                        owner_object_id: pending.caster_object_id,
+                        ptype: poison_type::STUN,
+                        value: 0,
+                        duration: 2 + pending.level as i64,
+                        time: 0,
+                        tick_time: 0,
+                        tick_speed: 1000,
+                    };
+                    apply_poison_target(
+                        guard, target, poison, Some(pending.caster_session), false, true, broadcast,
+                    );
+                    let target_oid = match target {
+                        MagicTargetRef::Monster(id) => id,
+                        MagicTargetRef::Player(sid) => guard.sessions.get(&sid)
+                            .map(|s| s.object_id).unwrap_or(0),
+                    };
+                    broadcast.push(object_effect(target_oid, spell_effect::TWIN_DRAKE_BLADE));
+                }
+            }
+        }
+        PendingMagicKind::Portal { x, y, duration, passthrough } => {
+            // C# `Map.cs:2244-2266`：`Value = passthroughCount`、`ExpireTime = now + duration*1000`、
+            // `TickSpeed = 2000`，添加到地图并 `Spawned()`，成功则 `train = true`。
+            if let Some(snap) = snapshot_caster(guard, pending.caster_session) {
+                let duration_ms = (*duration).max(0) as u64 * 1000;
+                spawn_spell_object(
+                    guard, &snap, spell::PORTAL, *x, *y, *x, *y, snap.direction,
+                    false, *passthrough, 2000, 0, duration_ms, true, 0, 0, broadcast,
+                );
+                grant_level_for_pending(guard, pending, direct);
+            }
+        }
+        PendingMagicKind::CounterAttack { target, x, y, damage } => {
+            // C# `CounterAttackCast:5283-5286`：`DelayedType.Damage` 到 `AttackTime` 对攻击者
+            // 结算 `Attacked(this, damageFinal, DefenceType.AC, true)`。
+            let target = *target;
+            let _ = (x, y);
+            hit_target(
+                guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
+            );
+        }
+        _ => {}
+    }
+}
+
 fn pending_target_valid(guard: &RuntimeState, pending: &PendingMagic, target: MagicTargetRef) -> bool {
     match target {
         MagicTargetRef::Monster(id) => {
@@ -4215,6 +7464,21 @@ fn target_level(guard: &RuntimeState, target: MagicTargetRef) -> i32 {
     match target {
         MagicTargetRef::Player(sid) => get_character(guard, sid).map(|c| c.level as i32).unwrap_or(0),
         MagicTargetRef::Monster(id) => guard.world.monsters.get(&id).map(|m| m.level as i32).unwrap_or(0),
+    }
+}
+
+/// 吸血术(45) 命中后的吸血池累加（C# `HumanObject.cs:6061-6066`）：
+/// `value = target.Attacked(this, damage, MAC, false)`，命中值 > 0 时
+/// 首次累加把 `VampTime` 设为 `now + 1000`，随后按 `(ushort)(value * (magic.Level + 1) * 0.25F)`
+/// 累加到 `VampAmount`（`MapObject.VampAmount`，由回复结算每 500ms 扣减 10 转为生命）。
+fn apply_vampirism(guard: &mut RuntimeState, pending: &PendingMagic, value: i32) {
+    let add = ((value as f32) * (pending.level as f32 + 1.0) * 0.25) as u16;
+    let now = guard.time_ms;
+    if let Some(caster) = character_mut_by_session(guard, pending.caster_session) {
+        if caster.vamp_amount == 0 {
+            caster.vamp_time_ms = now + 1000;
+        }
+        caster.vamp_amount = caster.vamp_amount.wrapping_add(add);
     }
 }
 
@@ -4540,6 +7804,14 @@ fn push_target(
     let mut moved = 0;
     match target {
         MagicTargetRef::Monster(id) => {
+            // C# `MonsterObject.Pushed`（`MonsterObject.cs:1036-1038`）：`if (!Info.CanPush) return 0;`
+            let can_push = guard.world.monsters.get(&id)
+                .and_then(|m| guard.entities.monsters.get(&m.info_id))
+                .map(|i| i.can_push)
+                .unwrap_or(true);
+            if !can_push {
+                return 0;
+            }
             for _ in 0..distance.max(0) {
                 let Some(m) = guard.world.monsters.get(&id) else { break };
                 let (x, y) = (m.x, m.y);
@@ -4607,8 +7879,8 @@ fn cast_taoist_spell(
         .map(|c| c.name.clone())
         .unwrap_or_default();
     match spell {
-        spell::ENERGY_REPULSOR => {
-            // C# `Repulsion`（`HumanObject.cs:4041-4099`）
+        spell::REPULSION | spell::ENERGY_REPULSOR => {
+            // C# `Repulsion`（`HumanObject.cs:4041-4099`）：法师抗拒火环(32)与道士能量抗拒(72)共用。
             let mut result = false;
             for d in 0..=1i32 {
                 let mut y = snap.y - d;
@@ -5075,14 +8347,509 @@ fn apply_magic_damage_target(
     broadcast: &mut Vec<ServerMessage>,
     logs: &mut Vec<String>,
 ) -> i32 {
+    apply_magic_damage_target_with(
+        guard, pending, target, target_x, target_y, damage, DefenceKind::Mac,
+        direct, broadcast, logs,
+    )
+}
+
+/// 指定 `DefenceType` 的 `Attacked` 分派（战士/刺客/弓手技能使用 AC/MAC/ACAgility/Agility/None）。
+#[allow(clippy::too_many_arguments)]
+fn apply_magic_damage_target_with(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    target: MagicTargetRef,
+    target_x: i32,
+    target_y: i32,
+    damage: i32,
+    defence: DefenceKind,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) -> i32 {
     match target {
-        MagicTargetRef::Monster(id) => apply_magic_damage_monster(
-            guard, pending, id, target_x, target_y, damage, direct, broadcast, logs,
+        MagicTargetRef::Monster(id) => apply_magic_damage_monster_with(
+            guard, pending, id, target_x, target_y, damage, defence, direct, broadcast, logs,
         ),
-        MagicTargetRef::Player(sid) => apply_magic_damage_player(
-            guard, pending, sid, target_x, target_y, damage, direct, broadcast, logs,
+        MagicTargetRef::Player(sid) => apply_magic_damage_player_with(
+            guard, pending, sid, target_x, target_y, damage, defence, direct, broadcast, logs,
         ),
     }
+}
+
+/// 近战/范围技能命中：以目标当前位置作为 `targetLocation` 直接调用 `Attacked`
+/// （C# 这些分支直接从命中格取目标对象，不再做 `InRange(targetLocation, 2)` 校验）。
+#[allow(clippy::too_many_arguments)]
+fn hit_target(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    target: MagicTargetRef,
+    damage: i32,
+    defence: DefenceKind,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) -> i32 {
+    let Some((_, tx, ty)) = target_position(guard, target) else { return 0 };
+    apply_magic_damage_target_with(
+        guard, pending, target, tx, ty, damage, defence, direct, broadcast, logs,
+    )
+}
+
+/// 当前角色是否持有某个未标记移除的 Buff（C# `HasBuff(BuffType, out _)`）。
+fn has_buff_player(guard: &RuntimeState, account: &str, char_index: i32, buff_type: u8) -> bool {
+    guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
+        .map(|c| c.buffs.iter().any(|b| b.buff_type == buff_type && !b.flag_for_removal))
+        .unwrap_or(false)
+}
+
+/// 给自己加 Buff 的简写（自动取角色名作为 `CasterName`）。
+#[allow(clippy::too_many_arguments)]
+fn caster_buff(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+    caster_session: u64,
+    caster_object_id: u32,
+    buff_type: u8,
+    duration_ms: i64,
+    stats: Vec<(u8, i32)>,
+    values: Vec<i32>,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) -> bool {
+    let name = get_character(guard, caster_session)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    add_buff_player(
+        guard, account, char_index, &name, caster_object_id, buff_type,
+        duration_ms, stats, values, direct, broadcast,
+    ).is_some()
+}
+
+/// 元素球属性（C# `HumanObject.GetElementalOrbPower(defensive)`）。
+fn player_orbs_power(guard: &RuntimeState, session_id: u64, defensive: bool) -> i32 {
+    let Some(skill) = guard.player_skills.get(&session_id) else { return 0 };
+    if !skill.has_elemental {
+        return 0;
+    }
+    let mut count = 0usize;
+    for i in (0..ORBS_EXP.len()).rev() {
+        if skill.elements_level >= ORBS_EXP[i] {
+            count = i + 1;
+            break;
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    if defensive { ORBS_DEF[count - 1] } else { ORBS_DMG[count - 1] }
+}
+
+/// C# `HumanObject.ObtainElement(bool cast)`（`HumanObject.cs:3904-3960`）：
+/// 收集/消耗元素球并下发 `S.SetElemental`（本人 `Enqueue` + 同图广播）。
+fn obtain_element(
+    guard: &mut RuntimeState,
+    snap: &CasterSnapshot,
+    cast: bool,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let Some(meditate_level) = snap_magic(guard, snap, spell::MEDITATION).map(|m| m.level) else {
+        direct.push((snap.session_id, ServerMessage::Chat {
+            message: "技能需要冥想术".to_string(), chat_type: 1,
+        }));
+        return;
+    };
+    let max_orbs = ORBS_EXP[ORBS_EXP.len() - 1] as u32;
+    let mut has_elemental;
+    let mut elements_level;
+    let mut orb_type: u32;
+    if cast {
+        elements_level = ORBS_EXP[0];
+        orb_type = 1;
+        if GATHER_ORBS_PER_LEVEL && meditate_level == 3 {
+            let own = ServerMessage::SetElemental {
+                object_id: snap.object_id,
+                enabled: true, casted: false,
+                value: ORBS_EXP[0] as u32, element_type: 1, exp_last: max_orbs,
+            };
+            direct.push((snap.session_id, own));
+            broadcast.push(ServerMessage::SetElemental {
+                object_id: snap.object_id,
+                enabled: true, casted: true,
+                value: ORBS_EXP[0] as u32, element_type: 1, exp_last: max_orbs,
+            });
+            elements_level = ORBS_EXP[1];
+            orb_type = 2;
+        }
+        has_elemental = true;
+    } else {
+        has_elemental = false;
+        let current = guard.player_skills.get(&snap.session_id).map(|s| s.elements_level).unwrap_or(0);
+        elements_level = current + 1;
+        if GATHER_ORBS_PER_LEVEL && elements_level > ORBS_EXP[meditate_level as usize] {
+            let skill = guard.player_skills.entry(snap.session_id).or_default();
+            skill.has_elemental = true;
+            skill.elements_level = ORBS_EXP[meditate_level as usize];
+            return;
+        }
+        if elements_level >= ORBS_EXP[0] {
+            has_elemental = true;
+            orb_type = 0;
+            for (i, exp) in ORBS_EXP.iter().enumerate() {
+                if *exp == elements_level {
+                    orb_type = i as u32 + 1;
+                    break;
+                }
+            }
+        } else {
+            orb_type = 0;
+            for (i, exp) in ORBS_EXP.iter().enumerate() {
+                if *exp == elements_level {
+                    orb_type = i as u32 + 1;
+                    break;
+                }
+            }
+        }
+    }
+    let skill = guard.player_skills.entry(snap.session_id).or_default();
+    skill.has_elemental = has_elemental;
+    skill.elements_level = elements_level;
+    direct.push((snap.session_id, ServerMessage::SetElemental {
+        object_id: snap.object_id,
+        enabled: has_elemental, casted: false,
+        value: elements_level as u32, element_type: orb_type, exp_last: max_orbs,
+    }));
+    broadcast.push(ServerMessage::SetElemental {
+        object_id: snap.object_id,
+        enabled: has_elemental, casted: cast,
+        value: elements_level as u32, element_type: orb_type, exp_last: max_orbs,
+    });
+}
+
+/// C# `HumanObject.GatherElement()`（`HumanObject.cs:3875-3902`）：弓手近战命中时，
+/// 按冥想术等级与集中的 `ConcentrateChance` 概率收集元素球（`Random.Next(10) >= 8 - 等级 - 加持`）。
+pub(crate) fn gather_element(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let Some(snap) = snapshot_caster(guard, session_id) else { return };
+    let Some(meditation) = snap_magic(guard, &snap, spell::MEDITATION) else { return };
+    let meditation_lvl = meditation.level as i32;
+    // C# `HasBuff(Concentration) && !concentration.Get<bool>("Interrupted")`。
+    let mut concentrate_chance = 0;
+    if has_buff_player(guard, &snap.account, snap.char_index, buff_type::CONCENTRATION) {
+        if let Some(conc) = snap_magic(guard, &snap, spell::CONCENTRATION) {
+            concentrate_chance = conc.level as i32 + 1;
+        }
+    }
+    if meditation_lvl >= 0 {
+        let rnd = next_int(guard, 10);
+        if rnd >= 8 - meditation_lvl - concentrate_chance {
+            obtain_element(guard, &snap, false, direct, broadcast);
+            grant_level(
+                guard, &snap.account, snap.char_index, snap.object_id,
+                session_id, spell::MEDITATION, direct,
+            );
+        }
+    }
+}
+
+/// C# `HumanObject.CounterAttackCast(UserMagic magic, MapObject target)`（`HumanObject.cs:5266-5291`）：
+/// 战士开启反击后被近战/技能命中时，倒转朝向并概率触发一次延时到 `AttackTime` 的 AC 反击。
+pub(crate) fn counter_attack_cast(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    target: MagicTargetRef,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) {
+    let _ = &broadcast;
+    let now = guard.time_ms;
+    {
+        let Some(skill) = guard.player_skills.get(&session_id) else { return };
+        if !skill.counter_attack || now >= skill.counter_attack_until_ms {
+            return;
+        }
+    }
+    let Some(snap) = snapshot_caster(guard, session_id) else { return };
+    let Some(magic) = snap_magic(guard, &snap, spell::COUNTER_ATTACK) else { return };
+    let Some(info) = guard.entities.magics.get(&spell::COUNTER_ATTACK).cloned() else { return };
+    let stats = {
+        let Some(character) = get_character(guard, session_id) else { return };
+        guard.derived_stats(character)
+    };
+    let mut damage_base = get_attack_power(guard, stats.min_dc, stats.max_dc, stats.luck);
+    if next_int(guard, 100) <= stats.accuracy {
+        damage_base = damage_base.saturating_mul(2);
+    }
+    let damage_final = magic_damage(guard, &info, magic.level, damage_base);
+    let (tx, ty, target_oid, target_dir) = match target {
+        MagicTargetRef::Monster(id) => match guard.world.monsters.get(&id) {
+            Some(m) => (m.x, m.y, id, m.direction),
+            None => return,
+        },
+        MagicTargetRef::Player(sid) => {
+            let Some(character) = get_character(guard, sid) else { return };
+            let oid = guard.sessions.get(&sid).map(|s| s.object_id).unwrap_or(0);
+            (character.x, character.y, oid, character.direction)
+        }
+    };
+    // `MirDirection dir = Functions.ReverseDirection(target.Direction); Direction = dir;`
+    let dir = (target_dir + 4) % 8;
+    if let Some(character) = character_mut(guard, &snap.account, snap.char_index) {
+        character.direction = dir;
+    }
+    if !in_range(snap.x, snap.y, tx, ty, 1) {
+        return;
+    }
+    if next_int(guard, 10) > magic.level as i32 + 6 {
+        return;
+    }
+    let object_magic = ServerMessage::ObjectMagic {
+        object_id: snap.object_id,
+        x: snap.x,
+        y: snap.y,
+        direction: dir,
+        spell: spell::COUNTER_ATTACK,
+        target_id: target_oid,
+        target_x: tx,
+        target_y: ty,
+        cast: true,
+        level: magic.level,
+        self_broadcast: true,
+        secondary_target_ids: Vec::new(),
+    };
+    direct.push((session_id, object_magic.clone()));
+    for sid in nearby_other_sessions(guard, session_id, &snap.map, snap.x, snap.y) {
+        direct.push((sid, object_magic.clone()));
+    }
+    // `DelayedAction(Damage, AttackTime, target, damageFinal, DefenceType.AC, true)`。
+    let attack_time = get_character(guard, session_id).map(|c| c.attack_time_ms).unwrap_or(0);
+    guard.pending_magic.push(PendingMagic {
+        due_ms: attack_time.max(now),
+        map: snap.map.clone(),
+        caster_session: session_id,
+        caster_account: snap.account.clone(),
+        caster_index: snap.char_index,
+        caster_object_id: snap.object_id,
+        spell: spell::COUNTER_ATTACK,
+        level: magic.level,
+        kind: PendingMagicKind::CounterAttack {
+            target, x: tx, y: ty, damage: damage_final,
+        },
+    });
+    grant_level(
+        guard, &snap.account, snap.char_index, snap.object_id,
+        session_id, spell::COUNTER_ATTACK, direct,
+    );
+    if let Some(skill) = guard.player_skills.get_mut(&session_id) {
+        skill.counter_attack = false;
+    }
+}
+
+/// C# `HumanObject.RangeAttack`（`HumanObject.cs:2852-2860`）：专注（Focus）判定。
+/// 学会 Focus 且 `Random.Next(5) <= Level` 时本击触发专注（命中率翻倍、广播 `Spell=Focus`、
+/// 并 `LevelMagic` 训练技能）。
+pub(crate) fn range_focus_roll(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    direct: &mut Vec<(u64, ServerMessage)>,
+) -> bool {
+    let Some(snap) = snapshot_caster(guard, session_id) else { return false };
+    let Some(magic) = snap_magic(guard, &snap, spell::FOCUS) else { return false };
+    if next_int(guard, 5) <= magic.level as i32 {
+        grant_level(
+            guard, &snap.account, snap.char_index, snap.object_id,
+            session_id, spell::FOCUS, direct,
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// C# `HumanObject.RangeAttack` 目标有效性（`HumanObject.cs:2844-2848`）：
+/// 非「精准（MentalState=1）」模式下目标格必须可飞行到达（`CanFly`）。
+pub(crate) fn ranged_target_reachable(
+    guard: &RuntimeState,
+    session_id: u64,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+) -> bool {
+    let mental = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+    mental == 1 || can_fly(guard, px, py, tx, ty)
+}
+
+/// 取角色当前冥想术等级（没有冥想术技能返回 0，用于元素球相关判定）。
+/// C# `HumanObject.GetRangeAttackPower(min, max, range)`（`MapObject.cs:262`）。
+fn range_attack_power(
+    guard: &mut RuntimeState,
+    min: i32,
+    max: i32,
+    luck: i32,
+    range: i32,
+) -> i32 {
+    let x = ((min.max(0) as f32 / world::MAX_ATTACK_RANGE as f32)
+        * (world::MAX_ATTACK_RANGE - range) as f32).floor() as i32;
+    get_attack_power(guard, min - x, max, luck)
+}
+
+/// C# `HumanObject.ApplyArcherState(damage)`（`HumanObject.cs:5558-5578`）：
+/// 有 `MentalState` 技能则 `LevelMagic(MentalState)`；按 `MentalState`（0 强攻/1 精准/2 群攻）
+/// 与 `MentalStateLvl` 扣减伤害百分比。
+pub(crate) fn apply_archer_state(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+    object_id: u32,
+    session_id: u64,
+    damage: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+) -> i32 {
+    let has_mental = guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
+        .map(|c| c.magics.iter().any(|m| m.spell == spell::MENTAL_STATE))
+        .unwrap_or(false);
+    if has_mental {
+        grant_level(guard, account, char_index, object_id, session_id, spell::MENTAL_STATE, direct);
+    }
+    let state = guard.player_skills.get(&session_id).map(|s| s.mental_state).unwrap_or(0);
+    let lvl = guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == char_index))
+        .and_then(|c| c.magics.iter().find(|m| m.spell == spell::MENTAL_STATE))
+        .map(|m| m.level as i32)
+        .unwrap_or(0);
+    let penalty = match state {
+        1 => 55 + lvl * 5,
+        2 => 80,
+        _ => 100,
+    };
+    (damage * penalty) / 100
+}
+
+/// 弓手施法者 `Stats[Stat.PoisonAttack]`。
+fn caster_poison_attack(guard: &RuntimeState, session_id: u64) -> i32 {
+    guard.sessions.get(&session_id)
+        .and_then(|s| {
+            let account = s.account.clone()?;
+            let index = s.char_index?;
+            let c = guard.accounts.get(&account)?.characters.iter().find(|c| c.index == index)?;
+            Some(guard.derived_stats(c).poison_attack)
+        })
+        .unwrap_or(0)
+}
+
+/// 立刻施放的近战/范围技能用的 `PendingMagic` 攻击者上下文。
+fn push_pending(
+    guard: &mut RuntimeState,
+    snap: &CasterSnapshot,
+    spell: u8,
+    level: u8,
+    kind: PendingMagicKind,
+    due_ms: u64,
+) {
+    guard.pending_magic.push(PendingMagic {
+        due_ms,
+        map: snap.map.clone(),
+        caster_session: snap.session_id,
+        caster_account: snap.account.clone(),
+        caster_index: snap.char_index,
+        caster_object_id: snap.object_id,
+        spell,
+        level,
+        kind,
+    });
+}
+
+fn direct_attacker(snap: &CasterSnapshot, spell: u8, level: u8) -> PendingMagic {
+    PendingMagic {
+        due_ms: 0,
+        map: snap.map.clone(),
+        caster_session: snap.session_id,
+        caster_account: snap.account.clone(),
+        caster_index: snap.char_index,
+        caster_object_id: snap.object_id,
+        spell,
+        level,
+        kind: PendingMagicKind::SingleDamage {
+            target: MagicTargetRef::Player(snap.session_id),
+            target_x: snap.x,
+            target_y: snap.y,
+            damage: 0,
+        },
+    }
+}
+
+/// 立刻结算一次 `Attacked`（供 BladeAvalanche / ShoulderDash / FlashDash 等同步技能复用）。
+#[allow(clippy::too_many_arguments)]
+fn direct_hit(
+    guard: &mut RuntimeState,
+    snap: &CasterSnapshot,
+    spell: u8,
+    level: u8,
+    target: MagicTargetRef,
+    damage: i32,
+    defence: DefenceKind,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) -> i32 {
+    let pending = direct_attacker(snap, spell, level);
+    let Some((_, tx, ty)) = target_position(guard, target) else { return 0 };
+    apply_magic_damage_target_with(
+        guard, &pending, target, tx, ty, damage, defence, direct, broadcast, logs,
+    )
+}
+
+/// 某格上是否有存活的可阻挡对象（玩家/怪物）。
+fn cell_has_blocking(guard: &RuntimeState, x: i32, y: i32) -> bool {
+    for target in cell_targets(guard, x, y) {
+        match target {
+            MagicTargetRef::Monster(id) => {
+                if guard.world.monsters.get(&id).map(|m| m.hp > 0).unwrap_or(false) {
+                    return true;
+                }
+            }
+            MagicTargetRef::Player(sid) => {
+                if get_character(guard, sid).map(|c| !c.dead).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 固定位置生成宠物（`front` 非法时落在 `fallback`），返回新对象 ID。
+fn spawn_pet_at(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    mut pet: Monster,
+    front: (i32, i32),
+    fallback: (i32, i32),
+    broadcast: &mut Vec<ServerMessage>,
+) -> u32 {
+    let (sx, sy) = if cell_valid(guard, front.0, front.1) { front } else { fallback };
+    pet.x = sx;
+    pet.y = sy;
+    pet.is_pet = true;
+    pet.owner_session = Some(session_id);
+    pet.wake_at = Instant::now() + std::time::Duration::from_millis(1000);
+    pet.enter_seq = guard.alloc_enter_seq();
+    let oid = guard.world.next_object_id;
+    guard.world.next_object_id += 1;
+    pet.object_id = oid;
+    broadcast.push(world::monster_packet(&pet));
+    guard.world.monsters.insert(oid, pet);
+    guard.world.occupancy_add(sx, sy);
+    oid
 }
 
 fn character_mut_by_session(
@@ -5096,8 +8863,8 @@ fn character_mut_by_session(
     character_mut(guard, &account, index)
 }
 
-/// C# `MapObject.GetArmour(DefenceType.MAC)`（`MapObject.cs:506`）：
-/// `Random.Next(MagicResistWeight) < MagicResist` → Miss（返回 `None`），否则返回 `MAC` 防御值。
+/// C# `MapObject.GetArmour(DefenceType.MAC)` 的独立辅助（保留给单元测试与旧语义对照）。
+#[allow(dead_code)]
 fn mac_armour(
     guard: &mut RuntimeState,
     magic_resist: i32,
@@ -5109,6 +8876,110 @@ fn mac_armour(
         return None;
     }
     Some(get_defence_power(guard, min_mac, max_mac))
+}
+
+/// C# `DefenceType`（`Shared/Enums.cs`）：`Attacked` 的防御类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefenceKind {
+    /// `DefenceType.ACAgility`：敏捷闪避 + AC 防御。
+    #[allow(dead_code)]
+    AcAgility,
+    /// `DefenceType.AC`：仅 AC 防御。
+    Ac,
+    /// `DefenceType.MACAgility`：魔法躲避 + 敏捷闪避 + MAC 防御。
+    #[allow(dead_code)]
+    MacAgility,
+    /// `DefenceType.MAC`：魔法躲避 + MAC 防御。
+    Mac,
+    /// `DefenceType.Agility`：仅敏捷闪避，无护甲。
+    Agility,
+    /// `DefenceType.None`：无闪避、无护甲。
+    None,
+}
+
+/// C# `MapObject.GetArmour(type, attacker, out hit)`（`MapObject.cs:476-523`）对怪物目标：
+/// 返回 `Some(armour)`；`None` 表示 Miss（调用方广播 `DamageIndicator{kind=1}`）。
+fn get_armour_monster(
+    guard: &mut RuntimeState,
+    monster_id: u32,
+    defence: DefenceKind,
+    attacker_accuracy: i32,
+) -> Option<i32> {
+    let (agility, magic_resist, min_ac, max_ac, min_mac, max_mac) = {
+        let monster = guard.world.monsters.get(&monster_id)?;
+        let info = guard.entities.monsters.get(&monster.info_id);
+        (
+            info.map(|i| i.agility).unwrap_or(0),
+            monster.magic_resist,
+            monster.min_ac, monster.max_ac, monster.min_mac, monster.max_mac,
+        )
+    };
+    let dodge = |guard: &mut RuntimeState| next_int(guard, agility.max(0) + 1) > attacker_accuracy;
+    let resist = |guard: &mut RuntimeState| {
+        let weight = guard.magic_resist_weight.max(1);
+        next_int(guard, weight) < magic_resist
+    };
+    match defence {
+        DefenceKind::AcAgility => {
+            if dodge(guard) { return None; }
+            Some(get_defence_power(guard, min_ac, max_ac))
+        }
+        DefenceKind::Ac => Some(get_defence_power(guard, min_ac, max_ac)),
+        DefenceKind::MacAgility => {
+            // C# 两项判定都会消耗一次随机数（无短路返回）。
+            let res = resist(guard);
+            let dod = dodge(guard);
+            if res || dod { return None; }
+            Some(get_defence_power(guard, min_mac, max_mac))
+        }
+        DefenceKind::Mac => {
+            if resist(guard) { return None; }
+            Some(get_defence_power(guard, min_mac, max_mac))
+        }
+        DefenceKind::Agility => {
+            if dodge(guard) { return None; }
+            Some(0)
+        }
+        DefenceKind::None => Some(0),
+    }
+}
+
+/// 玩家目标的 C# `GetArmour`（属性取自 `derived_stats`）。
+fn get_armour_player(
+    guard: &mut RuntimeState,
+    stats: &CharacterDerived,
+    defence: DefenceKind,
+    attacker_accuracy: i32,
+) -> Option<i32> {
+    let agility = stats.agility;
+    let magic_resist = stats.magic_resist;
+    let dodge = |guard: &mut RuntimeState| next_int(guard, agility.max(0) + 1) > attacker_accuracy;
+    let resist = |guard: &mut RuntimeState| {
+        let weight = guard.magic_resist_weight.max(1);
+        next_int(guard, weight) < magic_resist
+    };
+    match defence {
+        DefenceKind::AcAgility => {
+            if dodge(guard) { return None; }
+            Some(get_defence_power(guard, stats.min_ac, stats.max_ac))
+        }
+        DefenceKind::Ac => Some(get_defence_power(guard, stats.min_ac, stats.max_ac)),
+        DefenceKind::MacAgility => {
+            let res = resist(guard);
+            let dod = dodge(guard);
+            if res || dod { return None; }
+            Some(get_defence_power(guard, stats.min_mac, stats.max_mac))
+        }
+        DefenceKind::Mac => {
+            if resist(guard) { return None; }
+            Some(get_defence_power(guard, stats.min_mac, stats.max_mac))
+        }
+        DefenceKind::Agility => {
+            if dodge(guard) { return None; }
+            Some(0)
+        }
+        DefenceKind::None => Some(0),
+    }
 }
 
 /// C# 暴击结算（`MonsterObject.cs:2726` / `HumanObject.cs:7278`）：
@@ -5124,8 +8995,7 @@ fn roll_critical(guard: &mut RuntimeState, crit: i32, crit_damage: i32, damage: 
     (((damage as i64 + bonus).min(i32::MAX as i64)) as i32, true)
 }
 
-/// `target.Attacked(this, damage, DefenceType.MAC, false)` → `MonsterObject.Attacked`。
-/// 返回实际伤害（`damage - armour`，0 表示 Miss/被吸收）。
+/// 旧 MAC 调用点的兼容包装：`Attacked(this, damage, DefenceType.MAC, false)`。
 #[allow(clippy::too_many_arguments)]
 fn apply_magic_damage_monster(
     guard: &mut RuntimeState,
@@ -5134,6 +9004,27 @@ fn apply_magic_damage_monster(
     target_x: i32,
     target_y: i32,
     damage: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) -> i32 {
+    apply_magic_damage_monster_with(
+        guard, pending, monster_id, target_x, target_y, damage, DefenceKind::Mac,
+        direct, broadcast, logs,
+    )
+}
+
+/// `target.Attacked(this, damage, defence, false)` → `MonsterObject.Attacked`。
+/// 返回实际伤害（`damage - armour`，0 表示 Miss/被吸收）。
+#[allow(clippy::too_many_arguments)]
+fn apply_magic_damage_monster_with(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    monster_id: u32,
+    target_x: i32,
+    target_y: i32,
+    damage: i32,
+    defence: DefenceKind,
     direct: &mut Vec<(u64, ServerMessage)>,
     broadcast: &mut Vec<ServerMessage>,
     logs: &mut Vec<String>,
@@ -5154,15 +9045,14 @@ fn apply_magic_damage_monster(
     let Some(caster) = get_character(guard, pending.caster_session) else { return 0 };
     let caster_stats = guard.derived_stats(caster);
 
-    // GetArmour(DefenceType.MAC)：先魔法躲避，再取 MAC 防御；红毒/麻痹按 C# 乘 ArmourRate/DamageRate。
-    let (magic_resist, min_mac, max_mac, armour_rate, damage_rate) = guard.world.monsters.get(&monster_id)
-        .map(|m| (m.magic_resist, m.min_mac, m.max_mac,
-                  monster_armour_rate(&m.poisons), monster_damage_rate(&m.poisons)))
-        .unwrap_or((0, 0, 0, 1.0, 1.0));
-    let Some(armour) = mac_armour(guard, magic_resist, min_mac, max_mac) else {
+    // GetArmour(defence)：按 C# 类型做闪避/魔法躲避与 AC/MAC 防御；红毒/麻痹按 C# 乘 ArmourRate/DamageRate。
+    let Some(armour) = get_armour_monster(guard, monster_id, defence, caster_stats.accuracy) else {
         broadcast.push(ServerMessage::DamageIndicator { damage: 0, kind: 1, object_id: monster_id });
         return 0;
     };
+    let (armour_rate, damage_rate) = guard.world.monsters.get(&monster_id)
+        .map(|m| (monster_armour_rate(&m.poisons), monster_damage_rate(&m.poisons)))
+        .unwrap_or((1.0, 1.0));
     let armour = (armour as f32 * armour_rate) as i32;
     let damage = (damage as f32 * damage_rate) as i32;
     if armour >= damage {
@@ -5227,6 +9117,8 @@ fn apply_magic_damage_monster(
             expire: 0,
         });
     }
+    // C# `MonsterObject.Attacked`（`MonsterObject.cs:2783`）：攻击者命中后收集元素球（冥想术）。
+    gather_element(guard, pending.caster_session, direct, broadcast);
     dealt
 }
 
@@ -5276,6 +9168,8 @@ pub(crate) fn decay_shield_on_hit(
     }
 }
 
+/// 旧 MAC 调用点的兼容包装。
+#[allow(clippy::too_many_arguments)]
 fn apply_magic_damage_player(
     guard: &mut RuntimeState,
     pending: &PendingMagic,
@@ -5283,6 +9177,24 @@ fn apply_magic_damage_player(
     target_x: i32,
     target_y: i32,
     damage: i32,
+    direct: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+    logs: &mut Vec<String>,
+) -> i32 {
+    apply_magic_damage_player_with(
+        guard, pending, victim_sid, target_x, target_y, damage, DefenceKind::Mac,
+        direct, broadcast, logs,
+    )
+}
+
+fn apply_magic_damage_player_with(
+    guard: &mut RuntimeState,
+    pending: &PendingMagic,
+    victim_sid: u64,
+    target_x: i32,
+    target_y: i32,
+    damage: i32,
+    defence: DefenceKind,
     direct: &mut Vec<(u64, ServerMessage)>,
     broadcast: &mut Vec<ServerMessage>,
     logs: &mut Vec<String>,
@@ -5309,10 +9221,8 @@ fn apply_magic_damage_player(
     let victim_oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
     let (vx, vy, vdir) = (victim.x, victim.y, victim.direction);
 
-    // GetArmour(DefenceType.MAC)
-    let Some(armour) = mac_armour(
-        guard, victim_stats.magic_resist, victim_stats.min_mac, victim_stats.max_mac,
-    ) else {
+    // GetArmour(defence)
+    let Some(armour) = get_armour_player(guard, &victim_stats, defence, caster_stats.accuracy) else {
         broadcast.push(ServerMessage::DamageIndicator { damage: 0, kind: 1, object_id: victim_oid });
         return 0;
     };
@@ -5386,6 +9296,13 @@ fn apply_magic_damage_player(
     if let Some(old) = old_colour {
         pk::sync_name_colour(guard, pending.caster_session, old, direct, broadcast);
     }
+    // C# `HumanObject.Attacked(HumanObject)`：攻击者 `GatherElement()`；受击者尝试 `CounterAttackCast`。
+    gather_element(guard, pending.caster_session, direct, broadcast);
+    if !died {
+        counter_attack_cast(
+            guard, victim_sid, MagicTargetRef::Player(pending.caster_session), direct, broadcast,
+        );
+    }
     logs.push("[技能] 命中玩家".to_string());
     dealt
 }
@@ -5421,13 +9338,16 @@ fn process_heal_regen(
             continue;
         }
         let max_hp = guard.derived_stats(character).max_hp;
-        let (level, hp, mp, old_heal_amount, old_heal_time) = (
+        let (level, hp, mp, old_heal_amount, old_heal_time, old_vamp_amount, old_vamp_time) = (
             character.level, character.hp, character.mp,
             character.heal_amount, character.heal_time_ms,
+            character.vamp_amount, character.vamp_time_ms,
         );
         let mut heal_amount = old_heal_amount;
+        let mut vamp_amount = old_vamp_amount;
         let mut regen = 0i32;
         let mut new_heal_time = old_heal_time;
+        let mut new_vamp_time = old_vamp_time;
         if now > old_heal_time {
             new_heal_time = now + HEAL_DELAY;
             let inc = (level as i32 / 10) + (heal_amount as i32 / 10);
@@ -5439,14 +9359,31 @@ fn process_heal_regen(
                 heal_amount = 0;
             }
         }
+        // C# `HumanObject.Process`：`if (Envir.Time > VampTime) { VampTime = Envir.Time + VampDelay;
+        //   if (VampAmount > 10) { healthRegen += 10; VampAmount -= 10; } else { healthRegen += VampAmount; VampAmount = 0; } }`
+        if now > old_vamp_time {
+            new_vamp_time = now + VAMP_DELAY;
+            if vamp_amount > 10 {
+                regen += 10;
+                vamp_amount -= 10;
+            } else {
+                regen += vamp_amount as i32;
+                vamp_amount = 0;
+            }
+        }
         let new_hp = if regen > 0 { (hp + regen).min(max_hp) } else { hp };
         if new_hp >= max_hp {
             heal_amount = 0;
         }
-        if new_heal_time != old_heal_time || heal_amount != old_heal_amount || new_hp != hp {
+        if new_heal_time != old_heal_time || heal_amount != old_heal_amount
+            || new_vamp_time != old_vamp_time || vamp_amount != old_vamp_amount
+            || new_hp != hp
+        {
             if let Some(character) = character_mut(guard, &account, index) {
                 character.heal_time_ms = new_heal_time;
                 character.heal_amount = heal_amount;
+                character.vamp_time_ms = new_vamp_time;
+                character.vamp_amount = vamp_amount;
                 character.hp = new_hp;
             }
             if new_hp != hp {

@@ -670,6 +670,8 @@ fn handle(
                         allow_mentor: true,
                         heal_amount: 0,
                         heal_time_ms: 0,
+                        vamp_amount: 0,
+                        vamp_time_ms: 0,
                         action_time_ms: 0,
                         spell_time_ms: 0,
                         attack_time_ms: 0,
@@ -744,6 +746,9 @@ fn handle(
         ClientMessage::Run { direction } => move_player(session_id, direction, true, state),
         ClientMessage::Attack { direction, spell } => {
             crate::world::player_attack(state, logs, session_id, direction, spell);
+        }
+        ClientMessage::SpellToggle { spell, state: toggle } => {
+            crate::magic::spell_toggle(state, session_id, spell, toggle);
         }
         ClientMessage::RangeAttack { direction, x, y, target_id, target_x, target_y } => {
             crate::world::player_range_attack(

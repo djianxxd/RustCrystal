@@ -34,6 +34,8 @@ pub mod ids {
         pub const RANGE_ATTACK: i16 = 48;
         pub const CALL_NPC: i16 = 50;
         pub const MAGIC: i16 = 58;
+        /// 武器技能开关/触发（C# `ClientPacketIds.SpellToggle` = 69）。
+        pub const SPELL_TOGGLE: i16 = 69;
         /// 组队（C# 包号 59..62）。
         pub const SWITCH_GROUP: i16 = 59;
         pub const ADD_MEMBER: i16 = 60;
@@ -220,6 +222,21 @@ pub mod ids {
         /// C# `S.SetConcentration`（216）与 `S.SetElemental`（217）。
         pub const SET_CONCENTRATION: i16 = 216;
         pub const SET_ELEMENTAL: i16 = 217;
+        /// C# `S.SpellToggle`（138）：武器技能开关/触发广播。
+        pub const SPELL_TOGGLE: i16 = 138;
+        /// C# 冲刺/后撤包：`UserDash`(150) `ObjectDash`(151) `UserDashFail`(152) `ObjectDashFail`(153)
+        /// 与 `UserBackStep`(209) `ObjectBackStep`(210) `UserDashAttack`(211) `ObjectDashAttack`(212)。
+        pub const USER_DASH: i16 = 150;
+        pub const OBJECT_DASH: i16 = 151;
+        pub const USER_DASH_FAIL: i16 = 152;
+        pub const OBJECT_DASH_FAIL: i16 = 153;
+        pub const USER_BACK_STEP: i16 = 209;
+        pub const OBJECT_BACK_STEP: i16 = 210;
+        pub const USER_DASH_ATTACK: i16 = 211;
+        pub const OBJECT_DASH_ATTACK: i16 = 212;
+        /// C# `S.RemoveDelayedExplosion`（218）与 `S.SetBindingShot`（222）。
+        pub const REMOVE_DELAYED_EXPLOSION: i16 = 218;
+        pub const SET_BINDING_SHOT: i16 = 222;
         /// C# `S.ObjectHidden`（147）：ObjectID(u32) + Hidden(bool)。
         pub const OBJECT_HIDDEN: i16 = 147;
         /// C# `S.Poisoned`（96）与 `S.ObjectPoisoned`（97）：毒状态位掩码。
@@ -1490,6 +1507,11 @@ pub enum ClientMessage {
         direction: u8,
         spell: u8,
     },
+    /// 武器技能开关/触发（C# `C.SpellToggle`：`Spell` + `CanUse`，0=切换 1=开 2=关）。
+    SpellToggle {
+        spell: u8,
+        state: u8,
+    },
     /// 弓手远程攻击（C# `C.RangeAttack`：朝向、自身格、目标 object_id 与目标格）。
     RangeAttack {
         direction: u8,
@@ -1836,6 +1858,28 @@ pub enum ServerMessage {
         object_id: u32, enabled: bool, casted: bool,
         value: u32, element_type: u32, exp_last: u32,
     },
+    /// C# `S.SpellToggle`（包号 138）：ObjectID + Spell + CanUse。
+    SpellToggle { object_id: u32, spell: u8, can_use: bool },
+    /// C# `S.UserDash`（包号 150）：Location + Direction（战士野蛮冲撞）。
+    UserDash { x: i32, y: i32, direction: u8 },
+    /// C# `S.ObjectDash`（包号 151）：ObjectID + Location + Direction。
+    ObjectDash { object_id: u32, x: i32, y: i32, direction: u8 },
+    /// C# `S.UserDashFail`（包号 152）：Location + Direction。
+    UserDashFail { x: i32, y: i32, direction: u8 },
+    /// C# `S.ObjectDashFail`（包号 153）：ObjectID + Location + Direction。
+    ObjectDashFail { object_id: u32, x: i32, y: i32, direction: u8 },
+    /// C# `S.UserBackStep`（包号 209）：Location + Direction。
+    UserBackStep { x: i32, y: i32, direction: u8 },
+    /// C# `S.ObjectBackStep`（包号 210）：ObjectID + Location + Direction + Distance。
+    ObjectBackStep { object_id: u32, x: i32, y: i32, direction: u8, distance: i32 },
+    /// C# `S.UserDashAttack`（包号 211）：Location + Direction（刺客瞬步）。
+    UserDashAttack { x: i32, y: i32, direction: u8 },
+    /// C# `S.ObjectDashAttack`（包号 212）：ObjectID + Location + Direction + Distance。
+    ObjectDashAttack { object_id: u32, x: i32, y: i32, direction: u8, distance: i32 },
+    /// C# `S.RemoveDelayedExplosion`（包号 218）：ObjectID。
+    RemoveDelayedExplosion { object_id: u32 },
+    /// C# `S.SetBindingShot`（包号 222）：ObjectID + Enabled + Value(i64)。
+    SetBindingShot { object_id: u32, enabled: bool, value: i64 },
     // ---- 社交状态推送 ----
     SwitchGroup { allow: bool },
     DeleteGroup,
@@ -2205,6 +2249,10 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::ATTACK => ClientMessage::Attack {
             direction: r.u8()?,
             spell: r.u8()?,
+        },
+        ids::c::SPELL_TOGGLE => ClientMessage::SpellToggle {
+            spell: r.u8()?,
+            state: r.u8()?,
         },
         ids::c::RANGE_ATTACK => ClientMessage::RangeAttack {
             direction: r.u8()?,
@@ -2822,6 +2870,45 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             value: r.u32()?,
             element_type: r.u32()?,
             exp_last: r.u32()?,
+        },
+        ids::s::SPELL_TOGGLE => ServerMessage::SpellToggle {
+            object_id: r.u32()?,
+            spell: r.u8()?,
+            can_use: r.bool()?,
+        },
+        ids::s::USER_DASH => ServerMessage::UserDash {
+            x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::OBJECT_DASH => ServerMessage::ObjectDash {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::USER_DASH_FAIL => ServerMessage::UserDashFail {
+            x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::OBJECT_DASH_FAIL => ServerMessage::ObjectDashFail {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::USER_BACK_STEP => ServerMessage::UserBackStep {
+            x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::OBJECT_BACK_STEP => ServerMessage::ObjectBackStep {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+            distance: r.i32()?,
+        },
+        ids::s::USER_DASH_ATTACK => ServerMessage::UserDashAttack {
+            x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+        },
+        ids::s::OBJECT_DASH_ATTACK => ServerMessage::ObjectDashAttack {
+            object_id: r.u32()?, x: r.i32()?, y: r.i32()?, direction: r.u8()?,
+            distance: r.i32()?,
+        },
+        ids::s::REMOVE_DELAYED_EXPLOSION => ServerMessage::RemoveDelayedExplosion {
+            object_id: r.u32()?,
+        },
+        ids::s::SET_BINDING_SHOT => ServerMessage::SetBindingShot {
+            object_id: r.u32()?,
+            enabled: r.bool()?,
+            value: r.i64()?,
         },
         ids::s::OBJECT_HIDDEN => ServerMessage::ObjectHidden {
             object_id: r.u32()?,
@@ -3668,6 +3755,61 @@ impl ServerMessage {
                 w.u32(*value); w.u32(*element_type); w.u32(*exp_last);
                 framed(ids::s::SET_ELEMENTAL, w.into_inner())
             }
+            ServerMessage::SpellToggle { object_id, spell, can_use } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.u8(*spell); w.bool(*can_use);
+                framed(ids::s::SPELL_TOGGLE, w.into_inner())
+            }
+            ServerMessage::UserDash { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::USER_DASH, w.into_inner())
+            }
+            ServerMessage::ObjectDash { object_id, x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::OBJECT_DASH, w.into_inner())
+            }
+            ServerMessage::UserDashFail { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::USER_DASH_FAIL, w.into_inner())
+            }
+            ServerMessage::ObjectDashFail { object_id, x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::OBJECT_DASH_FAIL, w.into_inner())
+            }
+            ServerMessage::UserBackStep { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::USER_BACK_STEP, w.into_inner())
+            }
+            ServerMessage::ObjectBackStep { object_id, x, y, direction, distance } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*direction); w.i32(*distance);
+                framed(ids::s::OBJECT_BACK_STEP, w.into_inner())
+            }
+            ServerMessage::UserDashAttack { x, y, direction } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y); w.u8(*direction);
+                framed(ids::s::USER_DASH_ATTACK, w.into_inner())
+            }
+            ServerMessage::ObjectDashAttack { object_id, x, y, direction, distance } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*direction); w.i32(*distance);
+                framed(ids::s::OBJECT_DASH_ATTACK, w.into_inner())
+            }
+            ServerMessage::RemoveDelayedExplosion { object_id } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id);
+                framed(ids::s::REMOVE_DELAYED_EXPLOSION, w.into_inner())
+            }
+            ServerMessage::SetBindingShot { object_id, enabled, value } => {
+                let mut w = PacketWriter::new();
+                w.u32(*object_id); w.bool(*enabled); w.i64(*value);
+                framed(ids::s::SET_BINDING_SHOT, w.into_inner())
+            }
             ServerMessage::ObjectHidden { object_id, hidden } => {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id);
@@ -4174,6 +4316,12 @@ impl ClientMessage {
                 w.u8(*direction);
                 w.u8(*spell);
                 framed(ids::c::ATTACK, w.into_inner())
+            }
+            ClientMessage::SpellToggle { spell, state } => {
+                let mut w = PacketWriter::new();
+                w.u8(*spell);
+                w.u8(*state);
+                framed(ids::c::SPELL_TOGGLE, w.into_inner())
             }
             ClientMessage::RangeAttack { direction, x, y, target_id, target_x, target_y } => {
                 let mut w = PacketWriter::new();
@@ -5914,6 +6062,78 @@ mod tests {
             decode_server(frames[0].0, &frames[0].1).unwrap(),
             Some(ServerMessage::TakeBackItem { from: 7, to: 3, success: false })
         ));
+    }
+
+    #[test]
+    fn weapon_skill_packets_roundtrip() {
+        // 客户端 `C.SpellToggle`（包号 69）：`Spell` + `CanUse`。
+        assert_eq!(ids::c::SPELL_TOGGLE, 69);
+        match client_roundtrip(ClientMessage::SpellToggle { spell: 8, state: 1 }) {
+            ClientMessage::SpellToggle { spell, state } => assert_eq!((spell, state), (8, 1)),
+            other => panic!("SpellToggle 解析错误：{other:?}"),
+        }
+        // 服务端 `S.SpellToggle`(138) 与冲刺/后撤/陷阱包号。
+        assert_eq!(ids::s::SPELL_TOGGLE, 138);
+        assert_eq!(ids::s::USER_DASH, 150);
+        assert_eq!(ids::s::OBJECT_DASH, 151);
+        assert_eq!(ids::s::USER_DASH_FAIL, 152);
+        assert_eq!(ids::s::OBJECT_DASH_FAIL, 153);
+        assert_eq!(ids::s::USER_BACK_STEP, 209);
+        assert_eq!(ids::s::OBJECT_BACK_STEP, 210);
+        assert_eq!(ids::s::USER_DASH_ATTACK, 211);
+        assert_eq!(ids::s::OBJECT_DASH_ATTACK, 212);
+        assert_eq!(ids::s::REMOVE_DELAYED_EXPLOSION, 218);
+        assert_eq!(ids::s::SET_BINDING_SHOT, 222);
+
+        let cases = vec![
+            (
+                ServerMessage::SpellToggle { object_id: 11, spell: 6, can_use: true },
+                "SpellToggle { object_id: 11, spell: 6, can_use: true }",
+            ),
+            (
+                ServerMessage::UserDash { x: 288, y: 616, direction: 4 },
+                "UserDash { x: 288, y: 616, direction: 4 }",
+            ),
+            (
+                ServerMessage::ObjectDash { object_id: 22, x: 289, y: 616, direction: 2 },
+                "ObjectDash { object_id: 22, x: 289, y: 616, direction: 2 }",
+            ),
+            (
+                ServerMessage::UserDashFail { x: 288, y: 616, direction: 4 },
+                "UserDashFail { x: 288, y: 616, direction: 4 }",
+            ),
+            (
+                ServerMessage::ObjectDashFail { object_id: 22, x: 288, y: 616, direction: 4 },
+                "ObjectDashFail { object_id: 22, x: 288, y: 616, direction: 4 }",
+            ),
+            (
+                ServerMessage::UserBackStep { x: 287, y: 615, direction: 6 },
+                "UserBackStep { x: 287, y: 615, direction: 6 }",
+            ),
+            (
+                ServerMessage::ObjectBackStep { object_id: 22, x: 287, y: 615, direction: 6, distance: 2 },
+                "ObjectBackStep { object_id: 22, x: 287, y: 615, direction: 6, distance: 2 }",
+            ),
+            (
+                ServerMessage::UserDashAttack { x: 290, y: 616, direction: 2 },
+                "UserDashAttack { x: 290, y: 616, direction: 2 }",
+            ),
+            (
+                ServerMessage::ObjectDashAttack { object_id: 22, x: 290, y: 616, direction: 2, distance: 3 },
+                "ObjectDashAttack { object_id: 22, x: 290, y: 616, direction: 2, distance: 3 }",
+            ),
+            (
+                ServerMessage::RemoveDelayedExplosion { object_id: 33 },
+                "RemoveDelayedExplosion { object_id: 33 }",
+            ),
+            (
+                ServerMessage::SetBindingShot { object_id: 44, enabled: true, value: 60_000 },
+                "SetBindingShot { object_id: 44, enabled: true, value: 60000 }",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(format!("{:?}", server_roundtrip(message)), expected);
+        }
     }
 
     #[test]

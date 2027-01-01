@@ -14,7 +14,7 @@ cargo build --workspace
 cargo test  --workspace -- --nocapture
 ```
 
-当前结果（2026-12-27）：`cargo test --workspace -- --test-threads=1` 共 367 项测试全部通过（client 101、common 55、server 143、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
+当前结果（2027-01-01）：`cargo test --workspace -- --test-threads=1` 共 373 项测试全部通过（client 102、common 55、server 148、tools 14、microgateway 30、guiedit 24；服务端二进制仍有一个既有 `Session.ip` 未使用警告）。Windows 下运行客户端测试需让 `SDL3.dll` 可被找到（`PATH` 加入 `client/native`）。
 
 生成分离发布目录：
 
@@ -379,3 +379,63 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - `server/src/world.rs`：`process_pending_teleports` 在 `spell == STORM_ESCAPE` 时，换图成功后先广播 `ServerMessage::ObjectEffect { ObjectID, Effect = SpellEffect::StormEscape(23) }`，再加 `TemporalFlux`（30 秒、`TeleportManaPenaltyPercent=30`）并 `grant_level`（C# `HumanObject.cs:6142-6145`）。
 - `server/src/magic_tests.rs`：新增 `storm_escape_deals_full_5x5_then_escapes_with_effect_and_temporal_flux`（+500/+750 两个动作、全额/非 /10、目标训练、延迟换点、3 级必过概率、`ObjectEffect(23)`、30 秒 Buff/派生蓝耗、`NoTeleport` 提示且不移动不加 Buff）。全量 `cargo test --workspace -- --test-threads=1` 367 项通过（client 101、common 55、server 143、tools 14、microgateway 30、guiedit 24）。
 - 未覆盖/风险：`Blink(151)` 仍未接入同一队列；`StormEscape` 失败随机分支未用固定 RNG 断言；`NoTeleport` 判定与 Teleport 一样使用 `pending.map`（200ms/750ms 内被其他效果换图的极窄差异）。
+
+## 客户端未消费消息补齐与法师圣言术(44)/吸血术(45)（2027-01-01）
+- `client/src/main.rs`/`ui.rs`：补齐审计中最后 6 个未消费的 `ServerMessage`，并删除匹配兜底 `_` 分支（全部 123 个变体现在必须显式处理）：
+  - `S.LevelChanged`：写入 `level`/`exp`/`max_experience`，播放 `Magic2/1200`（20 帧 2000ms）升级光效与 `SoundList.LevelUp(10156)`，聊天栏输出 LevelUp 类型提示。
+  - `S.ObjectLeveled`：仅对其他对象（其他玩家/怪物）播放 `Magic2/1180`（16 帧 2500ms）与升级音效；自己由 `LevelChanged` 处理。
+  - `S.GainedGold`：0 忽略，否则累加金币、播放 Gold 音效并输出提示。
+  - `S.MagicLeveled`：更新对应技能 `level`/`experience`。
+  - `S.MagicDelay`：记录各技能冷却时长；`cast_slot`/`cast_bar_slot` 按 C# `GameScene.UseMagic`/`UseSpell` 的 `CastTime + Delay` 做本地冷却拦截并提示「您在 N 秒内无法施放 X。」（1 秒节流），`S.Magic{Cast=true}`/`S.MagicCast` 记录 `CastTime`。
+  - `S.RemoveMagic`：按 `PlaceId` 下标删除技能并清理本地冷却记录；越界忽略。
+  - `GameState` 新增 `max_experience`（`ui.rs` 经验条兜底）以及 `magic_delay_ms`/`magic_cast_at`。
+  - 测试：`client_consumes_level_gold_magic_and_remove_messages`（客户端 101→102）。
+- `server/src/state.rs`：`Character` 新增 `vamp_amount`/`vamp_time_ms`（C# `MapObject.VampAmount` / `HumanObject.VampTime`）；`PendingMagicKind::TurnUndead { target }`。
+- `server/src/magic.rs`：
+  - 圣言术(44)：`attempt_cast` 仅接受存活、不死系、`is_attack_target` 的怪物；宠物主人按 `PKPoints < 200 && now >= BrownTime` 给施法者染棕 1 分钟；`next_int(2) + Level - 1 <= target.Level` 失败返回；`dif = Level - target.Level + 15`，`next_int(100) < (magic.Level + 1 << 3) + dif` 才排入 +500ms `TurnUndead`。`complete_wizard_magic` 校验同图/存活/可攻击后移除怪物、广播 `ObjectDied`/`ObjectRemove`，普通怪 `roll_drops` 并 `grant_exp` 给施法者经验（宠物无掉落/经验），最后 `grant_level`（C# `HumanObject.cs:4267-4292,6265-6276`）。
+  - 吸血术(45)：`attempt_cast` 走 `DamageKind::Vampirism` 的 +500ms 单体 MAC 伤害（不检查 `CanFly`，非法目标不清 `targetID`）；`SingleDamage` 命中值 >0 时 `apply_vampirism`：首次累加把 `VampTime = now + 1000`，`VampAmount += (value * (Level+1) * 0.25F) as u16`，随后 `grant_level`（C# `HumanObject.cs:4183-4191,6056-6067`）。
+  - `process_heal_regen` 按 C# `HumanObject.Process` 接入 `VampTime`/`VampDelay=500ms`：每次结算最多 10 点转为生命回复（其余保持），随 `HealthChanged` 下发。
+  - 测试：`turn_undead_checks_undead_probability_then_kills_undead_monster_with_exp`、`vampirism_pools_heal_from_mac_damage_and_drains_over_time`（server 143→145）。
+- 验证：`cargo check -p rustcrystal-client --tests` 无警告通过；`cargo test --workspace -- --test-threads=1` 全绿 **370** 项（client 102、common 55、server 145、tools 14、microgateway 30、guiedit 24）。
+- 边界：圣言术未对玩家目标/英雄做特殊处理（原版也没有玩家目标分支）；宠物被圣言术击杀时未走主人宠物列表对话/经验（宠物本身无经验掉落），仅移除并广播；`AtWar` 行会战未建模按 false 处理。吸血术未覆盖弓箭手吸血箭（`VampireShot`，尚未实现）；`VampAmount` 未入存档（运行时字段，与原版一致）。
+
+## 法师抗拒火环(32)/诱惑之光(33)/分身术(48)（2027-01-01）
+- `common/src/data.rs`：`MonsterInfo` 新增 `can_push` / `can_tame` / `is_boss`，从 `Monsters` 表 `可推动` / `可驯服` / `是Boss` 三列读取（`db_bool_or` 兼容 0/1 与 true/false，列缺失时按 C# 默认 `CanPush=true, CanTame=true, IsBoss=false` 回退）；`server/src/rarity.rs` 测试字面量同步补齐。
+- `server/src/magic.rs`：
+  - 抗拒火环(32)：`spell::REPULSION=32` 与道士能量抗拒(72)共用 C# `HumanObject.Repulsion`（`HumanObject.cs:4041-4099`）的即时结算分支（3×3 扫描、等级低于施法者才生效、`next_int(20)` 概率、`1 + max(0, Level-1) + next_int(2)` 距离、被推玩家安全区回绑 + `GetDamage(0)` 无防御攻击、至少推动一个目标才训练）；`push_target` 的怪物分支新增 C# `MonsterObject.Pushed`（`MonsterObject.cs:1036-1038`）的 `if (!Info.CanPush) return 0;` 拦截。
+  - 诱惑之光(33)：`spell::ELECTRIC_SHOCK=33`；`attempt_cast` 仅在目标是怪物时排入 +500ms `PendingMagicKind::ElectricShock { target }`（C# `target as MonsterObject` 为空时不排）；`complete_wizard_magic` 先校验同图存活与 `is_attack_target`，再由 `complete_electric_shock` 逐条对齐 `HumanObject.ElectricShock`（`HumanObject.cs:4060-4154`）：`NoPets` 提示「无法在此地图召唤宠物。」→ `next_int(4 - Level) == 0` 门槛（失败时 `next_int(2) == 0` 仍训练）→ 通过即训练 → 自己宠物或 `next_int(2) > 0` 只设 `ShockTime = now + (Level*5+10)*1000` → `target.Level <= 施法者等级 + 2` 且 `Info.CanTame` → `IsBoss` 时受 `Settings.MaxBossTames(1)` 限制 → `next_int(施法者等级 + 20 + Level*5) > target.Level + 10`（失败分支仍按原顺序消耗 `next_int(5)`）→ 宠物数上限 `Level + (Globals.MaxPets(5) - 3)` → `rate = max(2, max_hp/100)（大于 2 再 ×2）` 后 `next_int(rate) == 0` 才成功；成功时旧主人宠物 `hp = max(1, max_hp/10)`，野生怪 `spawn_slot` 解除并扣减刷怪点 `alive`，目标转为 `is_pet/owner_session`、`pet_level=0`、`max_pet_level=1+Level*2`，清 `shock/operate` 并广播 `ObjectHealth`。
+  - 分身术(48)：`spell::MIRRORING=48`；`attempt_cast` 按 `HumanObject.Mirroring`（`HumanObject.cs:4322-4355`）与 `Map.CompleteMagic` Mirroring（`Map.cs:1675-1687`）：`NoPets` 只提示（C# `cast` 仍为 true）→ 自己名下已有存活 `分身` 宠物则 +500ms `MirroringKill { pet_id }`（移除并广播 `ObjectDied`/`ObjectRemove`，不训练）→ 否则 `grant_level` 后按真实怪物表 `分身`（怪物 13）`build_pet(level=0)` 建 0 级分身，+500ms `MirroringSpawn { pet, front_x, front_y }` 生成在朝向前一格，格不可走时落回施法者当前坐标，满血并广播 `ObjectMonster`。
+- `server/src/state.rs`：`PendingMagicKind` 新增 `ElectricShock { target }` / `MirroringKill { pet_id }` / `MirroringSpawn { pet, front_x, front_y }`。
+- `server/src/magic_tests.rs`：新增 `repulsion_pushes_lower_level_monster_and_skips_equal_level_targets`、`electric_shock_tames_monster_and_gates_on_level_and_can_tame`、`mirroring_spawns_clone_kills_existing_and_respects_no_pets`（server 145→148）。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **373** 项（client 102、common 55、server 148、tools 14、microgateway 30、guiedit 24）。
+- 边界：`RageTime`（诱惑之光失败分支的狂暴）与 `TameTime`（非持久化宠物一小时后消失）未建模——Rust 怪物 AI 无跨 tick 目标/狂暴状态、宠物无过期计时；`S.ObjectName`（宠物名带主人后缀）协议未实现，驯服后仅广播血量；`Mirroring` 生成的分身 `wake_at = Instant::now()+1000ms`（原版为施法时 `ActionTime = now+1000`，相差约 500ms）；未做 `刺客分身` 与英雄分身。
+
+## 战士/刺客/弓手技能对齐与武器技能普攻接入（2027-01-01）
+
+- 范围：把 `server/src/magic.rs` 中战士(1-17)、刺客(91-107)、弓手(121-141) 全部技能从 `legacy_effect` 通用回退替换为按 C# 真值源（`HumanObject.Magic`、`HumanObject.CompleteMagic`、`Map.CompleteMagic`、`SpellObject`）逐条对齐的显式分支。
+- `server/src/magic.rs`：
+  - 施法分支（`attempt_cast`，约 30 个新分支）：护体神盾(12)/狂暴(13)（即时 Buff + `OperateTime=0`）；怒火(16)/金刚不坏(17)（`WarriorBuff` 延时）；困魔咒(7)（`Entrapment` 仅怪物目标）；狮吼功(9)（`LionRoar`）；逐日剑法(15)（`SlashingBurst` + 2 格瞬移）；野蛮冲撞(5)（`ShoulderDash` 逐格冲刺、`UserDash/ObjectDash`、失败提示）；狂风斩(11)（同步 3 列×3 行 `DefenceKind::Mac`）；刺客 急速(93)/轻身(95)（`Haste`）；天霜剑(96)（`HeavenlySword` 3 格 MAC）；迅捷(102)/月光(100)/暗影(103)（Buff + 分身生成/击杀）；陷阱(98)；施毒剑(99)（`GetPoison(1)` 5 格扇形绿毒 + `ConsumeItem`）；新月斩(105)；血凤击(104)；猫舌(107)；瞬步(94)（`FlashDash` + 眩晕）；弓手 直刺(122)/双重(123)/吸血(133)/施毒(135)/致残(136)（`ArrowShot` 距离衰减 + `ApplyArcherState`）；喷火(138)；爆炸陷阱(124)；延时爆炸(125)；集中(129)；元素箭(128)；元素屏障(131)；束缚箭(140)；召唤 吸血蜘蛛(132)/蟾蜍(134)/蛇图腾(137) 与石陷阱(130)；万兽朝宗(139)；后撤(127)（`BackStep`）。
+  - `complete_warrior_magic`：18 个新 `PendingMagicKind` 变体（`WarriorBuff/Haste/Entrapment/LionRoar/SlashingBurst/HeavenlySword/MoonMist/Trap/CatTongue/CrescentSlash/ArrowShot/ElementalShot/DelayedExplosion/ElementalBarrier/BindingShot/OneWithNature/ArcherSummon/ExplosiveTrap`）的延时结算；`process_spell_objects` 补 `Trap` 存在判定与 `ExplosiveTrap` 触发爆炸（`DetonatedTrap` 语义）；新增 `WeaponFinalHit` 二段伤害（DoubleSlash/TwinDrakeBlade +400ms，`TwinDrakeBlade` 命中后麻痹终判）。
+  - 武器技能与被动：新增 `resolve_weapon_attack`（`Attack.spell` 的开关/蓝量/攻杀自动开启/隐身月光·暗影加成）、`apply_weapon_attack_passives`（不死系圣属性、`FatalSword`/`MPEater`/`Hemorrhage`、技能 `GetDamage`）、`confirm_weapon_hit`（命中特效与 `Fencing/SpiritSword` 训练）、`weapon_attack_sweep`（Thrusting/HalfMoon/CrossHalfMoon 范围清扫）、`spell_toggle`（`C.SpellToggle`）。
+- `server/src/world.rs`：`player_attack` 接收真实 `spell` 参数并接入上述 `HumanObject.Attack` 解析与被动/技能修正，广播 `ObjectAttack` 使用实际 `spell/level`，前方格无目标时走剑术范围清扫。
+- `server/src/state.rs`：`PlayerSkillState` 新增武器技能标记/元素球/战斗模式字段；`PendingMagicKind` 新增 19 个变体；`derived_stats` 补 `RefreshSkills`（剑术命中 +3/级、攻杀命中 +级与 MaxDC `{5,6,7,8}`、精神力战法命中 `{0,3,5,8}`）。
+- `common/src/protocol.rs`：新增 `C.SpellToggle(69)` 与 11 个服务端包（`S.SpellToggle` 138、`UserDash/ObjectDash/UserDashFail/ObjectDashFail` 150-153、`UserBackStep/ObjectBackStep/UserDashAttack/ObjectDashAttack` 209-212、`RemoveDelayedExplosion` 218、`SetBindingShot` 222）编解码与往返测试。
+- `client/src/main.rs`：消费 `S.SpellToggle` 维护 `weapon_spells`，`take_attack_spell` 按原版优先级填 `C.Attack.Spell` 并清除一次性标记。
+- 测试：`common` 新增 `weapon_skill_packets_roundtrip`；`server` 新增 `weapon_attack_resolution_matches_csharp_switch`、`weapon_attack_passives_apply_fatal_sword_and_hemorrhage`、`weapon_attack_sweeps_hit_expected_tiles`。验证：`cargo test --workspace -- --test-threads=1` 全绿 **377** 项（client 102、common 56、server 151、tools 14、microgateway 30、guiedit 24）；`cargo check --workspace --tests` 仅剩既有 `Session.ip` 未读警告。
+- 边界：普攻本体仍是旧纵切伤害公式（未改 C# 300ms `DelayedType.Damage` 与 `CompleteAttack` 两段式）；`CounterAttack` 被击反击、弓手箭矢 Buff 接入远程普攻、召唤兽 `AliveTime`/同名 `Recall`、客户端武器技能开关 UI 未实现；`FastMove(54)/Focus(121)/Meditation(126)/Portal(152)/BattleCry(153)` 仍走 `legacy_effect` 或未处理。
+
+## 剩余 5 项技能与反被击（2027-01-01 续）
+
+- `server/src/magic.rs`：
+  - `spell::FAST_MOVE`：按 C# `HumanObject.Magic` 无分支的 `default: cast = false` 显式空处理（不再落入 `legacy_effect`）。
+  - `spell::BATTLE_CRY`：`PendingMagicKind::LionRoar { x, y, battle_cry }` 扩参；`complete_warrior_magic` 实现 C# `Map.cs:2313-2352`——单次 `Next(100)` 对照技能等级阈值（0:90/1:70/2:50/3:30），`MonsterInfo.CoolEye == 100` 免疫，命中怪物 `reset_operate_time` 并 `grant_level`。
+  - `spell::PORTAL`：`attempt_cast` 校验 `ValidPoint`、同施法者传送门 `< 2`、`CanFly` 后 +500ms 生成 `PendingMagicKind::Portal`；`complete_warrior_magic` 生成 `SpellObject{Spell=Portal, Value=Level*2-1, TickSpeed=2000, ExpireTime=now+(30+Level*30)s}`；`spell_object_process` 新增 `Spell.Portal` 分支（玩家+施法者/同队、配对同施法者另一座门、`PointMove(门, 玩家朝向, 1)` 合法则排 `PendingTeleport`、`Value -= 1`、`<1` 到期）；`process_spell_objects` 在 Portal 到期时联动作废旧配对（C# `SpellObject.Despawn:599-609`），并以传送门快照解决 `mem::take` 后无法互查的问题。
+  - `CounterAttack` 被击反击：新增 `counter_attack_cast`（C# `HumanObject.cs:5266-5291`）——`CounterAttack` 开启且在有效期内、`GetAttackPower`（`Next(0,100) <= Accuracy` 翻倍）、`GetDamage`、倒转朝向、`InRange(1)` 与 `Next(10) <= Level+6` 判定、广播 `ObjectMagic(Spell=CounterAttack, SelfBroadcast)`、按 `AttackTime` 排 `PendingMagicKind::CounterAttack`（AC 伤害，`hit_target` 结算）、`LevelMagic` 并清除标记。
+  - `Focus(121)` / `Meditation(126)`：新增 `range_focus_roll`（`Next(5) <= Level` → `LevelMagic`，本击命中率 ×2 并广播 `Spell=Focus`）、`ranged_target_reachable`（`MentalState != 1` 时要求 `CanFly`）、`gather_element`（命中后按 `Next(10) >= 8 - 冥想等级 - 集中加持 + 1` 调 `obtain_element(false)` 并 `LevelMagic(Meditation)`）；`obtain_element` 修正为 `player_skills.entry(..).or_default()`，首次收集会创建技能状态（原先 `get_mut` 为 None 导致丢失）。
+- `server/src/world.rs`：
+  - `player_range_attack`：接入 `range_focus_roll`、`apply_archer_state`（战斗模式伤害系数与 `LevelMagic(MentalState)`）、`CanFly` 目标校验、`chanceToHit = (100 - (100/9)*distance) * (focus?2:1)` 命中掷骰（未命中只广播 `DamageIndicator{kind:1}` 与提示），`ObjectRangeAttack` 携带 `spell=Focus`。
+  - 近战命中（怪物/玩家）与玩家受击（怪物 AI）处调用 `gather_element` / `counter_attack_cast`。
+- `server/src/magic.rs` 伤害结算：`apply_magic_damage_monster_with` 与 `apply_magic_damage_player_with` 命中后调用 `gather_element`（C# `HumanObject.Attacked` / `MonsterObject.Attacked`），玩家受击且未死亡时尝试 `counter_attack_cast`。
+- `common/src/data.rs`：`MonsterInfo` 新增 `cool_eye: u8` 并读取 `Monsters."反隐"` 列（C# `GameDataSqliteStore` 的 `MonsterCoolEye = "反隐"`）。
+- 测试：`magic_tests.rs` 新增 5 项（`battle_cry_uses_level_threshold_and_skips_cool_eye_monsters`、`portal_creates_spell_objects_and_pairs_teleport`、`counter_attack_strikes_back_when_player_is_hit`、`focus_and_meditation_roll_from_real_skills`、`fast_move_is_a_no_op_cast`）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **382** 项（client 102、common 56、guiedit 24、microgateway 30、server 156、tools 14）；`cargo check --workspace --tests` 无新增警告（仅既有 `Session.ip` 未读）。
+- 边界：`BattleCry` 的 `target.Target = player` 未建模；`player_range_attack` 仍为旧纵切伤害公式（未改 300ms 延时弹道）；召唤兽 `AliveTime`/同名 `Recall` 未落地；弓手箭矢 Buff（`VampireShot`/`PoisonShot`/`CrippleShot`）未接入远程普攻；客户端无武器技能开关 UI。
