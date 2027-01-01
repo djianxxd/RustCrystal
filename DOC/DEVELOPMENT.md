@@ -520,3 +520,13 @@ C# 真值源：`Settings.LoadMines`（`Server/Settings.cs:1927-1967`）——文
 - `server/src/state.rs`：`RuntimeState` 构造由 `default_mine_sets()` 改为 `load_mine_sets(root)`。
 - 测试：`common` 新增 `load_mine_sets_reads_mines_ini`（自定义值/产出段 255 终止/缺键回退默认）与 `load_mine_sets_falls_back_to_defaults_when_missing`；`server` 新增 `runtime_loads_mines_ini_config`（真实 `Configs/Mines.ini` 经 `test_guard` 加载断言）。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **395** 项（client 102、common 58、guiedit 24、microgateway 30、server 167、tools 14）。
+
+### 阶段 40 续八：弓手召唤兽 `AliveTime` 与同名 `Recall` 语义
+
+C# 真值源：`HumanObject.cs:6770-6774` 施法时 `AliveTime = Envir.Time + (Level*1500+15000)`（Vampire）`/+ (Level*2000+25000)`（Toad）`/+ (Level*1500+20000)`（Snake）；`VampireSpider/SpittingToad/CharmedSnake.Process` 自毁判定——主人不在同图 15 格内（`FindObject(Master.ObjectID,15)==null`）或 `Envir.Time > AliveTime` → `Die()`；`StoneTrap.Process:107-119` 用 `DieTime`（同图/超时/超 15 格任一即 `Die()`）；同名在场 `HumanObject.cs:6744-6746` → `DelayedType.Recall +500`（`PetRecall(target)` 直接 `Teleport(Master.CurrentMap, target.CurrentLocation)`）并 `monster.Target = target`。
+
+- `server/src/state.rs`：`Monster` 新增 `alive_until_ms: u64`（`0` = 无限期）；`RecallPet` 延时动作新增 `to: Option<(i32,i32)>`（`Some` 走弓手同名 `PetRecall(target)` 传送，`None` 走基类 `PetRecall()` 主人背后）。
+- `server/src/magic.rs`：`ArcherSummon` 结算把 `alive_until_ms`（石陷阱复用为 `DieTime` = `stonetrap_until_ms`）落到新宠物；同名分支改为结算时查场上真实宠物 id 并排队 `RecallPet{to: 目标位置}`（修复原先用 pending 克隆 `object_id: 0` 的笔误）；新召唤宠物对玩家目标写 `forced_target_session`（C# `monster.Target = target`）。
+- `server/src/world.rs`：召唤兽 AI 循环前置自毁判定——主人不在同图/距离超 15（切比雪夫）/超时 → `remove_monster` + 广播 `ObjectDied`/`ObjectRemove`；**顺手修复**：宠物段产生的广播原先只在怪物分片循环内 flush，图上无怪时滞留丢发，现在分片循环后兜底 flush。
+- 测试：`magic_tests.rs` 新增 `archer_summon_alive_time_recall_and_out_of_range_self_destruct`——召唤吸血蜘蛛断言 `alive_until_ms = Level*1500+15000`；超时 world tick 自毁并广播；同名在场施法结算为 `RecallPet{to: (25,20)}` 且传送到位；主人移出 15 格自毁。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **396** 项（client 102、common 58、guiedit 24、microgateway 30、server 168、tools 14）。

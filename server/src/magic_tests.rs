@@ -103,6 +103,7 @@
             route_point: 0, route_waiting: false, roam_at: None,
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
             forced_target_session: None,
+            alive_until_ms: 0,
             poisons: Vec::new(),
             shock_time_ms: 0,
             hallucination_time_ms: 0,
@@ -2384,7 +2385,7 @@
             assert_eq!(guard.pending_magic.len(), 1);
             assert_eq!(guard.pending_magic[0].due_ms, 15_500);
             assert!(matches!(guard.pending_magic[0].kind,
-                PendingMagicKind::RecallPet { pet_id: id } if id == pet_id),
+                PendingMagicKind::RecallPet { pet_id: id, .. } if id == pet_id),
                 "应生成 RecallPet: {:?}", guard.pending_magic[0].kind);
         }
         {
@@ -6027,6 +6028,116 @@
             "延时结算应广播伤害飘字");
     }
 
+
+    #[test]
+    fn archer_summon_alive_time_recall_and_out_of_range_self_destruct() {
+        // C# `HumanObject.cs:6770` Vampire `AliveTime = Envir.Time + (Level*1500 + 15000)`；
+        // `VampireSpider.Process:30-36`：主人不在同图 15 格内或超时 → `Die()`；
+        // 同名在场 `HumanObject.cs:6744-6746`：`DelayedType.Recall +500`（`PetRecall(target)`
+        // 传送到目标位置）并 `monster.Target = target`。
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(60, 60, &[]));
+            let mut c = base_character(1, "弓手", 4, 30, 20, 20);
+            c.magics.push(learned(132, 3));
+            rx = add_character(&mut guard, "archer", c, 1, 7);
+            guard.time_ms = 10_000;
+        }
+        // 1. 召唤吸血蜘蛛：alive_until_ms = 10_000 + 3*1500 + 15000 = 29_500。
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 132, direction: 2, target_id: 0, x: 21, y: 20, spell_target_lock: false,
+        });
+        let pet_id;
+        {
+            let mut guard = state.lock().unwrap();
+            assert!(matches!(guard.pending_magic[0].kind,
+                PendingMagicKind::ArcherSummon { alive_until_ms: 29_500, .. }),
+                "ArcherSummon 应携带 AliveTime：{:?}", guard.pending_magic[0].kind);
+            let (_, broadcast) = pump(&mut guard, 11_600);
+            let pets: Vec<_> = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(1)).cloned().collect();
+            assert_eq!(pets.len(), 1, "应生成 1 只宠物");
+            pet_id = pets[0].object_id;
+            assert_eq!(pets[0].name, "吸血蜘蛛");
+            assert_eq!(pets[0].alive_until_ms, 29_500, "AliveTime 应落到怪物状态");
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectMonster(_))));
+        }
+        // 2. AliveTime 到期：world tick 自毁并广播死亡/移除。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.time_ms = 29_600;
+        }
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.world.monsters.get(&pet_id).is_none(), "超时应自毁");
+            let msgs = drain(&rx);
+            assert!(msgs.iter().any(|m| matches!(m,
+                ServerMessage::ObjectDied { object_id, .. } if *object_id == pet_id)),
+                "自毁应广播 ObjectDied：{msgs:?}");
+            assert!(msgs.iter().any(|m| matches!(m,
+                ServerMessage::ObjectRemove { object_id } if *object_id == pet_id)));
+        }
+        // 3. 同名在场：施法转为 RecallPet（传送至目标位置）。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "archer", 1000);
+            guard.world.monsters.insert(2101, test_monster(2101, 25, 20, 5000, 0));
+            guard.time_ms = 30_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 132, direction: 2, target_id: 2101, x: 21, y: 20, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, broadcast) = pump(&mut guard, 31_300);
+            assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectMonster(_))),
+                "第二次召唤应生成实体");
+            let pets: Vec<_> = guard.world.monsters.values()
+                .filter(|m| m.is_pet && m.owner_session == Some(1)).cloned().collect();
+            assert_eq!(pets.len(), 1, "应重新生成一只吸血蜘蛛");
+            assert_eq!(pets[0].alive_until_ms, 30_000 + 3 * 1500 + 15_000,
+                "第二只宠物也应携带 AliveTime");
+        }
+        // 同名后再次施法：同名判定在 C# `CompleteMagic`（ArcherSummon 结算）时进行，
+        // 结算后转为 `RecallPet`（+500ms，传送至目标位置）。
+        {
+            let mut guard = state.lock().unwrap();
+            ready_caster(&mut guard, "archer", 1000);
+            guard.time_ms = 31_300;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: 132, direction: 2, target_id: 2101, x: 21, y: 20, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            let (_, _) = pump(&mut guard, 32_800);
+            assert!(matches!(&guard.pending_magic[0].kind,
+                PendingMagicKind::RecallPet { pet_id, to: Some((25, 20)) }
+                    if guard.world.monsters.get(pet_id).map(|m| m.is_pet).unwrap_or(false)),
+                "同名应生成带目标位置的 RecallPet：{:?}", guard.pending_magic[0].kind);
+            let (_, _) = pump(&mut guard, 33_400);
+            let pet = guard.world.monsters.values()
+                .find(|m| m.is_pet && m.owner_session == Some(1)).unwrap();
+            assert_eq!((pet.x, pet.y), (25, 20), "应传送到目标位置（PetRecall(target)）");
+        }
+        // 4. 主人移出 15 格：world tick 自毁。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("archer").unwrap().characters[0].x = 50;
+            guard.time_ms = 34_000;
+        }
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.world.monsters.values()
+                .any(|m| m.is_pet && m.owner_session == Some(1)) == false,
+                "主人超出 15 格应自毁");
+        }
+    }
 
     /// 构造挖矿测试环境：玩家 (20,20)、目标格 (21,20) 为矿墙、矿区配置可确定性命中。
     fn mining_setup(guard: &mut RuntimeState) {

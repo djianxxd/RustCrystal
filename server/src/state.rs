@@ -239,8 +239,10 @@ pub enum PendingMagicKind {
     Poisoning { target: MagicTargetRef, value: i32, shape: u8 },
     /// SummonSkeleton/Shinsu/HolyDeva：延时后在 `front` 生成宠物（`Map.cs:980-999`）。
     SummonPet { pet: Box<Monster>, front_x: i32, front_y: i32 },
-    /// 同名召唤兽在场时的 `Recall` 延时动作（`MonsterObject.PetRecall`）。
-    RecallPet { pet_id: u32 },
+    /// 召唤兽召回延时动作（`MonsterObject.PetRecall`）。
+    /// `to` 为 `Some((x,y))` 时按 C# 弓手召唤同名的 `PetRecall(target)` 直接传送到该位置；
+    /// `None` 时按基类 `PetRecall()` 召回主人背后。
+    RecallPet { pet_id: u32, to: Option<(i32, i32)> },
     /// Hiding：延时 500ms 给自己加隐身 Buff。
     Hiding { value: i32 },
     /// MassHiding：3×3 友方获取隐身 Buff。
@@ -996,6 +998,10 @@ pub struct Monster {
     /// 会话。AI 每帧按 `MonsterObject.Process:1325-1326` 校验——换图 / 不可攻击（隐身、
     /// 安全区等）/ 超出 `DataRange(16)` 时清除，否则跳过最近玩家选择直接锁定。
     pub forced_target_session: Option<u64>,
+    /// C# 弓手召唤兽的 `AliveTime`（VampireSpider/SpittingToad/SnakeTotem/CharmedSnake）
+    /// 或石陷阱的 `DieTime`：`!= 0` 且超过该时刻即自毁（`Die()`），`0` 表示无限期。
+    /// 主人不在同图或 15 格外同样自毁（见 world 召唤兽 AI）。
+    pub alive_until_ms: u64,
 }
 
 #[derive(Clone, Debug)]

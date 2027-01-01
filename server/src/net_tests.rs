@@ -3159,7 +3159,8 @@
                 route_waiting: false, roam_at: None,
                 enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
                 forced_target_session: None,
-            
+                alive_until_ms: 0,
+
                 poisons: Vec::new(),
                 shock_time_ms: 0,
                 hallucination_time_ms: 0,
@@ -3475,7 +3476,8 @@
             route_waiting: false, roam_at: None,
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
             forced_target_session: None,
-        
+            alive_until_ms: 0,
+
             poisons: Vec::new(),
             shock_time_ms: 0,
             hallucination_time_ms: 0,

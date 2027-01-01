@@ -302,6 +302,7 @@ pub(crate) fn build_monster(
         heal_time_ms: 0,
         operate_time_ms: 0,
         forced_target_session: None,
+        alive_until_ms: 0,
     }
 }
 
@@ -1832,6 +1833,39 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             .filter(|(_, m)| m.is_pet)
             .map(|(id, _)| *id).collect();
         for id in pet_ids {
+            // C# `VampireSpider/SpittingToad/CharmedSnake.Process` 与 `StoneTrap.Process:107-119`：
+            // 主人不在同图或 15 格外、或超过 `AliveTime`（石陷阱为 `DieTime`）→ `Die()`。
+            let expired = {
+                let Some(pet) = guard.world.monsters.get(&id) else { continue };
+                let mut self_destruct =
+                    pet.alive_until_ms != 0 && guard.time_ms > pet.alive_until_ms;
+                if !self_destruct {
+                    if let Some(owner_sid) = pet.owner_session {
+                        self_destruct = match crate::magic::get_character(&guard, owner_sid) {
+                            // 同图 15 格（切比雪夫距离）内有主人才存活；跨图即自毁
+                            //（C# `FindObject(Master.ObjectID, 15) == null`）。
+                            Some(owner) => owner.map != guard.current_map
+                                || (owner.x - pet.x).abs().max((owner.y - pet.y).abs()) > 15,
+                            // 主人下线：C# `Master` 已 Despawn，`FindObject` 找不到 → 自毁。
+                            None => true,
+                        };
+                    }
+                }
+                if self_destruct {
+                    Some((pet.x, pet.y, pet.direction, pet.name.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((x, y, dir, name)) = expired {
+                remove_monster(&mut guard, id);
+                broadcast.push(ServerMessage::ObjectDied {
+                    object_id: id, x, y, direction: dir, kind: 0,
+                });
+                broadcast.push(ServerMessage::ObjectRemove { object_id: id });
+                logs.push(format!("[召唤] 召唤兽 {name} 消散"));
+                continue;
+            }
             let snapshot = {
                 let Some(pet) = guard.world.monsters.get(&id) else { continue };
                 if crate::magic::monster_incapacitated(pet, guard.time_ms) { continue; }
@@ -1943,6 +1977,14 @@ fn tick_active(state: &SharedState) -> Vec<String> {
             &mut direct, &mut broadcast, &mut logs,
         );
         if !broadcast.is_empty() {
+            broadcast_locked(&mut guard, std::mem::take(&mut broadcast), None);
+        }
+    }
+    // 兜底：召唤兽自毁等宠物段产生的广播在无怪物分片（chunks 为空或提前中止）时
+    // 也必须发出，否则 ObjectDied/ObjectRemove 会滞留到下一次 tick。
+    if !broadcast.is_empty() {
+        let mut guard = state.lock_recover();
+        if guard.current_map == current_map {
             broadcast_locked(&mut guard, std::mem::take(&mut broadcast), None);
         }
     }

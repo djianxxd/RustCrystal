@@ -2070,7 +2070,7 @@ pub(crate) fn magic_cost(info: &MagicInfo, level: u8, spell: u8, stats: &Charact
     cost
 }
 
-fn get_character(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
+pub(crate) fn get_character(guard: &RuntimeState, session_id: u64) -> Option<&Character> {
     let session = guard.sessions.get(&session_id)?;
     if session.stage != Stage::Game {
         return None;
@@ -5876,8 +5876,25 @@ fn complete_taoist_magic(
             broadcast.push(packet);
             logs.push(format!("[技能] 召唤兽在 ({sx},{sy}) 出现"));
         }
-        PendingMagicKind::RecallPet { pet_id } => {
+        PendingMagicKind::RecallPet { pet_id, to } => {
             let pet_id = *pet_id;
+            // C# 弓手召唤同名分支的 `PetRecall(target)`：直接传送到目标位置（无 NoPets 检查）。
+            if let Some((tx, ty)) = *to {
+                let Some(pet) = guard.world.monsters.get(&pet_id) else { return };
+                let Some(owner_sid) = pet.owner_session else { return };
+                let Some(owner) = get_character(guard, owner_sid) else { return };
+                if owner.map != guard.current_map { return; }
+                let (ox, oy) = (pet.x, pet.y);
+                if let Some(pet) = guard.world.monsters.get_mut(&pet_id) {
+                    pet.x = tx;
+                    pet.y = ty;
+                }
+                guard.world.occupancy_move((ox, oy), (tx, ty));
+                if let Some(pet) = guard.world.monsters.get(&pet_id) {
+                    broadcast.push(world::monster_packet(pet));
+                }
+                return;
+            }
             let Some(pet) = guard.world.monsters.get(&pet_id) else { return };
             let Some(owner_sid) = pet.owner_session else { return };
             let Some(owner) = get_character(guard, owner_sid) else { return };
@@ -7241,7 +7258,7 @@ fn complete_warrior_magic(
             }
         }
         PendingMagicKind::ArcherSummon {
-            pet, front_x, front_y, stonetrap_until_ms, target, ..
+            pet, front_x, front_y, stonetrap_until_ms, alive_until_ms, target,
         } => {
             let Some((cx, cy)) = get_character(guard, pending.caster_session)
                 .filter(|c| !c.dead)
@@ -7262,9 +7279,28 @@ fn complete_warrior_magic(
                         && m.hp > 0 && m.name == name
                 });
                 if exists {
-                    // C#：同名召唤兽在场 → 改为 +500ms `DelayedType.Recall` 并设置 `Target`；
-                    // Rust 怪物无持久目标字段，此处直接返回。
-                    let _ = target;
+                    // C# `HumanObject.cs:6744-6746`：同名召唤兽在场 → `DelayedType.Recall`
+                    // +500ms（`PetRecall(target)` 传送到目标位置）并 `monster.Target = target`。
+                    let existing_id = guard.world.monsters.values()
+                        .find(|m| m.is_pet && m.owner_session == Some(pending.caster_session)
+                            && m.hp > 0 && m.name == name)
+                        .map(|m| m.object_id);
+                    let recall_to = target.as_ref().and_then(|t| target_position(guard, *t))
+                        .filter(|(map, _, _)| *map == guard.current_map)
+                        .map(|(_, x, y)| (x, y));
+                    if let Some(existing_id) = existing_id {
+                        guard.pending_magic.push(PendingMagic {
+                            due_ms: guard.time_ms + 500,
+                            map: pending.map.clone(),
+                            caster_session: pending.caster_session,
+                            caster_account: pending.caster_account.clone(),
+                            caster_index: pending.caster_index,
+                            caster_object_id: pending.caster_object_id,
+                            spell: pending.spell,
+                            level: pending.level,
+                            kind: PendingMagicKind::RecallPet { pet_id: existing_id, to: recall_to },
+                        });
+                    }
                     return;
                 }
                 if pet_count >= 2 {
@@ -7279,11 +7315,19 @@ fn complete_warrior_magic(
             let mut p = (**pet).clone();
             p.x = sx;
             p.y = sy;
+            // C# `HumanObject.cs:6770-6774`：Vampire/Toad/Snake 的 `AliveTime`；
+            // StoneTrap 复用为 `DieTime`（`StoneTrap.Process:113` 超时自毁）。
+            p.alive_until_ms = if is_stone { *stonetrap_until_ms } else { *alive_until_ms };
             p.wake_at = Instant::now() + std::time::Duration::from_millis(1000);
             p.enter_seq = guard.alloc_enter_seq();
             let oid = guard.world.next_object_id;
             guard.world.next_object_id += 1;
             p.object_id = oid;
+            // C# `HumanObject.cs:6748` 新召唤时 `monster.Target = target`：玩家目标以
+            // `forced_target_session` 承接（怪物目标由召唤兽 AI 就近攻击近似）。
+            if let Some(MagicTargetRef::Player(sid)) = target {
+                p.forced_target_session = Some(*sid);
+            }
             broadcast.push(world::monster_packet(&p));
             guard.world.monsters.insert(oid, p);
             guard.world.occupancy_add(sx, sy);
@@ -7761,6 +7805,7 @@ pub(crate) fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direc
         heal_time_ms: 0,
         operate_time_ms: 0,
         forced_target_session: None,
+        alive_until_ms: 0,
     }
 }
 
@@ -8086,7 +8131,7 @@ fn cast_taoist_spell(
                     && m.hp > 0 && m.name == pet_name)
                 .map(|m| m.object_id);
             if let Some(pet_id) = existing {
-                push_cast_pending(guard, ctx, PendingMagicKind::RecallPet { pet_id }, now + 500);
+                push_cast_pending(guard, ctx, PendingMagicKind::RecallPet { pet_id, to: None }, now + 500);
                 return;
             }
             let pet_count = guard.world.monsters.values()
@@ -9824,6 +9869,7 @@ fn legacy_effect(
                     heal_time_ms: 0,
                     operate_time_ms: 0,
                     forced_target_session: None,
+                    alive_until_ms: 0,
                 };
                 guard.world.monsters.insert(pet_id, pet);
                 guard.world.occupancy_add(sx, sy);
