@@ -6528,8 +6528,12 @@ fn complete_warrior_magic(
                             if cool_eye == 100 {
                                 continue;
                             }
-                            // C# `target.Target = player; target.OperateTime = 0;`
-                            // Rust 怪物 AI 逐帧按最近玩家选目标，这里保留 `OperateTime = 0` 唤醒语义。
+                            // C# `target.Target = player; target.OperateTime = 0;`：
+                            // 强制锁定施法者（AI 侧按 `MonsterObject.Process:1325-1326` 校验，
+                            // 换图/不可攻/超 DataRange 时清除），并唤醒怪物立即行动。
+                            if let Some(m) = guard.world.monsters.get_mut(&id) {
+                                m.forced_target_session = Some(pending.caster_session);
+                            }
                             reset_operate_time(guard, target);
                             train = true;
                         }
@@ -7756,6 +7760,7 @@ pub(crate) fn build_pet(info: &MonsterInfo, owner_session: u64, level: u8, direc
         heal_amount: 0,
         heal_time_ms: 0,
         operate_time_ms: 0,
+        forced_target_session: None,
     }
 }
 
@@ -9818,6 +9823,7 @@ fn legacy_effect(
                     heal_amount: 0,
                     heal_time_ms: 0,
                     operate_time_ms: 0,
+                    forced_target_session: None,
                 };
                 guard.world.monsters.insert(pet_id, pet);
                 guard.world.occupancy_add(sx, sy);

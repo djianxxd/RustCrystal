@@ -102,6 +102,7 @@
             is_pet: false, owner_session: None, pet_level: 0, max_pet_level: 0, pet_experience: 0, route: Vec::new(),
             route_point: 0, route_waiting: false, roam_at: None,
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
+            forced_target_session: None,
             poisons: Vec::new(),
             shock_time_ms: 0,
             hallucination_time_ms: 0,
@@ -5634,6 +5635,68 @@
             pump(&mut guard, 6_500);
             assert_eq!(guard.world.monsters.get(&2001).unwrap().operate_time_ms, 555,
                 "未过战吼阈值时不应影响怪物");
+        }
+    }
+
+    #[test]
+    fn battle_cry_locks_monster_target_until_out_of_data_range() {
+        // C# `Map.cs:2348` `target.Target = player`；`MonsterObject.Process:1325-1326`
+        // 校验：换图 / `!IsAttackTarget` / 超出 `DataRange(16)` 时清除，否则持续锁定
+        // （`ProcessRoam:1954` 有目标不巡逻，`ProcessTarget` 追击该玩家）。
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let _rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let mut c = base_character(1, "战吼", 0, 19, 20, 20);
+            c.mp = 1000;
+            c.magics.push(learned(spell::BATTLE_CRY, 3));
+            _rx = add_character(&mut guard, "cry", c, 1, 7);
+            let mut normal = test_monster(2001, 21, 20, 500, 0);
+            normal.operate_time_ms = 777;
+            // 冻结本 tick 的行动/攻击计时，先只结算战吼排定的延时。
+            let now = std::time::Instant::now();
+            normal.last_move = Some(now);
+            normal.last_attack = Some(now);
+            guard.world.monsters.insert(2001, normal);
+            guard.time_ms = 5_000;
+        }
+        cast_magic(&state, &logs, 1, CastRequest {
+            spell: spell::BATTLE_CRY, direction: 2, target_id: 0, x: 0, y: 0, spell_target_lock: false,
+        });
+        {
+            let mut guard = state.lock().unwrap();
+            guard.rng = seed_for_mod_at(100, 0, |r| r <= 30);
+            pump(&mut guard, 5_500);
+            assert_eq!(guard.world.monsters.get(&2001).unwrap().forced_target_session, Some(1),
+                "战吼命中应把施法者会话写入怪物锁定目标（C# target.Target = player）");
+        }
+        // 施法者走出怪物视野(8)但留在 DataRange(16) 内：锁定目标不因视野失效而清除，
+        // 怪物应持续追击（正常 AI 在此距离根本不会选中施法者）。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.accounts.get_mut("cry").unwrap().characters[0].x = 10;
+            guard.world.monsters.get_mut(&2001).unwrap().last_move = None;
+        }
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            let m = guard.world.monsters.get(&2001).unwrap();
+            assert_eq!((m.x, m.direction), (20, 6),
+                "锁定目标应向施法者(10,20)方向追击一步（向西=6）");
+            assert_eq!(m.forced_target_session, Some(1), "追击中锁定保持");
+        }
+        // 锁定目标超出 DataRange(16)：按 `Process:1325-1326` 清除。
+        {
+            let mut guard = state.lock().unwrap();
+            guard.world.monsters.get_mut(&2001).unwrap().x = 38;
+        }
+        let _ = crate::world::tick(&state);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.world.monsters.get(&2001).unwrap().forced_target_session, None,
+                "距离超过 DataRange(16) 的锁定目标应被清除");
         }
     }
 

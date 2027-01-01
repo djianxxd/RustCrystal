@@ -501,3 +501,13 @@ C# 真值源：`Stat.MineRatePercent = 103`（`Shared/Data/Stat.cs:138`）；来
 - `server/src/world.rs`：`mining_attempt` 产出掷骰改为 `guard.derived_stats(...).mine_rate_percent` 真实值，替换原硬编码 0。
 - 测试：`magic_tests.rs` 新增 `mining_payout_applies_mine_rate_percent_bonus`——矿区 `drop_rate=50` + 携带 `stats[(103,50)]` 的 Buff 断言聚合值 50 且产出必中（50+50=100，无 Buff 时为概率段）。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **391** 项（client 102、common 56、guiedit 24、microgateway 30、server 165、tools 14）。
+
+### 阶段 40 续六：`BattleCry` 怪物目标锁定（`MonsterObject.Target`）
+
+C# 真值源：`Map.cs:2348` 战吼命中怪物时 `target.Target = player; target.OperateTime = 0;`；目标生命周期由 `MonsterObject.Process:1325-1326` 管理——`Target.CurrentMap != CurrentMap || !Target.IsAttackTarget(this) || !Functions.InRange(CurrentLocation, Target.CurrentLocation, Globals.DataRange)` 时清除，否则 `ProcessSearch` 大概率保持、`ProcessRoam:1954` 有目标不巡逻、`ProcessTarget` 持续追击。
+
+- `server/src/state.rs`：`Monster` 新增 `forced_target_session: Option<u64>`（C# `MonsterObject.Target`，仅建模玩家目标；6 处构造点同步）。
+- `server/src/magic.rs`：`LionRoar { battle_cry: true }` 分支命中怪物时写入 `m.forced_target_session = Some(施法者会话)`（保留既有 `reset_operate_time`）。
+- `server/src/world.rs`：`process_monster_batch` 目标选择前置锁定校验——不在同图玩家列表（换图/下线）、隐身、安全区、守卫不可攻击平民或超出 `DATA_RANGE(16)` 时清除并回退最近玩家选择；有效则无视怪物 `view` 直接锁定（C# 校验用 `DataRange` 而非 `ViewRange`，战吼可把视野外的怪拉过来）。简化：C# `ProcessSearch` 的 `Next(3)==0` 换目标随机未建模，锁定期间保持不变（`FindTarget` 本身也偏向最近玩家，差异极小）。
+- 测试：`magic_tests.rs` 新增 `battle_cry_locks_monster_target_until_out_of_data_range`——战吼后 `forced_target_session == 施法者会话`；施法者走出视野(8)但留在 16 内时怪物仍追击一步（向西 6）；怪物移到 28 格外后下一 tick 锁定清除。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **392** 项（client 102、common 56、guiedit 24、microgateway 30、server 166、tools 14）。

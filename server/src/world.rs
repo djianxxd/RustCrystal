@@ -301,6 +301,7 @@ pub(crate) fn build_monster(
         heal_amount: 0,
         heal_time_ms: 0,
         operate_time_ms: 0,
+        forced_target_session: None,
     }
 }
 
@@ -1995,19 +1996,37 @@ fn process_monster_batch(
             (m.x, m.y, m.view, m.direction, m.min_dc, m.max_dc, m.level, m.ai,
              m.last_attack, m.spawn.x, m.spawn.y, m.spawn.spread,
              m.last_move, m.attack_speed_ms, m.move_speed_ms,
-             !m.route.is_empty(), m.roam_at)
+             !m.route.is_empty(), m.roam_at, m.forced_target_session)
         };
         let (mx, my, view, _old_dir, min_dc, max_dc, monster_level, ai, last_attack,
              sx, sy, spread, last_move, attack_speed_ms, move_speed_ms,
-             has_route, roam_at) = snapshot;
+             has_route, roam_at, forced_target_session) = snapshot;
 
-        let target = players.iter()
+        // C# `MonsterObject.Process:1325-1326`：锁定目标在换图（不在同图玩家列表）、
+        // `!Target.IsAttackTarget(this)`（隐身/安全区等）或超出 `DataRange(16)` 时清除；
+        // 否则直接锁定该玩家（`ProcessRoam:1954` 有目标不巡逻，`ProcessSearch` 大概率保持）。
+        let forced_target = forced_target_session.and_then(|sid| {
+            let found = players.iter().find(|(s, ..)| *s == sid).copied();
+            let valid = found.map(|(_, _, px, py, pk)| {
+                (mx - px).abs().max((my - py).abs()) <= crate::magic::DATA_RANGE
+                    && !hidden_players.contains(&sid)
+                    && monster_can_target_player(
+                        ai, pk, crate::pk::in_safe_zone(guard, current_map, px, py))
+            }).unwrap_or(false);
+            valid.then_some(found).flatten()
+        });
+        if forced_target_session.is_some() && forced_target.is_none() {
+            if let Some(m) = guard.world.monsters.get_mut(&id) {
+                m.forced_target_session = None;
+            }
+        }
+        let target = forced_target.or_else(|| players.iter()
             .filter(|(sid, _, px, py, pk)| !hidden_players.contains(sid)
                 && (mx - *px).abs().max((my - *py).abs()) <= view
                 && monster_can_target_player(
                     ai, *pk, crate::pk::in_safe_zone(guard, current_map, *px, *py)))
             .min_by_key(|(_, _, px, py, _)| (mx - *px).abs() + (my - *py).abs())
-            .copied();
+            .copied());
         // 最近玩家距离：远处怪物不做无意义的空闲巡逻（节省全图几千只怪的 AI/广播）。
         let nearest_player = players.iter()
             .map(|(_, _, px, py, _)| (mx - *px).abs().max((my - *py).abs()))

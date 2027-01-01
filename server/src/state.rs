@@ -992,6 +992,10 @@ pub struct Monster {
     pub heal_time_ms: u64,
     /// C# `MapObject.OperateTime`（`= 0` 表示立刻可行动）。
     pub operate_time_ms: u64,
+    /// C# `MonsterObject.Target`（BattleCry 的 `target.Target = player`）：强制锁定的玩家
+    /// 会话。AI 每帧按 `MonsterObject.Process:1325-1326` 校验——换图 / 不可攻击（隐身、
+    /// 安全区等）/ 超出 `DataRange(16)` 时清除，否则跳过最近玩家选择直接锁定。
+    pub forced_target_session: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

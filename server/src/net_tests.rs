@@ -3158,6 +3158,7 @@
                 is_pet: false, owner_session: None, pet_level: 0, max_pet_level: 0, pet_experience: 0, route: Vec::new(), route_point: 0,
                 route_waiting: false, roam_at: None,
                 enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
+                forced_target_session: None,
             
                 poisons: Vec::new(),
                 shock_time_ms: 0,
@@ -3473,6 +3474,7 @@
             is_pet: false, owner_session: None, route: Vec::new(), route_point: 0,
             route_waiting: false, roam_at: None,
             enter_seq: 0, heal_amount: 0, heal_time_ms: 0, operate_time_ms: 0,
+            forced_target_session: None,
         
             poisons: Vec::new(),
             shock_time_ms: 0,
