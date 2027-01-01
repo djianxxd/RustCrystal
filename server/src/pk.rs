@@ -693,54 +693,6 @@ pub fn cancel_reincarnation(state: &SharedState, session_id: u64) {
     }
 }
 
-/// 供 `world.rs` 玩家攻击玩家时复用：C# `GetAttackPower` + `GetArmour(ACAgility)` 命中判定。
-/// 返回 `Some(伤害)` 或 `None`（未命中）。
-pub fn player_melee_damage(guard: &mut RuntimeState, attacker_sid: u64, victim_sid: u64) -> Option<i32> {
-    let a_stats = character_of(guard, attacker_sid).map(|c| guard.derived_stats(c))?;
-    let v_stats = character_of(guard, victim_sid).map(|c| guard.derived_stats(c))?;
-    let (v_armour_rate, v_damage_rate) = character_of(guard, victim_sid)
-        .map(|c| (crate::magic::player_armour_rate(&c.poisons),
-                  crate::magic::player_damage_rate(&c.poisons)))
-        .unwrap_or((1.0, 1.0));
-    // C# MapObject.GetArmour(DefenceType.ACAgility)：Random.Next(Agility + 1) > Accuracy → Miss
-    let dodge = (guard.rand() as i32 % (v_stats.agility.max(0) + 1)) > a_stats.accuracy;
-    if dodge {
-        return None;
-    }
-    let damage_base = if a_stats.min_dc > a_stats.max_dc {
-        a_stats.min_dc
-    } else if a_stats.min_dc == a_stats.max_dc {
-        a_stats.min_dc
-    } else {
-        guard.rand_between(a_stats.min_dc, a_stats.max_dc)
-    };
-    let armour = if v_stats.min_ac > v_stats.max_ac {
-        v_stats.min_ac
-    } else {
-        guard.rand_between(v_stats.min_ac, v_stats.max_ac)
-    };
-    // 红毒降低受害者护甲、麻痹提高受害者受到的伤害（C# `Attacked` 的 ArmourRate/DamageRate）。
-    let armour = (armour as f32 * v_armour_rate) as i32;
-    let damage_base = (damage_base as f32 * v_damage_rate) as i32;
-    // C# HumanObject.Attacked：先算暴击加成（基于传入伤害），再与护甲比较，
-    // armour >= damage 时广播 Miss 且 return 0（不扣血）。
-    let mut damage = damage_base;
-    // C# `HumanObject.cs:7220-7224`：MagicShield / ElementalBarrier 的伤害减免
-    // 在护甲比较与暴击结算之前套用到 damage 上。
-    let dr = v_stats.damage_reduction_percent;
-    if dr != 0 {
-        damage -= (damage * dr) / 100;
-    }
-    if a_stats.crit > 0 && (guard.rand() as i32 % 100) < a_stats.crit {
-        damage += (damage as f64 * (a_stats.crit_damage.max(100) as f64 / 100.0)).floor() as i32;
-    }
-    let damage = damage - armour;
-    if damage <= 0 {
-        return None;
-    }
-    Some(damage)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

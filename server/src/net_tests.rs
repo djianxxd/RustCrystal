@@ -308,17 +308,21 @@
             let grid = guard.grid.clone().expect("地图网格应已加载");
             let around: [(u8, i32, i32); 4] = [(2, 1, 0), (6, -1, 0), (4, 0, 1), (0, 0, -1)];
             let mut chosen = None;
-            // 中立守卫不可被攻击，不能作为战斗测试目标。
+            // 中立守卫不可被攻击，不能作为战斗测试目标；两段式延时结算走
+            // `IsAttackTarget`（安全区互不可攻），所以还要避开安全区内的怪与落点。
+            let map_name = guard.current_map.clone();
             for monster in guard.world.monsters.values().filter(|m| !rustcrystal_common::data::is_guard_ai(m.ai)) {
+                if crate::pk::in_safe_zone(&guard, &map_name, monster.x, monster.y) { continue; }
                 for (_dir, dx, dy) in around {
                     let (px, py) = (monster.x + dx, monster.y + dy);
                     if !grid.is_walkable(px, py) { continue; }
+                    if crate::pk::in_safe_zone(&guard, &map_name, px, py) { continue; }
                     for (wdir, wdx, wdy) in around {
                         let (wx, wy) = (px + wdx, py + wdy);
-                        if grid.is_walkable(wx, wy) {
-                            chosen = Some((px, py, direction_to(-dx, -dy), wdir, wx, wy));
-                            break;
-                        }
+                        if !grid.is_walkable(wx, wy) { continue; }
+                        if crate::pk::in_safe_zone(&guard, &map_name, wx, wy) { continue; }
+                        chosen = Some((px, py, direction_to(-dx, -dy), wdir, wx, wy));
+                        break;
                     }
                     if chosen.is_some() { break; }
                 }
@@ -334,8 +338,13 @@
             (px, py, adir, wdir, wx, wy)
         };
         peer.send(ClientMessage::Attack { direction: attack_direction, spell: 0 });
+        // 近战普攻为两段式（C# `DelayedType.Damage` +300ms）：伤害由世界 tick 延时结算，
+        // 推进两个 tick 让 +300ms 的 `WeaponDamage` 到期（tick 粒度 250ms）。
+        crate::world::tick(&state);
+        crate::world::tick(&state);
         let mut hit = false;
-        for _ in 0..40 {
+        // 两段式后伤害包排在世界 tick 的视野同步包之后，窗口需更大。
+        for _ in 0..600 {
             match peer.recv() {
                 ServerMessage::DamageIndicator { .. }
                 | ServerMessage::GainExperience { .. } => {

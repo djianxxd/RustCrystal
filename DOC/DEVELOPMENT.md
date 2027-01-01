@@ -454,3 +454,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - 箭矢 Buff 链路核对：阶段 40 已实现的 `VampireShot(133)`/`PoisonShot(135)`（命中后 `Next(20)>=8` 即 40% 上 `VampireShot/PoisonShot` Buff，时长 `5+5*Level` 秒）、`CrippleShot(136)`（3×3 消耗 Buff：吸血 Buff 追加 MAC 伤害 + `VampAmount` 回复、绿毒 Buff 对 3×3 施加 `Duration=(value*2)+(Level+1)*7` 绿毒）、`OneWithNature(139)`（5×5 消耗 Buff 后 1 秒过期）均与 C# `HumanObject.CompleteMagic:6605-6712` / `Map.cs:2162-2240` 一致，无代码改动；C# 远程普攻本体不消费箭矢 Buff（仅上述技能消费），故 `player_range_attack` 无需接入。
 - 测试：`magic_tests.rs` 新增 3 项——`ranged_attack_queues_two_stage_delayed_damage`（真实弓装备，排 `distance*50+550` 延时、命中前无 `ObjectStruck`）、`ranged_delayed_damage_resolves_with_ac_agility`（pump 后扣血 + `ObjectStruck`/`DamageIndicator`）、`ranged_miss_resolves_as_delayed_indicator`（Miss 飘字且不扣血）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **385** 项（client 102、common 56、guiedit 24、microgateway 30、server 159、tools 14）。
 - 边界：近战普攻本体仍为旧纵切伤害公式（未改 300ms `DelayedType.Damage` 两段式）；延时分辨率受世界 tick 250ms 粒度限制；`RangedDamage` 的 `damageWeapon` 扣持久沿用 `damage_weapon` 的 1/7 随机（与近战共用）。
+
+## 近战普攻两段式延时结算（2027-01-01 续三）
+
+- `server/src/state.rs`：`PendingMagicKind::RangedDamage` 更名为 `WeaponDamage`（近战 `Attack:3246-3253` +300ms 与远程 `RangeAttack` +`distance*50+550ms` 共用；注释同步）。
+- `server/src/world.rs` `player_attack` 重写为两段式：
+  - **攻击时即时生效**（与 C# 一致）：武器技能解析 `resolve_weapon_attack`（开关/蓝量/攻杀自动开启/隐身月光·暗影加成）、`ObjectAttack` 广播、冷却、被动 `apply_weapon_attack_passives`（不死系圣属性、`FatalSword` 掷骰与 `GetDamage`、`MPEater` 累计/触发吸蓝、`Hemorrhage` 累计/触发流血毒）、DoubleSlash/TwinDrakeBlade 的 +400ms `WeaponFinalHit` 二段排队；
+  - **延时结算**：命中目标（怪物或玩家）即排 `due_ms = time + 300` 的 `WeaponDamage`（新辅助 `queue_weapon_damage`），不再即时扣血/广播 `ObjectStruck`/`DamageIndicator`/`ObjectHealth`、不再即时处理死亡掉落/经验/吸血/PK；
+  - 删除旧纵切伤害公式（`+2+level*2+rand(0,3)`、防御直接相减、暴击倍率）——伤害数值 = 被动修正后的 `weapon_hit.power`，护甲/闪避/暴击/毒速率全部由延时结算的 `apply_magic_damage_*_with`（即 C# `Attacked`）处理；
+  - PvP 分支删除 `pk::player_melee_damage` 即时命中路径（该函数一并删除），闪避/护甲/PK 染名/死亡掉落/受击缩短护盾/`CounterAttack` 全部由延时 `apply_magic_damage_player_with` 完成；
+  - 剑术范围清扫（Thrusting/HalfMoon/CrossHalfMoon 无正面目标）按 C# `Attack:3256-3341` 保持即时结算；
+  - 攻击函数尾部的立即扣武器持久调用移除（改由 `WeaponDamage` 结算命中后扣）。
+- `server/src/magic.rs`：`WeaponDamage` 分支（原 `RangedDamage`）新增装备吸血（`hp_steal`，Rust 扩展）——按实际结算伤害比例回复并发 `HealthChanged`；`pk.rs` 删除仅剩单一调用者的 `player_melee_damage`。
+- 测试：`magic_tests.rs` 新增 `melee_attack_queues_delayed_two_stage_damage`（`player_attack` 后 `pending_magic` 恰 1 条 `due_ms = time+300`、结算前不扣血且无 `ObjectStruck`、pump 后扣血并广播 `ObjectStruck`/`DamageIndicator`）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **386** 项（client 102、common 56、guiedit 24、microgateway 30、server 160、tools 14）。
+- `net_tests.rs` `login_select_enter_game_flow`：攻击断言前推进两个世界 tick（延时结算需要）；选怪/落点避开安全区与守卫——两段式结算走 `IsAttackTarget`（`monster_is_attack_target` 的安全区互不可攻规则），这是相对旧即时路径的**行为修正**（旧路径绕过了安全区判定）；测试选到安全区内的怪会静默不结算，属正确行为。
+- 行为影响：近战/远程普攻伤害现在尊重 `IsAttackTarget`（安全区、怪物出生保护等在结算时判定），与 C# `CompleteAttack` 一致；伤害数值从旧纵切公式改为"攻击力掷骰 + 被动修正"后由 `Attacked` 结算护甲/闪避/暴击，同级怪的实结伤害与原版更接近。
+- 边界：延时分辨率受世界 tick 250ms 粒度限制；`Attack` 的挖矿（Mining）分支仍未实现；装备吸血现为近战/远程命中结算通用（原先仅近战）。

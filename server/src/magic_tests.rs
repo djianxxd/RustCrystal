@@ -5840,7 +5840,7 @@
             "延时弹道应为 distance*50 + 550（C# 每 50ms/步 + 500 + 50）");
         assert_eq!(pending.map, "0", "延时动作应挂在施法地图");
         assert!(matches!(pending.kind,
-            crate::state::PendingMagicKind::RangedDamage { .. }
+            crate::state::PendingMagicKind::WeaponDamage { .. }
             | crate::state::PendingMagicKind::RangedMiss { .. }),
             "应排入 RangedDamage/RangedMiss，实际 {:?}", pending.kind);
         let msgs = drain(&rx);
@@ -5873,7 +5873,7 @@
             caster_object_id: 7,
             spell: 0,
             level: 0,
-            kind: crate::state::PendingMagicKind::RangedDamage {
+            kind: crate::state::PendingMagicKind::WeaponDamage {
                 target: crate::state::MagicTargetRef::Monster(2101),
                 x: 20, y: 21, damage: 100,
             },
@@ -5921,3 +5921,46 @@
         assert_eq!(guard.world.monsters.get(&2101).unwrap().hp, 5000,
             "未命中不应造成伤害");
     }
+
+    #[test]
+    fn melee_attack_queues_delayed_two_stage_damage() {
+        // C# `HumanObject.Attack:3246-3253`：命中排 `DelayedType.Damage`（+300ms，
+        // `ACAgility` + damageWeapon=true），由 `CompleteAttack` 延时结算。
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.grid = Some(test_grid(40, 40, &[]));
+            let c = base_character(1, "战士", 0, 35, 20, 20);
+            rx = add_character(&mut guard, "warrior", c, 1, 7);
+            guard.world.monsters.insert(2101, test_monster(2101, 21, 20, 5000, 0));
+            guard.time_ms = 10_000;
+        }
+        crate::world::player_attack(&state, &logs, 1, 2, 0);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1, "近战普攻应排入一条延时伤害");
+            let p = &guard.pending_magic[0];
+            assert_eq!(p.due_ms, 10_300, "近战应排 +300ms DelayedType.Damage");
+            assert!(matches!(p.kind, crate::state::PendingMagicKind::WeaponDamage { .. }));
+            assert_eq!(guard.world.monsters.get(&2101).unwrap().hp, 5000,
+                "两段式：结算前不应扣血");
+        }
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::ObjectAttack { .. })),
+            "攻击动作应立即广播: {msgs:?}");
+        assert!(msgs.iter().all(|m| !matches!(m, ServerMessage::ObjectStruck { .. })),
+            "受击应延时到 CompleteAttack 才广播");
+        let mut guard = state.lock().unwrap();
+        let (_, broadcast) = pump(&mut guard, 10_600);
+        assert!(guard.world.monsters.get(&2101).map(|m| m.hp).unwrap_or(5000) < 5000,
+            "延时结算应造成 AC 伤害");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::ObjectStruck { object_id: 2101, .. })),
+            "延时结算应广播 ObjectStruck");
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::DamageIndicator { object_id: 2101, kind: 0, .. })),
+            "延时结算应广播伤害飘字");
+    }
+

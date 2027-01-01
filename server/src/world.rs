@@ -1219,7 +1219,6 @@ pub fn player_attack(
     }
     let mut to_session: Vec<(u64, ServerMessage)> = Vec::new();
     let mut broadcast: Vec<ServerMessage> = Vec::new();
-    let mut hit_name = None;
 
     {
         let mut guard = state.lock_recover();
@@ -1234,15 +1233,14 @@ pub fn player_attack(
             }
             (session.object_id, session.account.clone(), session.char_index)
         };
-        let (px, py, level, attack_range, effects) = {
+        let (px, py, attack_range, effects) = {
             let Some(character) = account.as_ref()
                 .and_then(|name| guard.accounts.get(name))
                 .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
             else { return };
             if character.dead { return; } // C# CanAttack：Dead 不可攻击
             let effects = guard.derived_stats(character);
-            (character.x, character.y, character.level,
-             (effects.min_dc, effects.max_dc), effects)
+            (character.x, character.y, (effects.min_dc, effects.max_dc), effects)
         };
         // C# `HumanObject.Attack:2937-3042`：武器技能解析（开关/蓝量/攻杀自动开启/隐身加成）。
         let weapon = match crate::magic::resolve_weapon_attack(
@@ -1260,8 +1258,6 @@ pub fn player_attack(
         if let Some(map) = guard.character_map(session_id) {
             guard.activate_world(&map);
         }
-        let player_name = account.clone().unwrap_or_else(|| format!("玩家{session_id}"));
-        let max_hp = effects.max_hp;
         let (dx, dy) = step(direction);
         let (tx, ty) = (px + dx, py + dy);
 
@@ -1291,213 +1287,44 @@ pub fn player_attack(
         } else { None };
         if let Some(target_id) = target {
             let target_ref = crate::state::MagicTargetRef::Monster(target_id);
-            let (damage, exp_gain, monster_name, monster_hp, monster_dir, monster_x,
-                 monster_y, monster_level, monster_rarity, dead, fatal_sword) = {
-                let (monster_level, mut defence, armour_rate, damage_rate) = {
-                    let monster = guard.world.monsters.get(&target_id).unwrap();
-                    (monster.level, monster.min_ac.max(0).min(30),
-                     crate::magic::monster_armour_rate(&monster.poisons),
-                     crate::magic::monster_damage_rate(&monster.poisons))
-                };
-                let (min_dc, max_dc) = attack_range;
-                let hit = if max_dc > min_dc && max_dc < 500 {
-                    guard.rand_between(min_dc, max_dc)
-                } else {
-                    min_dc.max(1)
-                } + damage_bonus;
-                // C# `HumanObject.Attack:3080-3253`：不死系圣属性、FatalSword / MPEater /
-                // Hemorrhage 与武器技能 `GetDamage` 修正。
-                let weapon_hit = crate::magic::apply_weapon_attack_passives(
-                    &mut guard, session_id, spell, target_ref, hit,
-                    &mut to_session, &mut broadcast,
-                );
-                // `FatalSword` 生效时 `CompleteAttack` 把防御降为 `DefenceType.Agility`（无护甲）。
-                if weapon_hit.fatal_sword {
-                    defence = 0;
-                }
-                let defence = (defence as f32 * armour_rate) as i32;
-                let mut damage = (weapon_hit.power + 2 + level as i32 * 2
-                    + guard.rand_between(0, 3) - defence).max(1);
-                damage = (damage as f32 * damage_rate) as i32;
-                if effects.crit > 0 && guard.rand() as i32 % 100 < effects.crit {
-                    damage *= 2;
-                }
-                let monster = guard.world.monsters.get_mut(&target_id).unwrap();
-                let max_hp = monster.max_hp;
-                monster.hp = (monster.hp - damage).max(0);
-                let dead = monster.hp <= 0;
-                let info = (
-                    damage,
-                    if dead { monster.exp } else { 0 },
-                    monster.name.clone(),
-                    monster.hp,
-                    monster.direction,
-                    monster.x,
-                    monster.y,
-                    monster_level,
-                    monster.rarity,
-                    dead,
-                    weapon_hit.fatal_sword,
-                );
-                if !dead {
-                    // 存活怪物下发当前血量，客户端血条与服务端一致（原版 ObjectHealth 语义）。
-                    broadcast.push(ServerMessage::ObjectHealth {
-                        object_id: target_id,
-                        percent: (monster.hp * 100 / max_hp.max(1)).clamp(0, 100) as u8,
-                        expire: 0,
-                    });
-                }
-                info
-            };
-            crate::magic::confirm_weapon_hit(
-                &mut guard, session_id, target_ref, fatal_sword, true,
+            let (mx, my) = guard.world.monsters.get(&target_id)
+                .map(|m| (m.x, m.y)).unwrap_or((tx, ty));
+            let (min_dc, max_dc) = attack_range;
+            let hit = if max_dc > min_dc && max_dc < 500 {
+                guard.rand_between(min_dc, max_dc)
+            } else {
+                min_dc.max(1)
+            } + damage_bonus;
+            // C# `HumanObject.Attack:3080-3253`：不死系圣属性、FatalSword / MPEater /
+            // Hemorrhage 与武器技能 `GetDamage` 修正（被动即时生效，DoubleSlash/
+            // TwinDrakeBlade 的 +400ms 二段由 `apply_weapon_attack_passives` 内排队）。
+            let weapon_hit = crate::magic::apply_weapon_attack_passives(
+                &mut guard, session_id, spell, target_ref, hit,
                 &mut to_session, &mut broadcast,
             );
-            // C# `MonsterObject.Attacked`（`MonsterObject.cs:2783`）：命中后攻击者收集元素球。
-            crate::magic::gather_element(
-                &mut guard, session_id, &mut to_session, &mut broadcast,
-            );
-            broadcast.push(ServerMessage::ObjectStruck {
-                object_id: target_id,
-                attacker_id: object_id,
-                x: monster_x,
-                y: monster_y,
-                direction: monster_dir,
-            });
-            broadcast.push(ServerMessage::DamageIndicator {
-                damage,
-                kind: 0,
-                object_id: target_id,
-            });
-            if dead {
-                // 死亡立即下榜并归还刷怪点名额，补刷由该点计时器按新 object_id 生成。
-                remove_monster(&mut guard, target_id);
-                broadcast.push(ServerMessage::ObjectDied {
-                    object_id: target_id, x: monster_x, y: monster_y, direction: monster_dir, kind: 0,
-                });
-                broadcast.push(ServerMessage::ObjectRemove { object_id: target_id });
-                // 按怪物的掉落文件掷骰，生成地面物品并广播。
-                crate::items::roll_drops(&mut guard, &monster_name, monster_x, monster_y,
-                    effects.luck, monster_level, monster_rarity, &mut broadcast);
-                hit_name = Some(format!("{player_name} 击杀了 {monster_name}，获得 {exp_gain} 经验"));
-            } else {
-                to_session.push((session_id, ServerMessage::Chat {
-                    message: format!("命中 {monster_name}，造成 {damage} 伤害（剩余 {monster_hp}）"),
-                    chat_type: 1,
-                }));
-            }
-            if let Some(character) = account.as_ref()
-                .and_then(|name| guard.accounts.get_mut(name))
-                .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == char_index))
-            {
-                if effects.lifesteal > 0 {
-                    let heal = (damage as i64 * effects.lifesteal as i64 / 100).max(1) as i32;
-                    character.hp = (character.hp + heal).min(max_hp);
-                    to_session.push((session_id, ServerMessage::HealthChanged {
-                        hp: character.hp, mp: character.mp,
-                    }));
-                }
-            }
-            if exp_gain > 0 {
-                if let Some(acc) = account.as_deref() {
-                    let outcome = crate::items::grant_exp(
-                        &mut guard, acc, char_index.unwrap_or(0), object_id, exp_gain,
-                    );
-                    for message in outcome.messages {
-                        to_session.push((session_id, message));
-                    }
-                    broadcast.extend(outcome.broadcast);
-                }
-            }
+            // C# `Attack:3246-3253`：排 `DelayedType.Damage`（+300ms，`ACAgility` +
+            // damageWeapon=true），由 `CompleteAttack` 延时结算（扣血/暴击/护甲、
+            // 掉落经验、`Fencing/SpiritSword` 训练、武器持久、`GatherElement`）。
+            queue_weapon_damage(&mut guard, session_id, &account, char_index, object_id,
+                target_ref, mx, my, weapon_hit.power, spell, 300);
         } else if let Some(victim_sid) = player_target {
-            // C# HumanObject.Attack + HumanObject.Attacked(HumanObject)：命中/Agility 闪避/防御/PK 结算。
-            let victim_oid = guard.sessions.get(&victim_sid).map(|s| s.object_id).unwrap_or(0);
+            // C# 同一 `DelayedType.Damage`：命中玩家同样排 +300ms 延时两段式；
+            // 闪避/护甲/PK 结算/死亡掉落全部移入 `apply_magic_damage_player_with` 延时结算。
             let target_ref = crate::state::MagicTargetRef::Player(victim_sid);
-            let damage = crate::pk::player_melee_damage(&mut guard, session_id, victim_sid);
-            match damage {
-                None => {
-                    crate::magic::confirm_weapon_hit(
-                        &mut guard, session_id, target_ref, false, false,
-                        &mut to_session, &mut broadcast,
-                    );
-                    broadcast.push(ServerMessage::DamageIndicator {
-                        damage: 0, kind: 1, object_id: victim_oid,
-                    });
-                }
-                Some(damage) => {
-                    // 武器技能与被动技能修正（`Attack:3080-3253`）。
-                    let weapon_hit = crate::magic::apply_weapon_attack_passives(
-                        &mut guard, session_id, spell, target_ref, damage + damage_bonus,
-                        &mut to_session, &mut broadcast,
-                    );
-                    let damage = weapon_hit.power;
-                    crate::magic::confirm_weapon_hit(
-                        &mut guard, session_id, target_ref, weapon_hit.fatal_sword, true,
-                        &mut to_session, &mut broadcast,
-                    );
-                    let attacker_old_colour = crate::pk::on_player_hit(
-                        &mut guard, session_id, victim_sid, &mut to_session, &mut broadcast,
-                    );
-                    broadcast.push(ServerMessage::DamageIndicator {
-                        damage, kind: 0, object_id: victim_oid,
-                    });
-                    // C# `HumanObject.Attacked(HumanObject)`：命中后缩短魔法盾/元素屏障剩余时长。
-                    crate::magic::decay_shield_on_hit(
-                        &mut guard, victim_sid, damage, &mut to_session, &mut broadcast,
-                    );
-                    let (victim_account, victim_index) = guard.sessions.get(&victim_sid)
-                        .map(|s| (s.account.clone(), s.char_index))
-                        .unwrap_or((None, None));
-                    let mut died = false;
-                    if let Some(character) = victim_account.as_ref()
-                        .and_then(|name| guard.accounts.get_mut(name))
-                        .and_then(|a| a.characters.iter_mut().find(|c| Some(c.index) == victim_index))
-                    {
-                        character.hp -= damage;
-                        // C# `HumanObject.cs:7303`：玩家受击后 `ActiveBlizzard = false`。
-                        character.active_blizzard = false;
-                        died = character.hp <= 0;
-                        if !died {
-                            to_session.push((victim_sid, ServerMessage::HealthChanged {
-                                hp: character.hp, mp: character.mp,
-                            }));
-                        }
-                    }
-                    if died {
-                        let mut death_logs = Vec::new();
-                        crate::pk::handle_player_death(
-                            &mut guard, victim_sid, &mut to_session, &mut broadcast, &mut death_logs,
-                        );
-                        for line in death_logs {
-                            push_log(logs, line);
-                        }
-                    } else if let Some(acc) = victim_account.as_deref() {
-                        if let Some((message, stats)) =
-                            crate::items::damage_armour(&mut guard, acc, victim_index.unwrap_or(0))
-                        {
-                            to_session.push((victim_sid, message));
-                            if let Some(stats) = stats {
-                                to_session.push((victim_sid, stats));
-                            }
-                        }
-                    }
-                    if let Some(old) = attacker_old_colour {
-                        crate::pk::sync_name_colour(&mut guard, session_id, old, &mut to_session, &mut broadcast);
-                    }
-                    // C# `HumanObject.Attacked(HumanObject)`：攻击者 `GatherElement()`；受击者尝试反击。
-                    crate::magic::gather_element(
-                        &mut guard, session_id, &mut to_session, &mut broadcast,
-                    );
-                    if !died {
-                        crate::magic::counter_attack_cast(
-                            &mut guard, victim_sid,
-                            crate::state::MagicTargetRef::Player(session_id),
-                            &mut to_session, &mut broadcast,
-                        );
-                    }
-                    hit_name = Some(format!("{player_name} 命中玩家，造成 {damage} 伤害"));
-                }
-            }
+            let (vx, vy) = session_player_pos(&guard, victim_sid)
+                .map(|(_, x, y)| (x, y)).unwrap_or((tx, ty));
+            let (min_dc, max_dc) = attack_range;
+            let hit = if max_dc > min_dc && max_dc < 500 {
+                guard.rand_between(min_dc, max_dc)
+            } else {
+                min_dc.max(1)
+            } + damage_bonus;
+            let weapon_hit = crate::magic::apply_weapon_attack_passives(
+                &mut guard, session_id, spell, target_ref, hit,
+                &mut to_session, &mut broadcast,
+            );
+            queue_weapon_damage(&mut guard, session_id, &account, char_index, object_id,
+                target_ref, vx, vy, weapon_hit.power, spell, 300);
         } else if matches!(spell, 3 | 4 | 10) {
             // 前方格无目标：Thrusting(3) / HalfMoon(4) / CrossHalfMoon(10) 剑术范围清扫
             // （C# `HumanObject.Attack:3256-3341`）。
@@ -1516,14 +1343,6 @@ pub fn player_attack(
                 push_log(logs, line);
             }
         }
-        if let Some(acc) = account.as_deref() {
-            if let Some((message, stats)) = crate::items::damage_weapon(&mut guard, acc, char_index.unwrap_or(0)) {
-                to_session.push((session_id, message));
-                if let Some(stats) = stats {
-                    to_session.push((session_id, stats));
-                }
-            }
-        }
         broadcast_locked(&mut guard, broadcast, None);
     }
     for (id, message) in to_session {
@@ -1534,9 +1353,37 @@ pub fn player_attack(
             }
         }
     }
-    if let Some(line) = hit_name {
-        push_log(logs, format!("[战斗] {line}"));
-    }
+}
+
+/// 排入武器普攻延时伤害（C# `DelayedType.Damage`）：近战 +300ms、远程 +`distance*50+550`ms，
+/// 由 `magic::complete_warrior_magic` 的 `WeaponDamage` 分支按 `CompleteAttack` 结算。
+#[allow(clippy::too_many_arguments)]
+fn queue_weapon_damage(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    account: &Option<String>,
+    char_index: Option<i32>,
+    object_id: u32,
+    target: crate::state::MagicTargetRef,
+    x: i32,
+    y: i32,
+    damage: i32,
+    spell: u8,
+    delay_ms: u64,
+) {
+    let due_ms = guard.time_ms + delay_ms;
+    let map = guard.current_map.clone();
+    guard.pending_magic.push(crate::state::PendingMagic {
+        due_ms,
+        map,
+        caster_session: session_id,
+        caster_account: account.clone().unwrap_or_default(),
+        caster_index: char_index.unwrap_or(0),
+        caster_object_id: object_id,
+        spell,
+        level: 0,
+        kind: crate::state::PendingMagicKind::WeaponDamage { target, x, y, damage },
+    });
 }
 
 /// 弓手远程攻击：射程 `Globals.MaxAttackRange`，伤害随距离线性衰减（C# `GetRangeAttackPower`）。
@@ -1636,7 +1483,7 @@ pub fn player_range_attack(
         // `DelayedType.Damage`（`DefenceType.ACAgility` + damageWeapon=true，
         // 由 `CompleteAttack` 结算），未命中排 `DelayedType.DamageIndicator`（Miss 飘字）。
         let kind = if landed {
-            crate::state::PendingMagicKind::RangedDamage {
+            crate::state::PendingMagicKind::WeaponDamage {
                 target: crate::state::MagicTargetRef::Monster(target_id),
                 x: mx, y: my, damage,
             }

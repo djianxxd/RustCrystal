@@ -5217,7 +5217,7 @@ fn complete_magic(
         | PendingMagicKind::ExplosiveTrap { .. }
         | PendingMagicKind::Portal { .. }
         | PendingMagicKind::CounterAttack { .. }
-        | PendingMagicKind::RangedDamage { .. }
+        | PendingMagicKind::WeaponDamage { .. }
         | PendingMagicKind::RangedMiss { .. }
         | PendingMagicKind::WeaponFinalHit { .. } => {
             complete_warrior_magic(guard, pending, direct, broadcast, logs);
@@ -7405,9 +7405,10 @@ fn complete_warrior_magic(
                 guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
             );
         }
-        PendingMagicKind::RangedDamage { target, x, y, damage } => {
-            // C# `HumanObject.CompleteAttack:6829-6887`：`FatalSword` 激活时防御按 Agility，
-            // 结算 `Attacked(this, damage, DefenceType.ACAgility, damageWeapon=true)`；
+        PendingMagicKind::WeaponDamage { target, x, y, damage } => {
+            // C# `HumanObject.CompleteAttack:6829-6887`（近战 `Attack:3246-3253` +300ms 与
+            // 远程 `RangeAttack:2880-2882` +distance*50+550ms 共用）：`FatalSword` 激活时
+            // 防御按 Agility，结算 `Attacked(this, damage, DefenceType.ACAgility, damageWeapon=true)`；
             // 命中（dealt > 0）才训练剑术并扣武器持久，未命中只清 `FatalSword` 标记。
             let target = *target;
             let _ = (x, y);
@@ -7430,6 +7431,23 @@ fn complete_warrior_magic(
                     direct.push((pending.caster_session, message));
                     if let Some(stats) = stats {
                         direct.push((pending.caster_session, stats));
+                    }
+                }
+                // 装备吸血（Rust 扩展 `hp_steal`）：按实际结算伤害比例回复。
+                let lifesteal = get_character(guard, pending.caster_session)
+                    .map(|c| guard.derived_stats(c).lifesteal).unwrap_or(0);
+                if lifesteal > 0 {
+                    let Some((acc, idx)) = guard.sessions.get(&pending.caster_session)
+                        .and_then(|s| s.account.clone().zip(s.char_index)) else { return };
+                    let max_hp = guard.accounts.get(&acc)
+                        .and_then(|a| a.characters.iter().find(|c| c.index == idx))
+                        .map(|c| guard.derived_stats(c).max_hp).unwrap_or(0);
+                    let heal = ((dealt as i64 * lifesteal as i64) / 100).max(1) as i32;
+                    if let Some(c) = character_mut(guard, &acc, idx) {
+                        c.hp = (c.hp + heal).min(max_hp);
+                        direct.push((pending.caster_session, ServerMessage::HealthChanged {
+                            hp: c.hp, mp: c.mp,
+                        }));
                     }
                 }
             }
