@@ -905,6 +905,7 @@ fn handle(
         | ClientMessage::AddMemo { .. }
         | ClientMessage::RequestGuildInfo { .. }
         | ClientMessage::GuildNameReturn { .. }
+        | ClientMessage::GuildWarReturn { .. }
         | ClientMessage::EditGuildNotice { .. }
         | ClientMessage::SendMail { .. }
         | ClientMessage::ReadMail { .. }

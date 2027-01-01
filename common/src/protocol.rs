@@ -59,10 +59,12 @@ pub mod ids {
         pub const SEARCH_MAP: i16 = 41;
         /// 大地图右键坐标传送（C# 包号 156，`C.TeleportTo`）。
         pub const TELEPORT_TO: i16 = 156;
-        /// 行会（C# 包号 80..83）。
+        /// 行会（C# 包号 80..86）。
         pub const EDIT_GUILD_NOTICE: i16 = 80;
         pub const GUILD_NAME_RETURN: i16 = 82;
         pub const REQUEST_GUILD_INFO: i16 = 83;
+        /// 宣战（C# `C.GuildWarReturn`，`ClientPacketIds.GuildWarReturn`）。
+        pub const GUILD_WAR_RETURN: i16 = 86;
         /// 邮件（C# 包号 117..123）。
         pub const SEND_MAIL: i16 = 117;
         pub const READ_MAIL: i16 = 118;
@@ -285,11 +287,13 @@ pub mod ids {
         pub const NEW_MAP_INFO: i16 = 18;
         pub const WORLD_MAP_SETUP: i16 = 19;
         pub const SEARCH_MAP_RESULT: i16 = 20;
-        /// 行会（C# 包号 166..171）。
+        /// 行会（C# 包号 166..175）。
         pub const GUILD_NOTICE_CHANGE: i16 = 166;
         pub const GUILD_MEMBER_CHANGE: i16 = 167;
         pub const GUILD_STATUS: i16 = 168;
         pub const GUILD_NAME_REQUEST: i16 = 171;
+        /// 宣战输入框（C# `S.GuildRequestWar`）。
+        pub const GUILD_REQUEST_WAR: i16 = 175;
         pub const FRIEND_UPDATE: i16 = 245;
         pub const LOVER_UPDATE: i16 = 246;
         pub const MENTOR_UPDATE: i16 = 247;
@@ -1605,6 +1609,8 @@ pub enum ClientMessage {
     SearchMap { text: String },
     RequestGuildInfo { kind: u8 },
     GuildNameReturn { name: String },
+    /// 宣战（C# `C.GuildWarReturn`）：输入行会名发起行会战。
+    GuildWarReturn { name: String },
     EditGuildNotice { notice: Vec<String> },
     // ---- 大地图传送与邮件 ----
     TeleportToNpc { object_id: u32 },
@@ -1899,6 +1905,8 @@ pub enum ServerMessage {
     WorldMapSetupInfo { setup: WorldMapSetupView, teleport_to_npc_cost: i32 },
     SearchMapResult { map_index: i32, npc_index: u32 },
     GuildNameRequest,
+    /// 宣战输入框（C# `S.GuildRequestWar`，包号 175）：客户端弹出行会名输入框。
+    GuildRequestWar,
     GuildNoticeChange { notice: Vec<String> },
     GuildMemberChange { name: String, rank_index: u8, status: u8, ranks: Vec<GuildRankView> },
     GuildStatus(GuildStatusView),
@@ -2330,6 +2338,7 @@ pub fn decode_client(id: i16, body: &[u8]) -> Result<Option<ClientMessage>, Stri
         ids::c::SEARCH_MAP => ClientMessage::SearchMap { text: r.string()? },
         ids::c::REQUEST_GUILD_INFO => ClientMessage::RequestGuildInfo { kind: r.u8()? },
         ids::c::GUILD_NAME_RETURN => ClientMessage::GuildNameReturn { name: r.string()? },
+        ids::c::GUILD_WAR_RETURN => ClientMessage::GuildWarReturn { name: r.string()? },
         ids::c::EDIT_GUILD_NOTICE => {
             let count = r.i32()?;
             if !(0..=256).contains(&count) {
@@ -2984,6 +2993,7 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             npc_index: r.u32()?,
         },
         ids::s::GUILD_NAME_REQUEST => ServerMessage::GuildNameRequest,
+        ids::s::GUILD_REQUEST_WAR => ServerMessage::GuildRequestWar,
         ids::s::GUILD_NOTICE_CHANGE => {
             let count = r.i32()?;
             if !(0..=256).contains(&count) {
@@ -3917,6 +3927,7 @@ impl ServerMessage {
                 framed(ids::s::SEARCH_MAP_RESULT, w.into_inner())
             }
             ServerMessage::GuildNameRequest => framed(ids::s::GUILD_NAME_REQUEST, Vec::new()),
+            ServerMessage::GuildRequestWar => framed(ids::s::GUILD_REQUEST_WAR, Vec::new()),
             ServerMessage::GuildNoticeChange { notice } => {
                 let mut w = PacketWriter::new();
                 w.i32(notice.len() as i32);
@@ -4491,6 +4502,11 @@ impl ClientMessage {
                 let mut w = PacketWriter::new();
                 w.string(name);
                 framed(ids::c::GUILD_NAME_RETURN, w.into_inner())
+            }
+            ClientMessage::GuildWarReturn { name } => {
+                let mut w = PacketWriter::new();
+                w.string(name);
+                framed(ids::c::GUILD_WAR_RETURN, w.into_inner())
             }
             ClientMessage::EditGuildNotice { notice } => {
                 let mut w = PacketWriter::new();

@@ -12,7 +12,7 @@
 use crate::lock_ext::LockExt;
 use crate::net::{push_log, SharedLog, SharedState};
 use crate::state::{
-    bag_add_item, bag_items, FriendRecord, GuildMemberRecord, GuildRecord,
+    bag_add_item, bag_items, FriendRecord, GUILD_WAR_COST, GuildMemberRecord, GuildRecord,
     MailRecord, RuntimeState, Stage,
 };
 use rustcrystal_common::protocol::{
@@ -106,6 +106,9 @@ pub fn handle(message: ClientMessage, session_id: u64, state: &SharedState, logs
         ClientMessage::RequestGuildInfo { kind } => guild_request(&mut guard, session_id, kind),
         ClientMessage::GuildNameReturn { name } => {
             guild_create(&mut guard, session_id, name.trim(), logs);
+        }
+        ClientMessage::GuildWarReturn { name } => {
+            guild_war_return(&mut guard, session_id, name.trim(), logs);
         }
         ClientMessage::EditGuildNotice { notice } => {
             guild_edit_notice(&mut guard, session_id, notice, logs);
@@ -423,6 +426,12 @@ fn guild_index_of(guard: &RuntimeState, name: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// 会话当前所属行会下标（C# `PlayerObject.MyGuild`），供 PK 结算等模块使用。
+pub(crate) fn session_guild_index(guard: &RuntimeState, session_id: u64) -> Option<usize> {
+    let name = session_name(guard, session_id)?;
+    guild_index_of(guard, &name).map(|(gi, _)| gi)
+}
+
 fn guild_rank_name(rank: u8) -> &'static str {
     if rank == 0 { "会长" } else { "成员" }
 }
@@ -575,6 +584,149 @@ fn guild_edit_notice(
     push_log(logs, format!("[行会] {self_name} 更新了「{guild_name}」的公告"));
 }
 
+// --------------------------------------------------------------------------- 行会战
+
+/// 行会频道广播：向行会全部在线成员发消息（C# `GuildObject.SendMessage(ChatType.Guild)`，
+/// `ChatType.Guild = 8`）。
+fn guild_broadcast(guard: &RuntimeState, guild_index: usize, message: &str) {
+    let members: Vec<String> = guard.guilds.get(guild_index)
+        .map(|g| g.members.iter().map(|m| m.name.clone()).collect())
+        .unwrap_or_default();
+    for member in members {
+        if let Some(sid) = session_by_name(guard, &member) {
+            send_msg(guard, sid, ServerMessage::Chat {
+                message: message.to_string(), chat_type: 8,
+            });
+        }
+    }
+}
+
+/// 本地化文案，缺键时退回内置中文（`RuntimeState.text` 缺键原样返回 key）。
+fn war_text(guard: &RuntimeState, key: &str, fallback: &str) -> String {
+    let raw = guard.text(key);
+    if raw == key { fallback.to_string() } else { raw }
+}
+
+/// 宣战（C# `PlayerObject.GuildWarReturn`，`PlayerObject.cs:11689`）：
+/// 仅会长（`Ranks[0]`）可用且静默校验；目标行会存在、非本会、未在战中，
+/// 金库金币 ≥ `Guild_WarCost(3000)`，成功扣款并登记 180 分钟战争。
+fn guild_war_return(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    name: &str,
+    logs: &SharedLog,
+) {
+    let self_name = session_name(guard, session_id).unwrap_or_default();
+    let Some((my_gi, my_mi)) = guild_index_of(guard, &self_name) else { return };
+    // C#：`if (MyGuild == null || MyGuildRank != MyGuild.Ranks[0]) return;`（非会长静默返回）。
+    if guard.guilds[my_gi].members[my_mi].rank != 0 { return; }
+    if name.is_empty() { return; }
+    let Some(enemy_gi) = guard.guilds.iter()
+        .position(|g| g.name.eq_ignore_ascii_case(name))
+    else {
+        let fallback = format!("行会 {name} 不存在。");
+        let text = war_text(guard, "GuildNotFound", &fallback);
+        system(guard, session_id, text);
+        return;
+    };
+    if enemy_gi == my_gi {
+        system(guard, session_id, war_text(guard, "CannotWarOwnGuild", "不能与自己的帮会开战。"));
+        return;
+    }
+    if guard.guild_at_war(my_gi, enemy_gi) {
+        system(guard, session_id, war_text(guard, "AlreadyAtWarWithGuild", "已与该帮会处于战争状态。"));
+        return;
+    }
+    if guard.guilds[my_gi].gold < GUILD_WAR_COST {
+        system(guard, session_id, war_text(guard, "GuildBankFundsInsufficient", "行会金库资金不足。"));
+        return;
+    }
+    let now = guard.time_ms;
+    let (my_guild_name, enemy_name) = (
+        guard.guilds[my_gi].name.clone(),
+        guard.guilds[enemy_gi].name.clone(),
+    );
+    if !guard.go_to_war(my_gi, enemy_gi, now) { return; }
+    guard.guilds[my_gi].gold -= GUILD_WAR_COST;
+    // C# 还下发 `S.GuildStorageGoldChange(Type=2)`；客户端尚未实现该包，跳过。
+    let self_text = war_text(guard, "YouStartedWarWith", "你已与 {0} 开战。")
+        .replace("{0}", &enemy_name);
+    system(guard, session_id, self_text);
+    let enemy_text = war_text(guard, "HasStartedWar", "{0} 已发起战争。")
+        .replace("{0}", &my_guild_name);
+    guild_broadcast(guard, enemy_gi, &enemy_text);
+    push_log(logs, format!("[行会战] {my_guild_name} 向 {enemy_name} 宣战（{GUILD_WAR_COST} 金币）"));
+}
+
+/// GM 聊天命令 `@STARTWAR <行会名>`（C# `PlayerObject.Chat` case "STARTWAR"，`PlayerObject.cs:4135`）：
+/// GM 且会长才能宣战，不扣金库金币（与原版 GM 分支一致）。
+fn chat_start_war(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    enemy_name: &str,
+    logs: &SharedLog,
+) {
+    let is_gm = guard.sessions.get(&session_id)
+        .map(|s| s.stage == Stage::Game && s.is_gm).unwrap_or(false);
+    if !is_gm || enemy_name.is_empty() { return; }
+    let self_name = session_name(guard, session_id).unwrap_or_default();
+    let Some((my_gi, my_mi)) = guild_index_of(guard, &self_name) else {
+        system(guard, session_id, war_text(guard, "NotInGuild", "你必须加入帮会才能发起战争"));
+        return;
+    };
+    // C#：`if (MyGuild.Ranks[0] != MyGuildRank)` → 仅会长（rank == 0）。
+    if guard.guilds[my_gi].members[my_mi].rank != 0 {
+        system(guard, session_id, war_text(guard, "YouMustBeLeaderToStartWar", "你必须是会长才能发动战争。"));
+        return;
+    }
+    let Some(enemy_gi) = guard.guilds.iter()
+        .position(|g| g.name.eq_ignore_ascii_case(enemy_name))
+    else {
+        let fallback = format!("行会 {enemy_name} 不存在。");
+        let text = war_text(guard, "GuildNotFound", &fallback);
+        system(guard, session_id, text);
+        return;
+    };
+    if enemy_gi == my_gi {
+        system(guard, session_id, war_text(guard, "CannotWarOwnGuild", "不能与自己的帮会开战。"));
+        return;
+    }
+    if guard.guild_at_war(my_gi, enemy_gi) {
+        system(guard, session_id, war_text(guard, "AlreadyAtWarWithGuild", "已与该帮会处于战争状态。"));
+        return;
+    }
+    let now = guard.time_ms;
+    let (my_guild_name, enemy) = (
+        guard.guilds[my_gi].name.clone(),
+        guard.guilds[enemy_gi].name.clone(),
+    );
+    if !guard.go_to_war(my_gi, enemy_gi, now) { return; }
+    let self_text = war_text(guard, "YouStartedWarWith", "你已与 {0} 开战。")
+        .replace("{0}", &enemy);
+    system(guard, session_id, self_text);
+    let enemy_text = war_text(guard, "HasStartedWar", "{0} 已发起战争。")
+        .replace("{0}", &my_guild_name);
+    guild_broadcast(guard, enemy_gi, &enemy_text);
+    push_log(logs, format!("[行会战] GM {self_name} 使 {my_guild_name} 向 {enemy} 宣战"));
+}
+
+/// world tick 周期调用：行会战到期结算（C# `GuildAtWar.Process → EndWar`，
+/// 双方行会频道广播 `WarEndedWithGuild`）。
+pub fn process_guild_wars(guard: &mut RuntimeState) {
+    let now = guard.time_ms;
+    let ended = guard.expire_guild_wars(now);
+    for (a, b) in ended {
+        let name_a = guard.guilds.get(a).map(|g| g.name.clone()).unwrap_or_default();
+        let name_b = guard.guilds.get(b).map(|g| g.name.clone()).unwrap_or_default();
+        let text_a = war_text(guard, "WarEndedWithGuild", "与 {0} 的战争已结束。")
+            .replace("{0}", &name_b);
+        let text_b = war_text(guard, "WarEndedWithGuild", "与 {0} 的战争已结束。")
+            .replace("{0}", &name_a);
+        guild_broadcast(guard, a, &text_a);
+        guild_broadcast(guard, b, &text_b);
+    }
+}
+
 /// 聊天命令：目前只支持 `@createguild` 触发原版行会名称输入流程。
 pub fn chat_command(
     state: &SharedState,
@@ -693,6 +845,16 @@ pub fn chat_command(
         system(&guard, session_id, text);
         let name = session_name(&guard, session_id).unwrap_or_default();
         push_log(logs, format!("[交易] {name} 切换允许交易：{allow}"));
+        return true;
+    }
+    // C# `PlayerObject.Chat` 的 GM 命令 `@STARTWAR <行会名>`（`PlayerObject.cs:4135`）。
+    if command.split_whitespace().next()
+        .map(|w| w.eq_ignore_ascii_case("@startwar")).unwrap_or(false)
+    {
+        let parts: Vec<&str> = command.split_whitespace().collect();
+        if parts.len() < 2 { return true; }
+        let mut guard = state.lock_recover();
+        chat_start_war(&mut guard, session_id, parts[1], logs);
         return true;
     }
     if !command.eq_ignore_ascii_case("@createguild") {

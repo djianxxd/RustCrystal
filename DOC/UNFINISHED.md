@@ -44,7 +44,7 @@
 - [~] 施法表现与音效：客户端按 `S.Magic{Cast:true}`/`S.ObjectMagic` 播放原版施法动作/特效/音效，并已按 C# `GameScene.UseSpell` 发送 `Location`（锁定目标格或鼠标所在格）与 `Direction`（目标/鼠标方向），地面技能落点不再固定 (0,0)；服务端已广播 `S.ObjectMagic`（含 `Cast`/`Level`/`TargetID`/`SecondaryTargetIDs`），阶段 35 已补 `S.ObjectEffect{Critical}`（暴击）与 `S.ObjectEffect{Healing}`（群疗/吸血治疗飘字）；2027-01-01 客户端消费全部剩余 `ServerMessage`（`LevelChanged`/`ObjectLeveled`/`GainedGold`/`MagicLeveled`/`MagicDelay`/`RemoveMagic`），按 `CastTime + Delay` 做本地施法冷却提示；其余特效编号与音效表仍待逐技能接入。
 - [~] 持续光效（魔法盾/元素护盾/能量盾等 `SpellObject` 循环特效）、飞行投射物、地面持续法术（火墙/毒云/火雨等）：阶段 35 已补齐 C# 原版 `S.ObjectEffect(124)`/`S.ObjectProjectile(125)`/`S.ObjectSpell(149)` 协议与 `SpellObject` 框架（生成广播、逐跳结算、到期/施法者离线移除、火墙 tick 伤害），Rust 扩展金币/属性包已迁移到 287–291 释放 124–127；阶段 36 已让道士 PoisonCloud(83)/HealingCircle(86)/TrapHexagon(73)/Reincarnation(79) 在施法分支调用 `spawn_spell_object` 并实现对应 `ProcessSpell`/到期分支；但 `ObjectProjectile` 仍未发射，爆裂陷阱/传送门/火雨等其余 `SpellObject` 分支、客户端特效表现尚未接入。
 - [~] 完整 Buff 类型：阶段 35 已实现 C# 完整 `BuffType` 枚举、59 项 `BuffInfo` 静态表、`CharacterBuff` 完整字段、`BuffStackType` 叠层、`ProcessBuffs` 1000ms 计时与到期广播、`PauseInSafeZone` 安全区暂停（`S.PauseBuff`）、`RefreshBuffs` 属性叠加（`derived_stats` 遍历未暂停 Buff）；阶段 36 已接入真实 `Hiding`/`SoulShield`/`BlessedArmour`/`UltimateEnhancer`/`Curse`/`EnergyShield`/`PetEnhancer` 等 Buff 与 `MonsterBuff`、中毒速率（红毒降甲/晕毒增伤按层数）与 `player_blocked_move`/`player_blocked_cast`/`monster_incapacitated`；剩余是法师/战士等其它技能逐条替换、麻痹/冰冻/眩晕对怪物 AI 行动与客户端 Buff 图标/持续时间完整同步，`Teleport/Blink/StormEscape` 传送落点未对齐，玩家 SLOW 毒 `GetDelayTime` 翻倍未接入。
-- [~] 目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI：`MagicKey` 快捷键绑定与 `FireBang/IceStorm/MassHealing` 的 `spell_target_lock` 取目标当前位置/空目标回退请求坐标已对齐；阶段 35 已给角色/怪物加 `OperateTime` 字段与 `reset_operate_time`（`target.OperateTime = 0`）辅助，但世界 tick 仍逐对象处理、尚未按时间片跳过；阶段 36 已建模玩家 `player_blocked_move`/`player_blocked_cast` 与怪物 `monster_incapacitated`（麻痹/冰冻/眩晕/幻觉）；`SkillGainMultiplier`（师徒/组队技能经验加成）恒 1，英雄技能键（`Key>16`/`OldKey>16`）仅忽略，行会战 `war` 判定恒 false。
+- [~] 目标锁定与预判、施法打断/冰冻麻痹无法施法、技能冷却 UI：`MagicKey` 快捷键绑定与 `FireBang/IceStorm/MassHealing` 的 `spell_target_lock` 取目标当前位置/空目标回退请求坐标已对齐；阶段 35 已给角色/怪物加 `OperateTime` 字段与 `reset_operate_time`（`target.OperateTime = 0`）辅助，但世界 tick 仍逐对象处理、尚未按时间片跳过；阶段 36 已建模玩家 `player_blocked_move`/`player_blocked_cast` 与怪物 `monster_incapacitated`（麻痹/冰冻/眩晕/幻觉）；`SkillGainMultiplier`（2027-01-02 续十二已接入：基础 1、佩戴 `特殊_技能` 物品置 3、`BuffType.Skill` Buff 累加，`LevelMagic` 满级 255×倍率 unchecked 回绕；师徒分支为 C# 原版恒假 dead code 保持一致）与行会战 `war` 判定（2027-01-02 续十二已接入：`C.GuildWarReturn(86)`/`S.GuildRequestWar(175)` 会长扣 3000 金币宣战 180 分钟、GM `@STARTWAR`、PK 结算对在战/FIGHT 地图击杀豁免并提示「你受法律保护。」、world tick 到期结算广播；NPC RequestWar 链接原版脚本未使用暂未接入）。
 - [ ] 逐技能对齐 C# `PlayerObject.CheckMagic`/`BeginMagic`/`SpellObject` 剩余技能：具体伤害公式、范围形状、效果帧与音效表。
 
 ### 5. NPC 对话框
@@ -90,7 +90,7 @@
 - [ ] 怪物围栏/刷怪点 `TICKS`/`SAVETIME` 边界与 `RespawnSaves` 过期清理已有基础，`RespawnTick` 细节待对照。
 
 ### 社交与系统
-- [ ] 行会完整功能：行会仓库、行会 BUFF、行会战、联盟、领地、行会等级经验。
+- [~] 行会完整功能：行会战已接入（2027-01-02 续十二：宣战/到期/战争豁免）；行会仓库、行会 BUFF、联盟、领地、行会等级经验未实现。
 - [ ] 邮件附件收取/发送附件/邮件锁定/过期与寄售市场（`ConsignItem`/`Market*`）。
 - [ ] 好友、黑名单、师徒、婚姻已有基础交互，缺离线消息/亲密度/排行榜等。
 - [ ] 排行榜、公告、在线奖励、签到、充值/商城（`Gameshop*`）、举报/客服（`ReportIssue`）。

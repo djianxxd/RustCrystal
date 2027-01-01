@@ -567,3 +567,17 @@ C# 真值源：`PlayerObject.UseItem`（`PlayerObject.cs:6589-7213`）——失�
 - `server/src/magic.rs`：`process_heal_regen` 接入药效缓冲消耗；**修正既有偏差**——heal 分支 `regen =` 覆盖改为 `regen +=` 累加（C# `healthRegen += ...` 多来源累加），并补 `HealthChanged` 的 MP 同步。
 - 测试：`use_item_potion_shape0_pools_into_regen_buffer`（不立即回血、入缓冲、ProcessRegen 平滑消耗 7 点）、`use_item_scroll_teleports_queue_pending_teleport`（回城卷到绑定点、随机传送卷落点可走）、`use_item_repair_oil_partial_repair_and_full_oil`（9834/7000 修复、战神油满修、满持久不消耗）、`use_item_resurrection_scroll_revives_in_place`。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **404** 项（client 103、common 58、guiedit 24、microgateway 30、server 175、tools 14）。
+
+### 阶段 40 续十二：SkillGainMultiplier、行会战 war 判定与英雄技能键
+
+C# 真值源：`HumanObject.LevelMagic:7000-7018`（师徒加成 → 满级 exp=255 → `exp *= (byte)Math.Min(255, SkillGainMultiplier)`）、`HumanObject.cs:1856/2012`（基础 1、佩戴 `SpecialItemMode.Skill` 物品置 3）、`GuildObject.cs:709-1054`（`GoToWar`/`IsAtWar`/`IsEnemy`/`GuildAtWar`）、`PlayerObject.cs:667/11689`（Die PK 结算战争豁免、宣战流程）、`PlayerObject.cs:4135`（GM `@STARTWAR`）、`NPCScript.cs:1479`（NPC RequestWar 链接）、`MirConnection.cs:2116`（`C.MagicKey`）。
+
+- `common/src/data.rs`：新增 `special_item_mode` 位标志模块（`Enums.cs:1057` `SpecialItemMode` 12 位，与 `GameData.db` `特殊_*` 列一一对应）；`ItemInfo.special_item_mode: i16`（SELECT 追加 12 列，列序 = `GameDataSqliteStore.cs:149-160`）；`MapInfoEntry.fight`（`FIGHT` 标记，C# `MapInfo.Fight` 战争区）。
+- `server/src/state.rs`：`CharacterDerived.skill_gain_multiplier`（基础 1；装备循环中命中 `特殊_技能` 位直接置 3；Buff 聚合分支接入 `stat::SKILL_GAIN_MULTIPLIER(107)`，供行会 `BuffType.Skill` Buff 叠加）；`RuntimeState.guild_wars: Vec<GuildWarState>` + `guild_at_war/go_to_war/expire_guild_wars`（C# `Envir.GuildsAtWar`），常量 `GUILD_WAR_TIME_MS=180min`、`GUILD_WAR_COST=3000`。
+- `server/src/magic.rs` `level_magic_msgs`：接入倍率——`exp` 先按满级置 255、再 `(exp as u8).wrapping_mul(min(255, multiplier))`（C# unchecked byte 回绕）；师徒分支注明原版恒假（`Info.IsMentor` 的人只加 `BuffType.Mentor`，而分支要求 `HasBuff(BuffType.Mentee)`，dead code），保持一致不实现。
+- `server/src/social.rs`：行会战入口——`guild_war_return`（C# `PlayerObject.GuildWarReturn:11689`：仅会长、目标存在/非本会/未在战、金库 ≥3000 扣款登记、行会频道广播「已发起战争」）与 GM 聊天命令 `@STARTWAR <行会名>`（不扣款）；`process_guild_wars` 由 world tick 周期调用，到期清战争并广播「与 {0} 的战争已结束」；文案取 `Localization/Chinese.json`（`GuildNotFound/CannotWarOwnGuild/AlreadyAtWarWithGuild/GuildBankFundsInsufficient/YouStartedWarWith/HasStartedWar/WarEndedWithGuild`）。
+- `server/src/pk.rs` `handle_player_death`：战争豁免——击杀者与死者行会在战中、或死者所在地图 `FIGHT`，击杀者收到「你受法律保护。」且不加 PK 点（C# `Die:667`）。
+- 协议：`C.GuildWarReturn(86)`（客户端发送）+ `S.GuildRequestWar(175)`（服务端弹输入框）；客户端 `InputAction::GuildWar` 输入框回车发 `GuildWarReturn`（C# `GameScene.GuildRequestWar:7086`）。NPC 脚本 RequestWar 链接原版 Envir 脚本未使用，暂不接入。
+- 英雄技能键（`Key>16`）：`set_magic_key` 已按 C# 处理（英雄未实现时忽略 `Key>16`/`OldKey>16`），本轮确认对齐并记录。
+- 测试：`skill_gain_multiplier_scales_magic_experience_like_csharp`（Buff+2 → ×3、佩戴特殊_技能物品 → ×5、满级 255×5 回绕 251 升级余 51）、`guild_war_and_fight_map_kills_are_law_protected`（普通击杀 +100、行会战/FIGHT 击杀 0 点 + 受法律保护）、`guild_war_return_deducts_gold_and_expires`（扣款 3000、重复宣战拒绝、到期清理、可再战）。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **407** 项（client 103、common 58、guiedit 24、microgateway 30、server 178、tools 14）。

@@ -662,6 +662,20 @@ pub struct GuildRecord {
     pub members: Vec<GuildMemberRecord>,
 }
 
+/// 行会战状态（C# `GuildAtWar`，`GuildObject.cs:1031`）。
+#[derive(Clone, Debug)]
+pub struct GuildWarState {
+    /// 进攻方/守方行会（`RuntimeState.guilds` 下标；C# `GuildAtWar.GuildA/GuildB`）。
+    pub a: usize,
+    pub b: usize,
+    /// 结束时刻（C# `GuildAtWar.TimeRemaining` = `Guild_WarTime` 分钟）。
+    pub until_ms: u64,
+}
+
+/// C# `Settings.Guild_WarTime = 180`（分钟）与 `Settings.Guild_WarCost = 3000`（行会金库金币）。
+pub const GUILD_WAR_TIME_MS: u64 = 180 * 60 * 1000;
+pub const GUILD_WAR_COST: u32 = 3000;
+
 /// 城防设施运行态（C# `ConquestGuildArcherInfo` / `ConquestGuildWallInfo` / `ConquestGuildGateInfo`）。
 #[derive(Clone, Debug)]
 pub struct ConquestFacilityState {
@@ -1346,6 +1360,10 @@ pub struct CharacterDerived {
     pub exp_rate_percent: i32,
     /// C# `Stat.ItemDropRatePercent`：物品掉落几率加成百分比（掉落卷 Buff）。
     pub item_drop_rate_percent: i32,
+    /// C# `Stat.SkillGainMultiplier`（107）：技能修炼经验倍率。
+    /// 基础 1（`HumanObject.cs:1856`），佩戴 `特殊_技能` 物品置 3（`HumanObject.cs:2012`），
+    /// `BuffType.Skill`（行会技能 Buff）的 Buff 值累加（C# `GuildData.cs:145`）。
+    pub skill_gain_multiplier: i32,
     pub bag_weight: i32,
     pub wear_weight: i32,
     pub hand_weight: i32,
@@ -1667,6 +1685,9 @@ pub struct RuntimeState {
     pub monster_rarity: MonsterRarity,
     /// 刷怪数量倍率（C# `Envir.SpawnMultiplier`，`Setup.ini [Game] SpawnMultiplier`）。
     pub spawn_multiplier: i32,
+    /// 行会战列表（C# `Envir.GuildsAtWar` / `GuildAtWar`）：双方为 `RuntimeState.guilds` 下标，
+    /// `until_ms` 为结束时刻（C# `Guild_WarTime` 分钟，默认 180）。
+    pub guild_wars: Vec<GuildWarState>,
     /// 地图元数据（`Envir/MapInfo.txt`），提供安全区与 `NoFight` 判定。
     pub maps: Vec<MapInfoEntry>,
     /// 服务端逻辑时钟（毫秒，C# `Envir.Time`），每 world tick 递增 250ms。
@@ -1769,6 +1790,7 @@ impl RuntimeState {
             world: GameWorld::default(),
             groups: Vec::new(),
             guilds: Vec::new(),
+            guild_wars: Vec::new(),
             conquests,
             npc_buyback: HashMap::new(),
             npc_used_goods: HashMap::new(),
@@ -2043,6 +2065,7 @@ impl RuntimeState {
             teleport_mana_penalty_percent: 0, mana_penalty_percent: 0,
             damage_reduction_percent: 0, mine_rate_percent: 0,
             exp_rate_percent: 0, item_drop_rate_percent: 0,
+            skill_gain_multiplier: 1,
             bag_weight: bag_w, wear_weight: wear_w, hand_weight: hand_w,
             cur_bag_weight: 0, cur_wear_weight: 0, cur_hand_weight: 0,
             max_experience: 0, exp: character.exp,
@@ -2102,6 +2125,10 @@ impl RuntimeState {
             d.crit_damage += info.crit_damage;
             d.lifesteal += info.hp_steal;
             d.mine_rate_percent += info.mine_rate_percent;
+            // C# `HumanObject.cs:2012`：佩戴 `SpecialItemMode.Skill` 物品直接置 3（非累加）。
+            if info.special_item_mode & rustcrystal_common::data::special_item_mode::SKILL != 0 {
+                d.skill_gain_multiplier = 3;
+            }
             hp_pct += info.hp_rate_percent;
             mp_pct += info.mp_rate_percent;
             ac_pct += info.ac_rate_percent;
@@ -2178,6 +2205,7 @@ impl RuntimeState {
                     stat::DAMAGE_REDUCTION_PERCENT => damage_reduction_percent += value,
                     stat::MINE_RATE_PERCENT => d.mine_rate_percent += value,
                     stat::EXP_RATE_PERCENT => d.exp_rate_percent += value,
+                    stat::SKILL_GAIN_MULTIPLIER => d.skill_gain_multiplier += value,
                     stat::ITEM_DROP_RATE_PERCENT => d.item_drop_rate_percent += value,
                     stat::MANA_PENALTY_PERCENT => mana_penalty_percent += value,
                     stat::TELEPORT_MANA_PENALTY_PERCENT => {
@@ -2394,6 +2422,43 @@ impl RuntimeState {
                 }
             })
             .collect()
+    }
+
+    /// 两个行会当前是否处于战争状态（C# `GuildObject.IsEnemy`，`GuildObject.cs:763`）。
+    pub fn guild_at_war(&self, guild_a: usize, guild_b: usize) -> bool {
+        self.guild_wars.iter().any(|w| {
+            (w.a == guild_a && w.b == guild_b) || (w.a == guild_b && w.b == guild_a)
+        })
+    }
+
+    /// 建立行会战（C# `GuildObject.GoToWar`，`GuildObject.cs:709`）。
+    /// 已在战中返回 `false`，否则登记新战争并返回 `true`。
+    pub fn go_to_war(&mut self, guild_a: usize, guild_b: usize, now: u64) -> bool {
+        if self.guild_at_war(guild_a, guild_b) {
+            return false;
+        }
+        self.guild_wars.push(GuildWarState {
+            a: guild_a,
+            b: guild_b,
+            until_ms: now + GUILD_WAR_TIME_MS,
+        });
+        true
+    }
+
+    /// 清理到期战争，返回已结束的 `(行会A下标, 行会B下标)` 列表
+    /// （C# `GuildAtWar.Process` → `EndWar`，由 world tick 周期调用）。
+    pub fn expire_guild_wars(&mut self, now: u64) -> Vec<(usize, usize)> {
+        let mut ended = Vec::new();
+        let mut remaining = Vec::new();
+        for war in self.guild_wars.drain(..) {
+            if war.until_ms <= now {
+                ended.push((war.a, war.b));
+            } else {
+                remaining.push(war);
+            }
+        }
+        self.guild_wars = remaining;
+        ended
     }
 
     /// 批量/复杂操作的兼容入口：把所有账号和刷怪进度都标记为脏后生成快照。

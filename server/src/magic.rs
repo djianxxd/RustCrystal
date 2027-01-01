@@ -4780,6 +4780,13 @@ pub fn level_magic_msgs(
     let Some(info) = guard.entities.magics.get(&spell).cloned() else {
         return Vec::new();
     };
+    // C# `Stats[Stat.SkillGainMultiplier]`：基础 1 + 佩戴 `特殊_技能` 物品置 3 +
+    // `BuffType.Skill`（行会技能 Buff）累加（`state::derived_stats` 聚合）。
+    let multiplier = guard.accounts.get(account)
+        .and_then(|a| a.characters.iter().find(|c| c.index == index))
+        .map(|c| guard.derived_stats(c).skill_gain_multiplier)
+        .unwrap_or(1)
+        .clamp(1, 255) as u8;
     let Some(character) = guard.accounts.get_mut(account)
         .and_then(|a| a.characters.iter_mut().find(|c| c.index == index))
     else {
@@ -4791,11 +4798,15 @@ pub fn level_magic_msgs(
     };
     let old_level = magic.level;
     // C#：`byte exp = Random.Next(3)+1;` → 师徒/组队加成 → `exp *= Math.Min(255, SkillGainMultiplier)`；
-    // SkillGainMultiplier 尚未建模（恒 1）；角色满级（ushort.MaxValue）时 exp = 255。
+    // 角色满级（ushort.MaxValue）时 exp = 255。
+    // 师徒加成要求 `Info.IsMentor && HasBuff(BuffType.Mentee)`（`HumanObject.cs:7001`），而导师身上
+    // 只加 `BuffType.Mentor`（`HumanObject.cs:522`）——原版该分支恒假（dead code），此处保持一致不实现。
     let mut exp: u16 = roll;
     if char_level == u16::MAX {
         exp = 255;
     }
+    // C# `exp *= (byte)Math.Min(byte.MaxValue, SkillGainMultiplier)`：byte 溢出回绕。
+    exp = (exp as u8).wrapping_mul(multiplier) as u16;
     match magic.level {
         0 => {
             if char_level < info.level1 as u16 {

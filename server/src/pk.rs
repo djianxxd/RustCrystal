@@ -14,7 +14,7 @@ use crate::lock_ext::LockExt;
 use crate::net::{push_log, send, send_now, SharedLog, SharedState};
 use crate::state::{Character, CharacterItem, RuntimeState, Stage};
 use rustcrystal_common::data::{bind_mode, IniConfig, MapInfoEntry};
-use rustcrystal_common::protocol::{ObjectItemPacket, ServerMessage};
+use rustcrystal_common::protocol::{ClientMessage, ObjectItemPacket, ServerMessage};
 use std::path::Path;
 
 /// C# `AttackMode`（`Shared/Enums.cs:992`）。
@@ -495,20 +495,43 @@ pub fn handle_player_death(
                 v.map(|c| guard.time_ms <= c.brown_until_ms || c.pk_points >= 200).unwrap_or(true)
             };
             if !protected {
-                let now = guard.time_ms;
-                if let Some(killer) = character_of_mut(guard, killer_sid) {
-                    killer.pk_points = killer.pk_points.saturating_add(100);
-                    killer.pk_point_at_ms = now;
+                // C# `PlayerObject.Die:667`：`if (AtWar(hitter) || WarZone)` →
+                // 行会战双方（或 FIGHT 战争区地图）击杀受法律保护，不加 PK 点。
+                let war_exempt = {
+                    let victim_map = character_of(guard, victim_sid)
+                        .map(|c| c.map.clone()).unwrap_or_default();
+                    let map_fight = map_entry(guard, &victim_map).map(|m| m.fight).unwrap_or(false);
+                    let killer_gi = crate::social::session_guild_index(guard, killer_sid);
+                    let victim_gi = crate::social::session_guild_index(guard, victim_sid);
+                    map_fight || matches!((killer_gi, victim_gi),
+                        (Some(a), Some(b)) if a != b && guard.guild_at_war(a, b))
+                };
+                if war_exempt {
+                    let text = guard.text("ProtectedByLaw");
+                    let text = if text == "ProtectedByLaw" {
+                        "你受法律保护。".to_string()
+                    } else {
+                        text
+                    };
+                    direct.push((killer_sid, ServerMessage::Chat {
+                        message: text, chat_type: 1,
+                    }));
+                } else {
+                    let now = guard.time_ms;
+                    if let Some(killer) = character_of_mut(guard, killer_sid) {
+                        killer.pk_points = killer.pk_points.saturating_add(100);
+                        killer.pk_point_at_ms = now;
+                    }
+                    let killer_name = character_of(guard, killer_sid).map(|c| c.name.clone()).unwrap_or_default();
+                    direct.push((killer_sid, ServerMessage::Chat {
+                        message: format!("你杀了 {victim_name}"), chat_type: 1,
+                    }));
+                    direct.push((victim_sid, ServerMessage::Chat {
+                        message: format!("你被 {killer_name} 杀死"), chat_type: 1,
+                    }));
+                    logs.push(format!("[PK] {killer_name} 击杀了 {victim_name}（PK +100）"));
+                    sync_name_colour(guard, killer_sid, killer_old_colour.unwrap_or(name_colour::WHITE), direct, broadcast);
                 }
-                let killer_name = character_of(guard, killer_sid).map(|c| c.name.clone()).unwrap_or_default();
-                direct.push((killer_sid, ServerMessage::Chat {
-                    message: format!("你杀了 {victim_name}"), chat_type: 1,
-                }));
-                direct.push((victim_sid, ServerMessage::Chat {
-                    message: format!("你被 {killer_name} 杀死"), chat_type: 1,
-                }));
-                logs.push(format!("[PK] {killer_name} 击杀了 {victim_name}（PK +100）"));
-                sync_name_colour(guard, killer_sid, killer_old_colour.unwrap_or(name_colour::WHITE), direct, broadcast);
             }
         }
     }
@@ -952,5 +975,161 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
         character_of_mut(&mut state, 20).unwrap().y = 616;
         character_of_mut(&mut state, 20).unwrap().dead = true;
         assert!(!is_attack_target(&state, 10, 20), "死亡玩家不可被攻击");
+    }
+
+    /// 构建双行会双会话的战斗场景；`at_war` 登记行会战、`fight` 把地图标成 FIGHT 战争区。
+    fn war_kill_state(at_war: bool, fight: bool) -> RuntimeState {
+        let root = Path::new("F:/code/Mir2/Crystal/Build/Server/Release");
+        let mut state = RuntimeState::new(
+            root, std::path::PathBuf::from("nonexistent-accounts.txt"), false);
+        state.maps = rustcrystal_common::data::parse_map_info(&root.join("Envir/MapInfo.txt")).unwrap();
+        if fight {
+            state.maps[0].fight = true;
+        }
+        state.start_map = "0".into();
+        state.start_pos = (288, 616);
+        let mk = |index: i32, name: &str| Character {
+            index, name: name.into(), gender: 0, class_id: 0, level: 20,
+            x: 400 + index, y: 616, direction: 0, map: "0".into(), hp: 100, mp: 100,
+            exp: 0, gold: 0, pk_points: 0, a_mode: attack_mode::ALL, p_mode: 0, dead: false,
+            brown_until_ms: 0, pk_point_at_ms: 0, last_hitter: 0, last_hit_at_ms: 0,
+            bind_map: "0".into(), bind_x: 288, bind_y: 616,
+            inventory: crate::state::empty_bag(), equipment: vec![None; 14],
+            magics: vec![], buffs: vec![], lover_index: 0, lover_date: 0,
+            mentor_index: 0, mentee_exp: 0, allow_marriage: true, allow_mentor: true,
+            heal_amount: 0, heal_time_ms: 0, vamp_amount: 0, vamp_time_ms: 0,
+            action_time_ms: 0, spell_time_ms: 0, attack_time_ms: 0, operate_time_ms: 0,
+            enter_seq: 0, poisons: Vec::new(), hidden: false, fire_wall_cast_seq: 0,
+            active_blizzard: false, rev_time_ms: 0,
+            reincarnation_host: None, reincarnation_ready: false, active_reincarnation: false,
+            reincarnation_target: None, reincarnation_expire_time_ms: 0,
+            current_poison: 0, last_access: 0, pearl_count: 0, flags: Vec::new(),
+            current_quests: Vec::new(), completed_quests: Vec::new(),
+        };
+        state.accounts.insert("a".into(), crate::state::Account {
+            password_hash: 0, characters: vec![mk(1, "甲")], ..Default::default()
+        });
+        state.accounts.insert("b".into(), crate::state::Account {
+            password_hash: 0, characters: vec![mk(1, "乙")], ..Default::default()
+        });
+        for (sid, account, object_id) in [(10u64, "a", 100u32), (20, "b", 200)] {
+            let (tx, _) = std::sync::mpsc::sync_channel(256);
+            state.sessions.insert(sid, crate::state::Session {
+                id: sid, ip: "127.0.0.1".into(), nonce: String::new(), stage: Stage::Game,
+                account: Some(account.into()), char_index: Some(1), object_id,
+                npc_object_id: None, npc_page: String::new(), npc_input_str: None,
+                allow_group: true, group_invite: None, marriage_invite: None,
+                divorce_invite: None, mentor_invite: None, world_map_setup_sent: false,
+                next_teleport_at: None, next_attack_at: None, visible: Default::default(),
+                world_ready: true, allow_trade: true, trade_invite: None, trade_partner: None,
+                trade_items: vec![None; 10], trade_gold: 0, trade_locked: false,
+                next_trade_at: None, unlock_curse: false, is_gm: false, gm_login: false,
+                pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
+                tx: crate::state::SessionOutbox::for_test(tx),
+            });
+        }
+        state.guilds.push(crate::state::GuildRecord {
+            name: "战甲会".into(), gold: 10_000,
+            members: vec![crate::state::GuildMemberRecord {
+                name: "甲".into(), id: 1, rank: 0, last_login: 0, has_voted: false,
+            }],
+            ..Default::default()
+        });
+        state.guilds.push(crate::state::GuildRecord {
+            name: "战乙会".into(), gold: 10_000,
+            members: vec![crate::state::GuildMemberRecord {
+                name: "乙".into(), id: 2, rank: 0, last_login: 0, has_voted: false,
+            }],
+            ..Default::default()
+        });
+        if at_war {
+            assert!(state.go_to_war(0, 1, 0), "登记行会战");
+        }
+        state
+    }
+
+    /// 行会战 / FIGHT 战争区击杀不加 PK 点并提示受法律保护（C# `Die:667` `AtWar || WarZone`）。
+    #[test]
+    fn guild_war_and_fight_map_kills_are_law_protected() {
+        // 无战争、非 FIGHT：普通击杀 +100 PK 点。
+        let mut state = war_kill_state(false, false);
+        state.time_ms = 1_000;
+        {
+            let v = character_of_mut(&mut state, 20).unwrap();
+            v.last_hitter = 100;
+            v.last_hit_at_ms = 10_000;
+        }
+        let mut direct = Vec::new();
+        let mut broadcast = Vec::new();
+        let mut logs = Vec::new();
+        handle_player_death(&mut state, 20, &mut direct, &mut broadcast, &mut logs);
+        assert_eq!(character_of(&state, 10).unwrap().pk_points, 100, "普通击杀 PK +100");
+        assert!(!direct.iter().any(|(_, m)| matches!(m,
+            ServerMessage::Chat { message, .. } if message.contains("法律"))),
+            "普通击杀不应提示受法律保护");
+
+        // 行会战：击杀不加 PK 点，击杀者收到「你受法律保护。」。
+        let mut state = war_kill_state(true, false);
+        state.time_ms = 1_000;
+        {
+            let v = character_of_mut(&mut state, 20).unwrap();
+            v.last_hitter = 100;
+            v.last_hit_at_ms = 10_000;
+        }
+        let mut direct = Vec::new();
+        handle_player_death(&mut state, 20, &mut direct, &mut broadcast, &mut logs);
+        assert_eq!(character_of(&state, 10).unwrap().pk_points, 0, "行会战击杀不加 PK 点");
+        assert!(direct.iter().any(|(sid, m)| matches!(m,
+            ServerMessage::Chat { message, chat_type: 1 } if message.contains("法律")) && *sid == 10),
+            "击杀者应收到受法律保护提示");
+
+        // FIGHT 战争区地图（无行会战）：同样不加 PK 点。
+        let mut state = war_kill_state(false, true);
+        state.time_ms = 1_000;
+        {
+            let v = character_of_mut(&mut state, 20).unwrap();
+            v.last_hitter = 100;
+            v.last_hit_at_ms = 10_000;
+        }
+        let mut direct = Vec::new();
+        handle_player_death(&mut state, 20, &mut direct, &mut broadcast, &mut logs);
+        assert_eq!(character_of(&state, 10).unwrap().pk_points, 0, "FIGHT 战争区击杀不加 PK 点");
+    }
+
+    /// 宣战流程（C# `GuildWarReturn`）：会长扣金库 3000 金币登记 180 分钟战争，
+    /// 重复宣战拒绝，战争到期由 `process_guild_wars` 清理。
+    #[test]
+    fn guild_war_return_deducts_gold_and_expires() {
+        let mut state = war_kill_state(false, false);
+        let shared: crate::net::SharedState = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let logs: crate::net::SharedLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 会长「甲」宣战「战乙会」。
+        crate::social::handle(
+            ClientMessage::GuildWarReturn { name: "战乙会".into() }, 10, &shared, &logs);
+        let guard = shared.lock_recover();
+        assert!(guard.guild_at_war(0, 1), "宣战后应登记战争");
+        assert_eq!(guard.guilds[0].gold, 10_000 - crate::state::GUILD_WAR_COST, "应扣 3000 金币");
+        assert_eq!(guard.guild_wars.len(), 1);
+        assert_eq!(guard.guild_wars[0].until_ms, crate::state::GUILD_WAR_TIME_MS);
+        // 战争中重复宣战 → 拒绝，金币不再扣。
+        drop(guard);
+        crate::social::handle(
+            ClientMessage::GuildWarReturn { name: "战乙会".into() }, 10, &shared, &logs);
+        let guard = shared.lock_recover();
+        assert_eq!(guard.guilds[0].gold, 10_000 - crate::state::GUILD_WAR_COST);
+        drop(guard);
+        // 到期 → 战争清理（成员广播在 `process_guild_wars` 内完成）。
+        let mut guard = shared.lock_recover();
+        guard.time_ms = crate::state::GUILD_WAR_TIME_MS + 1;
+        drop(guard);
+        let mut guard = shared.lock_recover();
+        crate::social::process_guild_wars(&mut guard);
+        assert!(guard.guild_wars.is_empty(), "到期战争应清理");
+        drop(guard);
+        // 再次宣战（新战争）：可以重新开战。
+        crate::social::handle(
+            ClientMessage::GuildWarReturn { name: "战乙会".into() }, 10, &shared, &logs);
+        let guard = shared.lock_recover();
+        assert!(guard.guild_at_war(0, 1));
     }
 }

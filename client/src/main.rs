@@ -820,6 +820,8 @@ pub(crate) enum InputAction {
     DelMember,
     AddMentor,
     GuildName,
+    /// 宣战输入框（C# `S.GuildRequestWar` → `C.GuildWarReturn`）。
+    GuildWar,
     EditNotice,
     BigMapSearch,
     /// 纵切扩展的求婚输入（原 C# 由当前选中目标决定，弹输入框更易用）。
@@ -2759,6 +2761,10 @@ impl App {
             ServerMessage::GuildNameRequest => {
                 self.open_input_box("请输入行会名称", "", InputAction::GuildName);
             }
+            ServerMessage::GuildRequestWar => {
+                // C# `GameScene.GuildRequestWar`：提示输入要开战的行会名。
+                self.open_input_box("请输入要开战的行会名称", "", InputAction::GuildWar);
+            }
             // ---- 婚姻 / 师徒邀请（原版 GameScene 的 YesNo 确认框）----
             ServerMessage::MarriageRequest { name } => {
                 self.confirm_box = Some(ConfirmState {
@@ -3032,6 +3038,7 @@ impl App {
             InputAction::DelMember => self.send(ClientMessage::DelMember { name: value }),
             InputAction::AddMentor => self.send(ClientMessage::AddMentor { name: value }),
             InputAction::GuildName => self.send(ClientMessage::GuildNameReturn { name: value }),
+            InputAction::GuildWar => self.send(ClientMessage::GuildWarReturn { name: value }),
             InputAction::EditNotice => {
                 let mut notice = self.guild_notice.clone();
                 notice.push(value);

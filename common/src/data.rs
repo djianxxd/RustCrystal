@@ -82,6 +82,8 @@ pub struct MapInfoEntry {
     pub safe_zones: Vec<(i32, i32, i32)>,
     /// C# `MapInfo.NoFight`：禁止玩家间与怪物战斗。
     pub no_fight: bool,
+    /// C# `MapInfo.Fight`（`FIGHT` 标记）：战争区——行会战 PK 不涨 PK 点（C# `AtWar/WarZone`）。
+    pub fight: bool,
     /// C# `MapInfo.NoDropPlayer`：玩家死亡不掉落物品。
     pub no_drop_player: bool,
     /// C# `MapInfo.NoDropMonster`：怪物死亡/清怪不掉落物品。
@@ -440,6 +442,7 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 start: None,
                 safe_zones: Vec::new(),
                 no_fight: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOFIGHT")),
+                fight: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("FIGHT")),
                 no_pets: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOPETS")),
                 no_reincarnation: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOREINCARNATION")),
                 no_teleport: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NOTELEPORT")),
@@ -608,6 +611,24 @@ pub mod bind_mode {
     pub const HERO_ONLY: i32 = 0x10000;
 }
 
+/// C# `Shared/Enums.cs:1057` `SpecialItemMode` 位标志（与 `GameData.db` 的 `特殊_*` 列一一对应，
+/// 列序 = `GameDataSqliteStore.cs:149-160` `ItemSpecialColumns`）。
+pub mod special_item_mode {
+    pub const PARALIZE: i16 = 0x0001;
+    pub const TELEPORT: i16 = 0x0002;
+    pub const CLEAR_RING: i16 = 0x0004;
+    pub const PROTECTION: i16 = 0x0008;
+    pub const REVIVAL: i16 = 0x0010;
+    pub const MUSCLE: i16 = 0x0020;
+    pub const FLAME: i16 = 0x0040;
+    pub const HEALING: i16 = 0x0080;
+    pub const PROBE: i16 = 0x0100;
+    /// 技巧项链：佩戴时技能修炼经验 ×3（C# `HumanObject.cs:2012`）。
+    pub const SKILL: i16 = 0x0200;
+    pub const NO_DURA_LOSS: i16 = 0x0400;
+    pub const BLINK: i16 = 0x0800;
+}
+
 /// GameData.db 中 Items 表的战斗/展示相关字段。
 #[derive(Clone, Debug, Default)]
 pub struct ItemInfo {
@@ -681,6 +702,8 @@ pub struct ItemInfo {
     pub can_mine: bool,
     /// `Items."绑定_*"` 列合成的 `BindMode` 位掩码（C# `ItemInfo.Bind`）。
     pub bind: i32,
+    /// `Items."特殊_*"` 列合成的 `SpecialItemMode` 位掩码（C# `ItemInfo.Unique`）。
+    pub special_item_mode: i16,
 }
 
 /// 装备的专属效果类别。数值由物品名称与模板字段共同判定，保持纵切实现的简单可验证。
@@ -1173,7 +1196,9 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
          \"绑定_死亡不掉落\",\"绑定_不可丢弃\",\"绑定_不可出售\",\"绑定_不可存仓\",\"绑定_不可交易\", \
          \"绑定_不可修理\",\"绑定_不可升级\",\"绑定_丢弃销毁\",\"绑定_死亡破碎\",\"绑定_装备绑定\", \
          \"绑定_不可特修\",\"绑定_不可婚戒\",\"绑定_不可租借\",\"绑定_不可分解\",\"绑定_不可邮寄\", \
-         \"绑定_英雄不可用\",\"绑定_英雄专用\",\"可挖矿\",\"属性_挖矿速度%\" FROM \"Items\""
+         \"绑定_英雄不可用\",\"绑定_英雄专用\",\"可挖矿\",\"属性_挖矿速度%\", \
+         \"特殊_麻痹\",\"特殊_传送\",\"特殊_净化\",\"特殊_保护\",\"特殊_复活\",\"特殊_神力\", \
+         \"特殊_火焰\",\"特殊_治愈\",\"特殊_探测\",\"特殊_技能\",\"特殊_不掉持久\",\"特殊_闪现\" FROM \"Items\""
     ).map_err(|e| format!("查询 Items 失败：{e}"))?;
     let rows = stmt.query_map([], |row| {
         let g = |i: usize| db_i64(row, i) as i32;
@@ -1244,6 +1269,20 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
             },
             can_mine: g(74) != 0,
             mine_rate_percent: g(75),
+            special_item_mode: {
+                // 列序 = C# `ItemSpecialColumns`（`GameDataSqliteStore.cs:149-160`）。
+                let bits = [
+                    special_item_mode::PARALIZE, special_item_mode::TELEPORT,
+                    special_item_mode::CLEAR_RING, special_item_mode::PROTECTION,
+                    special_item_mode::REVIVAL, special_item_mode::MUSCLE,
+                    special_item_mode::FLAME, special_item_mode::HEALING,
+                    special_item_mode::PROBE, special_item_mode::SKILL,
+                    special_item_mode::NO_DURA_LOSS, special_item_mode::BLINK,
+                ];
+                bits.iter().enumerate().fold(0i16, |mask, (i, bit)| {
+                    if g(76 + i) != 0 { mask | *bit } else { mask }
+                })
+            },
         })
     }).map_err(|e| e.to_string())?;
     for row in rows {

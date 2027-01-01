@@ -1161,6 +1161,75 @@ pot_health_amount: 0, pot_mana_amount: 0, pot_time_ms: 0,
     }
 
     #[test]
+    fn skill_gain_multiplier_scales_magic_experience_like_csharp() {
+        let mut guard = test_guard();
+        let c = base_character(1, "修炼倍率", 1, 10, 288, 616);
+        add_character(&mut guard, "lv", c, 1, 7);
+        {
+            let ch = guard.accounts.get_mut("lv").unwrap().characters.first_mut().unwrap();
+            ch.magics.push(learned(31, 0));
+            // `BuffType.Skill`（行会技能 Buff）：SkillGainMultiplier +2 → 基础 1 + 2 = 3。
+            ch.buffs.push(crate::state::CharacterBuff {
+                buff_type: rustcrystal_common::data::buff_type::SKILL,
+                object_id: 7, expire_time_ms: i64::MAX, infinite: true, paused: false,
+                caster_name: "行会".into(), caster_object_id: 0,
+                stats: vec![(rustcrystal_common::data::stat::SKILL_GAIN_MULTIPLIER, 2)],
+                values: Vec::new(), flag_for_removal: false,
+                last_time_ms: 0, next_time_ms: 0,
+            });
+        }
+        // exp = roll(1..=3) × 3 → 3/6/9（Need1=200 不会升级，只发 MagicLeveled）。
+        for _ in 0..6 {
+            {
+                let ch = guard.accounts.get_mut("lv").unwrap().characters.first_mut().unwrap();
+                ch.magics[0].experience = 0;
+            }
+            let msgs = level_magic_msgs(&mut guard, "lv", 1, 7, 31);
+            assert_eq!(msgs.len(), 1, "倍率下不升级只发 MagicLeveled：{msgs:?}");
+            let ch = guard.accounts.get("lv").unwrap().characters.first().unwrap();
+            assert!((3..=9).contains(&ch.magics[0].experience) && ch.magics[0].experience % 3 == 0,
+                "技能经验应为 roll×3：{}", ch.magics[0].experience);
+        }
+
+        // 佩戴「特殊_技能」物品（C# 技巧项链 `SpecialItemMode.Skill`）：基础倍率置 3，
+        // 叠加 Buff +2 → 5 → exp ∈ {5,10,15}。
+        std::sync::Arc::make_mut(&mut guard.entities).items.insert(999, rustcrystal_common::data::ItemInfo {
+            id: 999, name: "技巧项链".into(),
+            special_item_mode: rustcrystal_common::data::special_item_mode::SKILL,
+            ..Default::default()
+        });
+        {
+            let ch = guard.accounts.get_mut("lv").unwrap().characters.first_mut().unwrap();
+            ch.equipment[2] = Some(crate::state::CharacterItem {
+                unique_id: 555, item_index: 999, count: 1, ..Default::default()
+            });
+        }
+        for _ in 0..6 {
+            {
+                let ch = guard.accounts.get_mut("lv").unwrap().characters.first_mut().unwrap();
+                ch.magics[0].experience = 0;
+            }
+            let _ = level_magic_msgs(&mut guard, "lv", 1, 7, 31);
+            let ch = guard.accounts.get("lv").unwrap().characters.first().unwrap();
+            assert!((5..=15).contains(&ch.magics[0].experience) && ch.magics[0].experience % 5 == 0,
+                "佩戴特殊_技能物品后经验应为 roll×5：{}", ch.magics[0].experience);
+        }
+
+        // 满级角色 exp 先置 255 再乘倍率：C# unchecked byte 回绕 255×5(项链3+Buff2)=1275 → 251，
+        // 251 ≥ Need1(200) 升级，余量 251-200=51。
+        {
+            let ch = guard.accounts.get_mut("lv").unwrap().characters.first_mut().unwrap();
+            ch.level = u16::MAX;
+            ch.magics[0].experience = 0;
+        }
+        let _ = level_magic_msgs(&mut guard, "lv", 1, 7, 31);
+        let ch = guard.accounts.get("lv").unwrap().characters.first().unwrap();
+        assert_eq!((ch.magics[0].level, ch.magics[0].experience), (1, 51),
+            "255×5 回绕为 251，升级后余 51：{:?}",
+            (ch.magics[0].level, ch.magics[0].experience));
+    }
+
+    #[test]
     fn magic_key_updates_binding_and_clears_previous_occupant() {
         let state = test_shared();
         let rx;
