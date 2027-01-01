@@ -2611,6 +2611,15 @@ impl App {
             ServerMessage::ObjectProjectile { .. } | ServerMessage::ObjectSpell { .. }
             | ServerMessage::SetConcentration { .. } | ServerMessage::SetElemental { .. }
             | ServerMessage::Poisoned { .. } | ServerMessage::ObjectPoisoned { .. } => {}
+            ServerMessage::MapEffect { x, y, effect, .. } => {
+                // C# `S.MapEffect`：挖矿碎屑动画（`SpellEffect.Mine = 12`）。
+                // Rust 客户端以短暂"碎石"飘字近似原版碎屑粒子效果。
+                if effect == 12 {
+                    self.game.effects.push(DamageEffect {
+                        x, y, text: "碎石".to_string(), at: Instant::now(),
+                    });
+                }
+            }
             ServerMessage::Magic { spell, cast, .. } => {
                 // C# `S.Magic`：施法者本人的施法结果（方向取本地当前朝向）。
                 if cast {

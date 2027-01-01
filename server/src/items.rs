@@ -166,8 +166,7 @@ fn activate_player_world(guard: &mut RuntimeState, session_id: u64) {
 }
 
 /// 把角色背包里的物品实例转成客户端视图。
-pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {
-    guard.entities.items.get(&item.item_index).map(|info| UserItemView {
+pub fn item_view(guard: &RuntimeState, item: &CharacterItem) -> UserItemView {    guard.entities.items.get(&item.item_index).map(|info| UserItemView {
         unique_id: item.unique_id,
         item_index: item.item_index,
         name: info.name.clone(),
@@ -248,6 +247,91 @@ pub(crate) fn broadcast_looks(guard: &RuntimeState, session_id: u64, object_id: 
             let _ = session.tx.send(payload.clone());
         }
     }
+}
+
+/// 挖矿产出（C# `HumanObject.GetMinePayout:958-994`）：按 slot 段随机命中一种矿石，
+/// 生成带持久（`(min + rand(max-min)) * 1000`，`BonusChance` 追加）的物品入包。
+/// 背包满或未命中任何 slot 段则静默返回（与 C# 一致）。
+pub fn mine_payout(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+    session_id: u64,
+    set_index: usize,
+    to_session: &mut Vec<(u64, ServerMessage)>,
+) {
+    let Some(set) = guard.mine_sets.get(set_index).cloned() else { return };
+    if set.drops.is_empty() { return; }
+    let slot = (guard.rand() as u64 % set.total_slots.max(1) as u64) as u32;
+    let Some(drop) = set.drops.iter().find(|d| {
+        (d.min_slot as u32) <= slot && slot <= (d.max_slot as u32)
+    }) else { return };
+    // C# `MineSet.SetDrops`：物品名去空格、忽略大小写匹配；退化为先精确再扫描。
+    let item_index = guard.entities.item_by_name.get(drop.item_name.trim())
+        .copied()
+        .or_else(|| {
+            let key = drop.item_name.replace(' ', "");
+            guard.entities.item_by_name.iter()
+                .find(|(name, _)| name.replace(' ', "").eq_ignore_ascii_case(&key))
+                .map(|(_, id)| *id)
+        })
+        .unwrap_or(0);
+    if item_index == 0 { return; }
+    let Some(mut item) = guard.make_item(item_index, 1) else { return };
+    // C#：Ore 的 `CurrentDura = (MinDura + Next(MaxDura - MinDura)) * 1000`（上限 u16），
+    // `Next(100) <= BonusChance` 时追加 `Next(MaxBonusDura) * 1000`。
+    let range = drop.max_dura.saturating_sub(drop.min_dura) as u16;
+    let mut dura = ((drop.min_dura as u16)
+        + (guard.rand() as u16 % (range + 1).max(1))) as u32 * 1000;
+    if drop.bonus_chance > 0 && (guard.rand() as i32 % 100) <= drop.bonus_chance as i32 {
+        dura += (guard.rand() as u32 % drop.max_bonus_dura.max(1) as u32) as u32 * 1000;
+    }
+    item.current_dura = dura.min(u16::MAX as u32) as u16;
+    let view = item_view(guard, &item);
+    let (kind, effect, stack_size) = guard.entities.items.get(&item_index)
+        .map(|i| (i.kind, i.effect, i.stack_size.max(1)))
+        .unwrap_or((0, 0, 1));
+    let added = guard.accounts.get_mut(account)
+        .and_then(|a| a.characters.iter_mut().find(|c| c.index == char_index))
+        .map(|character| {
+            crate::state::bag_add_item(
+                &mut character.inventory, item, kind, effect, stack_size,
+            )
+        })
+        .unwrap_or(false);
+    if !added { return; } // C# `FreeSpace == 0` 直接 return。
+    to_session.push((session_id, ServerMessage::NewItemInfo(ItemInfoView {
+        item_index: view.item_index,
+        name: view.name.clone(),
+        image: view.image,
+        kind,
+    })));
+    to_session.push((session_id, ServerMessage::GainedItem(view)));
+}
+
+/// 挖矿对武器的磨损（C# `DamageItem(weapon, 5 + Random(15))`，`Attack:3403`）。
+/// 扣减成功返回 `(DuraChanged, 损坏时的 CharacterStats)`，无武器/已归零返回 `None`。
+pub fn damage_mining_weapon(
+    guard: &mut RuntimeState,
+    account: &str,
+    char_index: i32,
+) -> Option<(ServerMessage, Option<ServerMessage>)> {
+    let amount = 5 + (guard.rand() as i32 % 15);
+    let (uid, dura, snapshot) = {
+        let character = guard.accounts.get_mut(account)?
+            .characters.iter_mut().find(|c| c.index == char_index)?;
+        let item = character.equipment.first_mut()?.as_mut()?;
+        if item.current_dura == 0 { return None; }
+        item.current_dura = item.current_dura.saturating_sub(amount as u16);
+        let uid = item.unique_id;
+        let dura = item.current_dura;
+        let snap = if dura == 0 { Some(character.clone()) } else { None };
+        (uid, dura, snap)
+    };
+    Some((
+        ServerMessage::DuraChanged { unique_id: uid, current_dura: dura },
+        snapshot.map(|c| ServerMessage::CharacterStats(stats_message(guard, &c))),
+    ))
 }
 
 /// 进图时把背包、装备、金币和技能下发给客户端。

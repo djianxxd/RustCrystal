@@ -170,6 +170,8 @@ pub mod spell {
     // ---- 自定义 ----
     pub const BATTLE_CRY: u8 = 153;
     pub const PORTAL: u8 = 152;
+    /// C# `Spell.Rubble`（`Shared/Enums.cs:1276`）：挖矿碎屑地面法术对象。
+    pub const RUBBLE: u8 = 201;
 }
 
 /// C# `SpellEffect`（`Shared/Enums.cs:1296-1333`）：`S.ObjectEffect.Effect` 的取值。
@@ -5219,7 +5221,8 @@ fn complete_magic(
         | PendingMagicKind::CounterAttack { .. }
         | PendingMagicKind::WeaponDamage { .. }
         | PendingMagicKind::RangedMiss { .. }
-        | PendingMagicKind::WeaponFinalHit { .. } => {
+        | PendingMagicKind::WeaponFinalHit { .. }
+        | PendingMagicKind::Mine { .. } => {
             complete_warrior_magic(guard, pending, direct, broadcast, logs);
         }
         PendingMagicKind::Poisoning { .. }
@@ -7405,6 +7408,30 @@ fn complete_warrior_magic(
                 guard, pending, target, *damage, DefenceKind::Ac, direct, broadcast, logs,
             );
         }
+        PendingMagicKind::Mine { x, y } => {
+            // C# `HumanObject.CompleteMine:6819-6826`（`DelayedType.Mine` +400ms）：
+            // 广播 `S.MapEffect{SpellEffect.Mine=12, 碎屑位置, 玩家方向}`；
+            // 脚下碎屑（`Spell.Rubble=201`）方向 +1（<6 时，客户端按层数渲染碎屑堆），
+            // 并广播碎屑 `GetInfo()`（`S.ObjectSpell`）。
+            let (x, y) = (*x, *y);
+            let direction = get_character(guard, pending.caster_session)
+                .map(|c| c.direction)
+                .unwrap_or(0);
+            broadcast.push(ServerMessage::MapEffect {
+                x, y, effect: spell_effect::MINE, value: direction,
+            });
+            if let Some(so) = guard.spell_objects.iter_mut().find(|so| {
+                so.map == pending.map && so.x == x && so.y == y && so.spell == spell::RUBBLE
+            }) {
+                if so.direction < 6 {
+                    so.direction += 1;
+                }
+                broadcast.push(ServerMessage::ObjectSpell {
+                    object_id: so.object_id, x: so.x, y: so.y,
+                    spell: so.spell, direction: so.direction, param: so.param,
+                });
+            }
+        }
         PendingMagicKind::WeaponDamage { target, x, y, damage } => {
             // C# `HumanObject.CompleteAttack:6829-6887`（近战 `Attack:3246-3253` +300ms 与
             // 远程 `RangeAttack:2880-2882` +distance*50+550ms 共用）：`FatalSword` 激活时
@@ -8715,6 +8742,28 @@ pub(crate) fn counter_attack_cast(
     if let Some(skill) = guard.player_skills.get_mut(&session_id) {
         skill.counter_attack = false;
     }
+}
+
+/// 挖矿碎屑（C# `HumanObject.Attack:3359-3392`）：在施法者脚下找 `Spell.Rubble`
+/// 地面法术对象，有则刷新过期时间（5 分钟），无则生成（`Value=1`、`TickSpeed=2000`）。
+/// 返回对象 ID（0 = 施法者不存在）。
+pub(crate) fn spawn_rubble(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    broadcast: &mut Vec<ServerMessage>,
+) -> u32 {
+    let Some(snap) = snapshot_caster(guard, session_id) else { return 0 };
+    let duration_ms = 5 * 60 * 1000;
+    if let Some(so) = guard.spell_objects.iter_mut().find(|so| {
+        so.map == snap.map && so.x == snap.x && so.y == snap.y && so.spell == spell::RUBBLE
+    }) {
+        so.expire_time_ms = guard.time_ms + duration_ms;
+        return so.object_id;
+    }
+    spawn_spell_object(
+        guard, &snap, spell::RUBBLE, snap.x, snap.y, snap.x, snap.y, 0, false, 1,
+        2000, 0, duration_ms, true, 0, 0, broadcast,
+    )
 }
 
 /// C# `HumanObject.RangeAttack`（`HumanObject.cs:2852-2860`）：专注（Focus）判定。

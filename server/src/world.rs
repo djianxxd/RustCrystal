@@ -1325,6 +1325,19 @@ pub fn player_attack(
             );
             queue_weapon_damage(&mut guard, session_id, &account, char_index, object_id,
                 target_ref, vx, vy, weapon_hit.power, spell, 300);
+        } else if spell == 0 && !guard.grid.as_ref()
+            .map(|grid| grid.is_walkable(tx, ty)).unwrap_or(false)
+        {
+            // C# `HumanObject.Attack:3046-3061`：`spell == None` 且目标格 `!ValidPoint`
+            // （不可走，即矿墙）→ `Mined = true; goto Mining;`（`Attack:3344-3420`）。
+            let account_ref = account.clone();
+            let mine_logs = crate::world::mining_attempt(
+                &mut guard, session_id, account_ref, char_index, object_id,
+                tx, ty, direction, &mut to_session, &mut broadcast,
+            );
+            for line in mine_logs {
+                push_log(logs, line);
+            }
         } else if matches!(spell, 3 | 4 | 10) {
             // 前方格无目标：Thrusting(3) / HalfMoon(4) / CrossHalfMoon(10) 剑术范围清扫
             // （C# `HumanObject.Attack:3256-3341`）。
@@ -1353,6 +1366,131 @@ pub fn player_attack(
             }
         }
     }
+}
+
+/// 该格所属矿区下标（`mine_sets` 下标；`None` = 非矿区）。
+/// C# `Map.CreateMine:656-688`：`MapInfo.MineIndex` 覆盖全图，
+/// `MINEZONE(X,Y,范围,编号)` 按 `X-Size <= x < X+Size` 半开区间覆盖（编号 0 = 清除）。
+fn mine_set_at(guard: &RuntimeState, map_file: &str, x: i32, y: i32) -> Option<usize> {
+    let info = guard.maps.iter().find(|m| m.file.eq_ignore_ascii_case(map_file))?;
+    let mut mine = info.mine_index as i32;
+    for zone in &info.mine_zones {
+        let size = zone.size as i32;
+        if zone.x - size <= x && x < zone.x + size
+            && zone.y - size <= y && y < zone.y + size
+        {
+            mine = zone.mine as i32;
+        }
+    }
+    if mine <= 0 { None } else { Some((mine - 1) as usize) }
+}
+
+/// 挖矿尝试（C# `HumanObject.Attack` 的 `Mining:` 标签 `3344-3420`）。
+/// 攻击时即时结算：碎屑生成/刷新、产出入包、武器磨损；`MapEffect` 动画 +400ms 延时广播。
+/// 返回战斗日志行。
+#[allow(clippy::too_many_arguments)]
+pub fn mining_attempt(
+    guard: &mut RuntimeState,
+    session_id: u64,
+    account: Option<String>,
+    char_index: Option<i32>,
+    _object_id: u32,
+    tx: i32,
+    ty: i32,
+    _direction: u8,
+    to_session: &mut Vec<(u64, ServerMessage)>,
+    broadcast: &mut Vec<ServerMessage>,
+) -> Vec<String> {
+    let mut logs = Vec::new();
+    let Some(account) = account.as_deref() else { return logs };
+    // C# `Attack:3347-3353`：武器必须装备、`CanMine`（鹤嘴锄）且持久 > 0。
+    let weapon = {
+        let Some(character) = guard.accounts.get(account)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
+        else { return logs };
+        let Some(item) = character.equipment.first().and_then(|e| e.as_ref()) else { return logs };
+        if item.current_dura == 0 { return logs; }
+        let Some(info) = guard.entities.items.get(&item.item_index) else { return logs };
+        if !info.can_mine { return logs; }
+        info.accuracy
+    };
+    // C# `Attack:3355-3357`：当前地图必须有矿区且目标格在矿区内。
+    let Some(set_index) = mine_set_at(guard, &guard.current_map, tx, ty) else { return logs };
+    let Some(mine_set) = guard.mine_sets.get(set_index).cloned() else { return logs };
+
+    let (px, py) = {
+        let character = guard.accounts.get(account)
+            .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index));
+        match character {
+            Some(c) => (c.x, c.y),
+            None => return logs,
+        }
+    };
+
+    let key = (guard.current_map.clone(), tx, ty);
+    // 先拷出矿点状态再操作，避免 `spot` 借用与 `guard.rand()` 冲突。
+    let (mut stones_left, mut regen_tick) = {
+        let spot = guard.mine_spots.entry(key).or_default();
+        (spot.stones_left, spot.last_regen_tick)
+    };
+    let key = (guard.current_map.clone(), tx, ty);
+    if stones_left > 0 {
+        stones_left -= 1;
+        // C# `Attack:3361`：`Next(100) < HitRate + 武器准确 * 10` 才产出碎屑。
+        let hit_chance = mine_set.hit_rate as i32 + weapon * 10;
+        if (guard.rand() as i32 % 100) < hit_chance {
+            // 碎屑：脚下刷新/生成（即时），`MapEffect` 动画 +400ms 延时（CompleteMine）。
+            let rubble_id = crate::magic::spawn_rubble(guard, session_id, broadcast);
+            if rubble_id != 0 {
+                let due_ms = guard.time_ms + 400;
+                let map = guard.current_map.clone();
+                let caster_account = account.to_string();
+                let caster_index = char_index.unwrap_or(0);
+                let caster_object_id = guard.sessions.get(&session_id)
+                    .map(|s| s.object_id).unwrap_or(0);
+                guard.pending_magic.push(crate::state::PendingMagic {
+                    due_ms,
+                    map,
+                    caster_session: session_id,
+                    caster_account,
+                    caster_index,
+                    caster_object_id,
+                    spell: 0,
+                    level: 0,
+                    kind: crate::state::PendingMagicKind::Mine { x: px, y: py },
+                });
+            }
+            // C# `Attack:3397-3402`：`Next(100) < DropRate + MineRatePercent` 产出矿石。
+            let mine_rate_percent = 0; // C# `Stats[Stat.MineRatePercent]`：Rust 属性表未建模。
+            if (guard.rand() as i32 % 100) < mine_set.drop_rate as i32 + mine_rate_percent {
+                crate::items::mine_payout(
+                    guard, account, char_index.unwrap_or(0), session_id, set_index, to_session,
+                );
+            }
+            // C# `Attack:3404`：`DamageItem(weapon, 5 + Random(15))`。
+            if let Some((dura, broken)) =
+                crate::items::damage_mining_weapon(guard, account, char_index.unwrap_or(0))
+            {
+                to_session.push((session_id, dura));
+                if let Some(stats) = broken {
+                    to_session.push((session_id, stats));
+                }
+            }
+            let player_name = guard.accounts.get(account)
+                .and_then(|a| a.characters.iter().find(|c| Some(c.index) == char_index))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("玩家{session_id}"));
+            logs.push(format!("[挖矿] {player_name} 在 ({tx},{ty}) 挖到了矿石碎屑"));
+        }
+    } else if guard.time_ms > regen_tick {
+        // C# `Attack:3406-3413`：矿点耗尽后按 `SpotRegenRate` 分钟再生随机 `MaxStones` 次。
+        regen_tick = guard.time_ms + mine_set.spot_regen_rate as u64 * 60 * 1000;
+        stones_left = (guard.rand() % mine_set.max_stones.max(1) as u32) as u8;
+    }
+    let spot = guard.mine_spots.entry(key).or_default();
+    spot.stones_left = stones_left;
+    spot.last_regen_tick = regen_tick;
+    logs
 }
 
 /// 排入武器普攻延时伤害（C# `DelayedType.Damage`）：近战 +300ms、远程 +`distance*50+550`ms，

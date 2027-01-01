@@ -5964,3 +5964,171 @@
             "延时结算应广播伤害飘字");
     }
 
+
+    /// 构造挖矿测试环境：玩家 (20,20)、目标格 (21,20) 为矿墙、矿区配置可确定性命中。
+    fn mining_setup(guard: &mut RuntimeState) {
+        guard.grid = Some(test_grid(40, 40, &[(21, 20)]));
+        // 矿区：地图 "0" 全图 mine_index=1；确定性配置（必中碎屑、必中产出段）。
+        guard.maps.retain(|m| !m.file.eq_ignore_ascii_case("0"));
+        guard.maps.push(rustcrystal_common::data::MapInfoEntry {
+            file: "0".into(), mine_index: 1, ..Default::default()
+        });
+        guard.mine_sets = vec![rustcrystal_common::data::MineSet {
+            name: "测试矿区".into(),
+            spot_regen_rate: 5,
+            max_stones: 80,
+            hit_rate: 100,
+            drop_rate: 100,
+            total_slots: 1,
+            drops: vec![rustcrystal_common::data::MineDrop {
+                item_name: "金矿".into(),
+                min_slot: 0, max_slot: 0, min_dura: 3, max_dura: 16,
+                bonus_chance: 0, max_bonus_dura: 0,
+            }],
+        }];
+        // 预置矿点剩余次数（C# 首挖 stones_left=0 时只走再生）。
+        guard.mine_spots.insert(("0".into(), 21, 20), crate::state::MineSpot {
+            stones_left: 10, last_regen_tick: 0,
+        });
+        guard.time_ms = 10_000;
+    }
+
+    /// 鹤嘴锄装备（真实物品表 id 836，`CanMine`）。
+    fn pickaxe() -> Option<crate::state::CharacterItem> {
+        Some(crate::state::CharacterItem {
+            unique_id: 1,
+            item_index: 836,
+            count: 1,
+            current_dura: 1000,
+            max_dura: 1000,
+            soul_bound_id: -1, identified: true, cursed: false,
+            wedding_ring: -1, buyback_expiry_date_ms: 0,
+        })
+    }
+
+    #[test]
+    fn mining_requires_pickaxe_and_mine_zone() {
+        // C# `Attack:3347-3357`：武器必须 `CanMine`（鹤嘴锄）且目标格在矿区内，否则直接返回。
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[(21, 20)]));
+        guard.time_ms = 10_000;
+        // 矿区内但武器不可挖矿（默认装备空）。
+        let c = base_character(1, "战士", 0, 35, 20, 20);
+        let _rx = add_character(&mut guard, "warrior", c, 1, 7);
+        let mut to_session = Vec::new();
+        let mut broadcast = Vec::new();
+        crate::world::mining_attempt(
+            &mut guard, 1, Some("warrior".into()), Some(1), 7,
+            21, 20, 2, &mut to_session, &mut broadcast,
+        );
+        assert!(guard.mine_spots.is_empty(), "无鹤嘴锄不应创建矿点状态");
+        assert!(guard.pending_magic.is_empty(), "无鹤嘴锄不应排延时");
+        // 鹤嘴锄但非矿区（maps 无 mine_index=1 的 "0" 条目）。
+        let mut guard = test_guard();
+        guard.grid = Some(test_grid(40, 40, &[(21, 20)]));
+        guard.maps.retain(|m| !m.file.eq_ignore_ascii_case("0"));
+        guard.mine_sets = vec![rustcrystal_common::data::MineSet::default()];
+        let mut c = base_character(1, "战士", 0, 35, 20, 20);
+        c.equipment = vec![pickaxe()];
+        let _rx = add_character(&mut guard, "warrior", c, 1, 7);
+        guard.time_ms = 10_000;
+        let mut to_session = Vec::new();
+        let mut broadcast = Vec::new();
+        crate::world::mining_attempt(
+            &mut guard, 1, Some("warrior".into()), Some(1), 7,
+            21, 20, 2, &mut to_session, &mut broadcast,
+        );
+        assert!(guard.mine_spots.is_empty(), "非矿区不应创建矿点状态");
+        assert!(guard.pending_magic.is_empty(), "非矿区不应排延时");
+    }
+
+    #[test]
+    fn mining_attack_queues_delayed_mine_effect() {
+        // C# `Attack:3344-3420`：命中碎屑判定后排 `DelayedType.Mine` +400ms。
+        let state = test_shared();
+        let logs: SharedLog = Arc::new(Mutex::new(Vec::new()));
+        let rx;
+        {
+            let mut guard = state.lock().unwrap();
+            mining_setup(&mut guard);
+            let mut c = base_character(1, "战士", 0, 35, 20, 20);
+            c.equipment = vec![pickaxe()];
+            rx = add_character(&mut guard, "warrior", c, 1, 7);
+        }
+        crate::world::player_attack(&state, &logs, 1, 2, 0);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending_magic.len(), 1, "挖矿应排一条 MapEffect 延时");
+            let p = &guard.pending_magic[0];
+            assert_eq!(p.due_ms, 10_400, "C# DelayedType.Mine 为 +400ms");
+            assert!(matches!(p.kind, crate::state::PendingMagicKind::Mine { x: 20, y: 20 }),
+                "延时 Mine 的碎屑位置应为玩家脚下 (20,20)，实际 {:?}", p.kind);
+            let spot = guard.mine_spots.get(&("0".into(), 21, 20)).unwrap();
+            assert_eq!(spot.stones_left, 9, "每挖一次 StonesLeft 减 1");
+            let dura = guard.accounts.get("warrior").unwrap().characters[0]
+                .equipment[0].as_ref().unwrap().current_dura;
+            assert!(dura < 1000, "C# DamageItem(5+rand(15)) 应扣武器持久，实际 {dura}");
+        }
+        let msgs = drain(&rx);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMessage::ObjectAttack { .. })),
+            "挖矿攻击动作应立即广播");
+        assert!(msgs.iter().all(|m| !matches!(m, ServerMessage::MapEffect { .. })),
+            "MapEffect 应延时到 CompleteMine 才广播");
+        // 延时结算：MapEffect + 碎屑方向 +1。
+        let mut guard = state.lock().unwrap();
+        let (_, broadcast) = pump(&mut guard, 10_500);
+        // C# CompleteMine 的 Value = 结算时刻玩家朝向（本测试攻击方向 2）。
+        assert!(broadcast.iter().any(|m| matches!(m,
+            ServerMessage::MapEffect { x: 20, y: 20, effect: 12, value: 2 })),
+            "延时结算应广播 MapEffect{{Mine=12}}: {broadcast:?}");
+        let rubble = guard.spell_objects.iter().find(|so| so.spell == spell::RUBBLE);
+        assert!(rubble.is_some(), "玩家脚下应生成 Rubble 碎屑法术对象");
+        assert_eq!(rubble.unwrap().direction, 1, "C# CompleteMine：碎屑方向 +1");
+        assert!(broadcast.iter().any(|m| matches!(m, ServerMessage::ObjectSpell { spell: 201, .. })),
+            "碎屑 GetInfo 应广播 ObjectSpell");
+    }
+
+    #[test]
+    fn mining_payout_grants_ore_with_dura() {
+        // C# `GetMinePayout:958-994`：命中 slot 段给矿石入包，持久 (min+rand(range))*1000。
+        let mut guard = test_guard();
+        mining_setup(&mut guard);
+        let mut c = base_character(1, "战士", 0, 35, 20, 20);
+        c.equipment = vec![pickaxe()];
+        let _rx = add_character(&mut guard, "warrior", c, 1, 7);
+        crate::world::mining_attempt(
+            &mut guard, 1, Some("warrior".into()), Some(1), 7,
+            21, 20, 2, &mut Vec::new(), &mut Vec::new(),
+        );
+        let character = &guard.accounts.get("warrior").unwrap().characters[0];
+        let ore = character.inventory.iter().flatten()
+            .find(|i| i.item_index == 827);
+        assert!(ore.is_some(), "必中产出段应把金矿(827)放入背包");
+        let ore = ore.unwrap();
+        assert!(ore.current_dura >= 3000 && ore.current_dura <= 16000,
+            "金矿持久应为 (3+rand(13))*1000，实际 {}", ore.current_dura);
+    }
+
+    #[test]
+    fn mining_exhausted_spot_regens_stones() {
+        // C# `Attack:3406-3413`：StonesLeft 耗尽后按 SpotRegenRate 分钟再生随机 MaxStones。
+        let mut guard = test_guard();
+        mining_setup(&mut guard);
+        let mut c = base_character(1, "战士", 0, 35, 20, 20);
+        c.equipment = vec![pickaxe()];
+        let _rx = add_character(&mut guard, "warrior", c, 1, 7);
+        let mut to_session = Vec::new();
+        let mut broadcast = Vec::new();
+        let key = ("0".into(), 21, 20);
+        guard.mine_spots.insert(key.clone(), crate::state::MineSpot {
+            stones_left: 0, last_regen_tick: 0,
+        });
+        crate::world::mining_attempt(
+            &mut guard, 1, Some("warrior".into()), Some(1), 7,
+            21, 20, 2, &mut to_session, &mut broadcast,
+        );
+        let spot = guard.mine_spots.get(&key).unwrap();
+        assert!(spot.stones_left > 0, "耗尽矿点应再生出随机石头数");
+        assert!(spot.last_regen_tick >= 10_000 + 5 * 60 * 1000,
+            "再生时间应为 time + SpotRegenRate*60*1000");
+    }

@@ -219,6 +219,8 @@ pub mod ids {
         pub const PAUSE_BUFF: i16 = 146;
         /// C# `S.ObjectSpell`（149）：地面持续法术对象（火墙/毒云等）。
         pub const OBJECT_SPELL: i16 = 149;
+        /// C# `S.MapEffect`（141）：地图特效（挖矿 Mine=12、碎屑 Rubble=201 等）。
+        pub const MAP_EFFECT: i16 = 141;
         /// C# `S.SetConcentration`（216）与 `S.SetElemental`（217）。
         pub const SET_CONCENTRATION: i16 = 216;
         pub const SET_ELEMENTAL: i16 = 217;
@@ -1851,6 +1853,9 @@ pub enum ServerMessage {
     PauseBuff { buff_type: u8, object_id: u32, paused: bool },
     /// C# `S.ObjectSpell`（包号 149）：ObjectID + Location + Spell + Direction + Param。
     ObjectSpell { object_id: u32, x: i32, y: i32, spell: u8, direction: u8, param: bool },
+    /// C# `S.MapEffect`（包号 141）：Location + SpellEffect + Value。
+    /// 挖矿碎屑动画（`SpellEffect.Mine = 12`）与地图事件（`Rubble = 201` 等）共用。
+    MapEffect { x: i32, y: i32, effect: u8, value: u8 },
     /// C# `S.SetConcentration`（包号 216）：ObjectID + Enabled + Interrupted。
     SetConcentration { object_id: u32, enabled: bool, interrupted: bool },
     /// C# `S.SetElemental`（包号 217）：ObjectID + Enabled + Casted + Value + ElementType + ExpLast。
@@ -2858,6 +2863,12 @@ pub fn decode_server(id: i16, body: &[u8]) -> Result<Option<ServerMessage>, Stri
             direction: r.u8()?,
             param: r.bool()?,
         },
+        ids::s::MAP_EFFECT => ServerMessage::MapEffect {
+            x: r.i32()?,
+            y: r.i32()?,
+            effect: r.u8()?,
+            value: r.u8()?,
+        },
         ids::s::SET_CONCENTRATION => ServerMessage::SetConcentration {
             object_id: r.u32()?,
             enabled: r.bool()?,
@@ -3743,6 +3754,11 @@ impl ServerMessage {
                 let mut w = PacketWriter::new();
                 w.u32(*object_id); w.i32(*x); w.i32(*y); w.u8(*spell); w.u8(*direction); w.bool(*param);
                 framed(ids::s::OBJECT_SPELL, w.into_inner())
+            }
+            ServerMessage::MapEffect { x, y, effect, value } => {
+                let mut w = PacketWriter::new();
+                w.i32(*x); w.i32(*y); w.u8(*effect); w.u8(*value);
+                framed(ids::s::MAP_EFFECT, w.into_inner())
             }
             ServerMessage::SetConcentration { object_id, enabled, interrupted } => {
                 let mut w = PacketWriter::new();

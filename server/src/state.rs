@@ -378,6 +378,10 @@ pub enum PendingMagicKind {
     /// 弓手远程普攻未命中的延时 Miss 飘字（C# `DelayedType.DamageIndicator` →
     /// `CompleteDamageIndicator:6915-6922`：目标有效才广播 `DamageType.Miss`）。
     RangedMiss { target: MagicTargetRef, x: i32, y: i32 },
+    /// 挖矿碎屑动画延时结算（C# `DelayedType.Mine` +400ms → `CompleteMine:6819-6826`）：
+    /// 广播 `S.MapEffect{SpellEffect.Mine}` 并让脚下碎屑（Rubble）方向 +1（堆叠层数）。
+    /// `x, y` 为施法时玩家脚下的碎屑位置。
+    Mine { x: i32, y: i32 },
 }
 
 /// 延时魔法动作：C# `ActionList` 中的 `DelayedAction(DelayedType.Magic, time, ...)`。
@@ -1555,6 +1559,15 @@ pub struct PlayerSkillState {
     pub binding_shot_target: Option<u32>,
 }
 
+/// 每格矿区状态（C# `MineSpot`，`Server/MirDatabase/MineInfo.cs:53-58`）。
+#[derive(Clone, Debug, Default)]
+pub struct MineSpot {
+    /// 剩余可挖次数（C# `StonesLeft`，耗尽后按 `SpotRegenRate` 分钟再生）。
+    pub stones_left: u8,
+    /// 上次再生时间（C# `LastRegenTick`，服务器毫秒）。
+    pub last_regen_tick: u64,
+}
+
 pub struct RuntimeState {
     pub accounts: HashMap<String, Account>,
     pub sessions: HashMap<u64, Session>,
@@ -1631,6 +1644,11 @@ pub struct RuntimeState {
     pub retry_casts: Vec<RetryCast>,
     /// 地面持续法术对象（C# `Map.Spells` / `SpellObject`），按施法地图结算。
     pub spell_objects: Vec<SpellObject>,
+    /// 矿区产出配置（C# `Settings.MineSetList`，`MineSet` 下标 = 编号-1）。
+    pub mine_sets: Vec<rustcrystal_common::data::MineSet>,
+    /// 每格矿区状态（C# `Map.Mine[x,y]` 的 `MineSpot`）：剩余可挖次数与再生时间。
+    /// 键为 `(地图文件名, x, y)`，首次挖矿时惰性创建。
+    pub mine_spots: std::collections::HashMap<(String, i32, i32), MineSpot>,
     /// 地面法术对象 ID 计数器（C# `MapObject.ObjectID` 分配中的法术段）。
     pub next_spell_object_id: u32,
     /// 进入地图的对象顺序号计数器（C# `Cell.Objects` 追加序）。
@@ -1734,6 +1752,8 @@ impl RuntimeState {
             pending_teleports: Vec::new(),
             retry_casts: Vec::new(),
             spell_objects: Vec::new(),
+            mine_sets: rustcrystal_common::data::default_mine_sets(),
+            mine_spots: std::collections::HashMap::new(),
             next_spell_object_id: 0x4000_0000,
             next_enter_seq: 1,
             player_skills: HashMap::new(),

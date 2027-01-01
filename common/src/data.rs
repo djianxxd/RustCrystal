@@ -95,7 +95,87 @@ pub struct MapInfoEntry {
     /// C# `MapInfo.FireWallLimit` / `FireWallCount`：`FIREWALLLIMIT` + `FIREWALLCOUNT(n)`。
     pub fire_wall_limit: bool,
     pub fire_wall_count: i32,
+    /// C# `MapInfo.MineIndex`：`MINE(矿区编号)`，整图默认矿区（1-based，0 = 无矿区）。
+    pub mine_index: u8,
+    /// C# `MapInfo.MineZones`：`MINEZONE(X,Y,范围,矿区编号)` 覆盖/清空（编号 0 = 清除）。
+    pub mine_zones: Vec<MineZone>,
     pub spawns: Vec<SpawnInfo>,
+}
+
+/// MapInfo.txt 中的 `MINEZONE(X,Y,范围,矿区编号)`（C# `MineZone`）。
+/// 按切比雪夫距离 `max(|dx|,|dy|) < size` 覆盖 `mine_index`（编号 0 = 清除该区域矿区）。
+#[derive(Clone, Debug, Default)]
+pub struct MineZone {
+    pub x: i32,
+    pub y: i32,
+    pub size: u16,
+    pub mine: u8,
+}
+
+/// C# `MineDrop`（`Server/MirDatabase/MineInfo.cs:60-70`）。
+/// 中文数据集的矿石名为"金矿/银矿/铜矿/黑铁矿石/铂金矿/红宝石矿/软玉矿石/紫水晶矿石"，
+/// 对应 C# 英文源名（GoldOre/SilverOre/…），由 `item_by_name` 在结算时解析。
+#[derive(Clone, Debug, Default)]
+pub struct MineDrop {
+    pub item_name: String,
+    pub min_slot: u8,
+    pub max_slot: u8,
+    pub min_dura: u8,
+    pub max_dura: u8,
+    pub bonus_chance: u8,
+    pub max_bonus_dura: u8,
+}
+
+/// C# `MineSet`（`Server/MirDatabase/MineInfo.cs:4-50`）：
+/// 矿区产出配置（C# `Settings.LoadMines` 无 Mines.ini 时的两套默认）。
+#[derive(Clone, Debug, Default)]
+pub struct MineSet {
+    pub name: String,
+    pub spot_regen_rate: u8,
+    pub max_stones: u8,
+    pub hit_rate: u8,
+    pub drop_rate: u8,
+    pub total_slots: u32,
+    pub drops: Vec<MineDrop>,
+}
+
+impl MineSet {
+    fn new(mine_type: u8, name: &str) -> Self {
+        let mut set = Self {
+            name: name.to_string(),
+            spot_regen_rate: 5,
+            max_stones: 80,
+            hit_rate: 25,
+            drop_rate: 10,
+            total_slots: 100,
+            drops: Vec::new(),
+        };
+        // C# `MineSet(byte mineType)`：slot 段与持久范围两套默认一致，只差矿石名。
+        let ores: &[&str] = if mine_type == 1 {
+            set.total_slots = 120;
+            &["金矿", "银矿", "铜矿", "黑铁矿石"]
+        } else {
+            &["铂金矿", "红宝石矿", "软玉矿石", "紫水晶矿石"]
+        };
+        let segments: [(u8, u8); 4] = [(1, 2), (3, 20), (21, 45), (46, 56)];
+        for (i, ore) in ores.iter().enumerate() {
+            set.drops.push(MineDrop {
+                item_name: (*ore).to_string(),
+                min_slot: segments[i].0,
+                max_slot: segments[i].1,
+                min_dura: 3,
+                max_dura: 16,
+                bonus_chance: 20,
+                max_bonus_dura: 10,
+            });
+        }
+        set
+    }
+}
+
+/// C# `Settings.LoadMines`（`Server/Settings.cs:1927-1934`）无 Mines.ini 时的默认两套矿区。
+pub fn default_mine_sets() -> Vec<MineSet> {
+    vec![MineSet::new(1, "黑铁矿区"), MineSet::new(2, "宝石矿区")]
 }
 
 /// MapInfo.txt 中的 RESPAWN(X,Y,怪物编号,数量,范围,间隔,随机间隔,朝向,刷怪编号)。
@@ -315,6 +395,8 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
                 no_drop_monster: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("NODROPMONSTER")),
                 fire_wall_limit: rest.split_whitespace().any(|w| w.eq_ignore_ascii_case("FIREWALLLIMIT")),
                 fire_wall_count: param_i32(rest, "FIREWALLCOUNT", 0),
+                mine_index: param_i32(rest, "MINE", 0).clamp(0, 255) as u8,
+                mine_zones: Vec::new(),
                 spawns: Vec::new(),
             };
             if let Some(point) = param(rest, "STARTZONE").and_then(|v| parse_point_pair(&v)) {
@@ -336,6 +418,17 @@ pub fn parse_map_info(path: &Path) -> Result<Vec<MapInfoEntry>, String> {
             let inside = raw.split(')').next().unwrap_or(raw);
             if let Some(spawn) = parse_spawn(inside, current.spawns.len()) {
                 current.spawns.push(spawn);
+            }
+        } else if let Some(raw) = line.strip_prefix("MINEZONE(") {
+            // C# `MapInfoText.cs:96-110`：`MINEZONE(X,Y,范围,矿区编号)`。
+            let parts: Vec<&str> = raw.trim_end_matches(')').split(',').map(str::trim).collect();
+            if parts.len() >= 4 {
+                if let (Ok(x), Ok(y), Ok(size), Ok(mine)) = (
+                    parts[0].parse::<i32>(), parts[1].parse::<i32>(),
+                    parts[2].parse::<u16>(), parts[3].parse::<u8>(),
+                ) {
+                    current.mine_zones.push(MineZone { x, y, size, mine });
+                }
             }
         }
     }
@@ -530,6 +623,8 @@ pub struct ItemInfo {
     pub slots: u8,
     /// `Items."需要鉴定"`（C# `ItemInfo.NeedIdentify`）。
     pub need_identify: bool,
+    /// `Items."可挖矿"`（C# `ItemInfo.CanMine`）：武器可挖矿（鹤嘴锄）。
+    pub can_mine: bool,
     /// `Items."绑定_*"` 列合成的 `BindMode` 位掩码（C# `ItemInfo.Bind`）。
     pub bind: i32,
 }
@@ -1024,7 +1119,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
          \"绑定_死亡不掉落\",\"绑定_不可丢弃\",\"绑定_不可出售\",\"绑定_不可存仓\",\"绑定_不可交易\", \
          \"绑定_不可修理\",\"绑定_不可升级\",\"绑定_丢弃销毁\",\"绑定_死亡破碎\",\"绑定_装备绑定\", \
          \"绑定_不可特修\",\"绑定_不可婚戒\",\"绑定_不可租借\",\"绑定_不可分解\",\"绑定_不可邮寄\", \
-         \"绑定_英雄不可用\",\"绑定_英雄专用\" FROM \"Items\""
+         \"绑定_英雄不可用\",\"绑定_英雄专用\",\"可挖矿\" FROM \"Items\""
     ).map_err(|e| format!("查询 Items 失败：{e}"))?;
     let rows = stmt.query_map([], |row| {
         let g = |i: usize| db_i64(row, i) as i32;
@@ -1093,6 +1188,7 @@ pub fn load_game_entities(root: &Path) -> Result<GameEntities, String> {
                     if g(57 + i) != 0 { mask | *bit } else { mask }
                 })
             },
+            can_mine: g(74) != 0,
         })
     }).map_err(|e| e.to_string())?;
     for row in rows {

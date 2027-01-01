@@ -470,3 +470,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
 - `net_tests.rs` `login_select_enter_game_flow`：攻击断言前推进两个世界 tick（延时结算需要）；选怪/落点避开安全区与守卫——两段式结算走 `IsAttackTarget`（`monster_is_attack_target` 的安全区互不可攻规则），这是相对旧即时路径的**行为修正**（旧路径绕过了安全区判定）；测试选到安全区内的怪会静默不结算，属正确行为。
 - 行为影响：近战/远程普攻伤害现在尊重 `IsAttackTarget`（安全区、怪物出生保护等在结算时判定），与 C# `CompleteAttack` 一致；伤害数值从旧纵切公式改为"攻击力掷骰 + 被动修正"后由 `Attacked` 结算护甲/闪避/暴击，同级怪的实结伤害与原版更接近。
 - 边界：延时分辨率受世界 tick 250ms 粒度限制；`Attack` 的挖矿（Mining）分支仍未实现；装备吸血现为近战/远程命中结算通用（原先仅近战）。
+
+## 挖矿（Mining）分支两段式实现（2027-01-01 续四）
+
+- `common/src/data.rs`：
+  - `ItemInfo` 新增 `can_mine: bool`（数据库 `Items."可挖矿"` 列，C# `ItemInfo.CanMine`；鹤嘴锄 836/837 为真）；
+  - `MapInfoEntry` 新增 `mine_index: u8`（`MINE(矿区编号)`）与 `mine_zones: Vec<MineZone>`（`MINEZONE(X,Y,范围,编号)`，`parse_map_info` 解析）；`MineZone` 按半开区间 `X-Size <= x < X+Size` 覆盖/清空（编号 0 = 清除，C# `Map.CreateMine:656-688`）；
+  - 新增 `MineSet`/`MineDrop`（C# `Server/MirDatabase/MineInfo.cs`）与 `default_mine_sets()`（C# `Settings.LoadMines` 无 Mines.ini 时的两套默认：黑铁矿区 slot 上限 120、宝石矿区 100；中文数据集矿石名"金矿/银矿/铜矿/黑铁矿石/铂金矿/红宝石矿/软玉矿石/紫水晶矿石"对应 C# 英文源名，结算时经 `item_by_name` 解析）。
+- `common/src/protocol.rs`：新增 `S.MapEffect`（包号 141，C# `ServerPacketIds.MapEffect`）——`X/Y(i32) + SpellEffect(u8) + Value(u8)`，含编解码。
+- `server/src/state.rs`：`PendingMagicKind::Mine { x, y }`（碎屑位置）；`RuntimeState` 新增 `mine_sets`（构造时 `default_mine_sets()`）与 `mine_spots: HashMap<(地图,x,y), MineSpot>`（惰性创建）。
+- `server/src/magic.rs`：`spell::RUBBLE = 201`；新增 `spawn_rubble`（脚下找 Rubble 刷新 5 分钟过期，无则 `spawn_spell_object` 生成）；`complete_warrior_magic` 新增 `Mine` 分支（C# `CompleteMine:6819-6826`：广播 `MapEffect{Mine=12, 碎屑位置, 玩家当前方向}`、碎屑 `direction<6` 时 +1 并广播 `ObjectSpell`）。
+- `server/src/world.rs`：`player_attack` 在"怪物/玩家均无目标"后新增挖矿分支——`spell == 0` 且目标格 `!is_walkable`（矿墙，对应 C# `!ValidPoint` + `Spell.None` → `Mined=true; goto Mining;`）→ `mining_attempt`：
+  - 前置：武器装备且 `can_mine`、`current_dura > 0`（C# `Attack:3347-3353`）；
+  - `mine_set_at`：`MineIndex` 全图 + `MINEZONE` 半开区间覆盖（C# `Map.CreateMine`）；
+  - `StonesLeft > 0`：递减 1；`Next(100) < HitRate + 武器准确*10` 时——`spawn_rubble`（即时）+ 排 `due = time+400` 的 `Mine`（动画延时两段式）；`Next(100) < DropRate + MineRatePercent(未建模,0)` 时 `items::mine_payout` 即时入包；`items::damage_mining_weapon`（`5+rand(15)` 扣武器持久，归零发 `CharacterStats`）；
+  - `StonesLeft == 0`：`Next(time) > LastRegenTick` 时再生（`+SpotRegenRate*60*1000`，`stones = rand(MaxStones)`）。
+- `server/src/items.rs`：`mine_payout`（C# `GetMinePayout:958-994`：背包满 return、`slot = rand(TotalSlots)`、slot 段匹配 → `make_item` + 矿石持久 `(min+rand(range))*1000` + `Next(100) <= BonusChance` 追加 `rand(MaxBonusDura)*1000` → `bag_add_item` + `NewItemInfo`/`GainedItem`）；`damage_mining_weapon`（`DamageItem` 对齐）。
+- 测试：`magic_tests.rs` 新增 4 项——`mining_requires_pickaxe_and_mine_zone`（无锄/非矿区均静默）、`mining_attack_queues_delayed_mine_effect`（排队 `+400ms`、`StonesLeft` 递减、持久扣减、pump 后 `MapEffect{effect:12,value:朝向}` + Rubble 方向 +1 + `ObjectSpell{spell:201}`）、`mining_payout_grants_ore_with_dura`（金矿 827 入包、持久 3000..16000）、`mining_exhausted_spot_regens_stones`（耗尽再生）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **390** 项（client 102、common 56、guiedit 24、microgateway 30、server 164、tools 14）。
+- 边界：`MineRatePercent`（挖矿产出加成属性）未建模计 0；`Mines.ini` 自定义矿区配置未读取（用 C# 默认两套）；SDL3 客户端已接 `S.MapEffect(141)` 的挖矿动画（`SpellEffect.Mine=12` 时在碎屑位置显示短暂"碎石"飘字近似原版粒子效果）。
