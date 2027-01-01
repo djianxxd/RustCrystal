@@ -36,7 +36,7 @@
 | 客户端对话框 | `Client/MirScenes/Dialogs` 39 文件 / 25,445 行 | 约 18 个区域有对应绘制函数 | 很多是简化面板 |
 | 协议消息类型 | `ClientPacketIds` 165 / `ServerPacketIds` 287 | `ClientMessage` 77 / `ServerMessage` 122 | Rust 含扩展包，不是 1:1 同名映射 |
 | 可玩法术 | `Spell` 枚举 `<200` 共 110 项（含 5 个 custom） | 全部原版可玩法术均有显式对齐分支或显式空处理（2027-01-01）；`legacy_effect` 仅作未知技能兜底 | 无已知技能落入 `legacy_effect`；普攻已按 C# 改为两段式延时结算（近战 +300ms、远程 +`distance*50+550ms` 的 `DelayedType.Damage`，2027-01-01 续二/三） |
-| 自动化测试 | 原版独立测试项目 | workspace 392 项串行通过（client 102、common 56、guiedit 24、microgateway 30、server 166、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
+| 自动化测试 | 原版独立测试项目 | workspace 395 项串行通过（client 102、common 58、guiedit 24、microgateway 30、server 167、tools 14） | 本轮只审计服务端/客户端；测试数包含非审计范围 crate |
 
 协议数量只能说明“消息覆盖面”，不能等同于功能完成度。例如 Rust 实现了 78 种入站消息，但其中 `BuyItemBack` 是空处理；反之一个复杂系统也可能只复用少数消息。
 
@@ -45,7 +45,7 @@
 | 子系统 | 状态 | 已完成/已对齐 | 未完成/主要缺口 |
 |---|---|---|---|
 | 账号、登录、选角、会话 | ◐ | 原版注册/修改密码协议、登录、创建/删除角色（上限 4）、选角进游戏、角色名/账号/密码校验、角色最后登录时间；单账号单会话；阶段闸门；账号文本存档；自动建号改为显式演示开关（默认关闭） | 二级密码/安全锁、防沉迷、GM/账号管理；口令散列与明文 TCP 仍是演示级 |
-| 静态数据加载 | ◐ | `Setup.ini`、`GameData.db`（物品/怪物/技能等）、`MapInfo.txt`、`.map`、`.Lib`、NPC 脚本、Drops、Routes、SpawnTick、MonsterRarity、ExpList、Localization | 原版完整配置面（任务、商城、租赁、行会战、自动回收等配置）未加载 |
+| 静态数据加载 | ◐ | `Setup.ini`、`Mines.ini`（矿区产出配置，2027-01-01 续七）、`GameData.db`（物品/怪物/技能等）、`MapInfo.txt`、`.map`、`.Lib`、NPC 脚本、Drops、Routes、SpawnTick、MonsterRarity、ExpList、Localization | 原版完整配置面（任务、商城、租赁、行会战、自动回收等配置）未加载 |
 | 地图、移动、传送、视野 | ◐ | 走路/跑步、格子可达性、换图、NPC 传送、大地图搜索/坐标传送、`DataRange=16`、视野增量同步、空间桶 tick 同步 | 地图门/机关 `Opendoor`、地震/天气/昼夜、地图事件脚本、全部 `MapInfo` 属性尚未生效 |
 | 刷怪、巡逻、波次、稀有度 | ✅ | `RESPAWN`、路线巡逻、`ROUTE`、`TICKS`、`SAVETIME` 跨重启、`RespawnSaves`、玩家数波次倍率、`SpawnMultiplier`、稀有度缩放 | 特殊怪物自身 AI 不在此项；部分高级刷怪限制未覆盖 |
 | 怪物 AI、宠物 AI | ◐ | 通用近战/远程、守卫、出生保护、移动/攻击冷却、巡逻、基础召唤兽随主人/攻击、部分 Buff/中毒 | 原版 212 个怪物类文件的特殊阶段、召唤、反伤、分裂、麻痹、冰冻、遁地、陷阱、攻城怪等绝大多数未移植；智能宠物系统未实现 |

@@ -6173,6 +6173,18 @@
     }
 
     #[test]
+    fn runtime_loads_mines_ini_config() {
+        // C# `Settings.LoadMines`：RuntimeState 构造时读取 `Configs/Mines.ini`（真实配置），
+        // 替代此前硬编码的两套默认矿区。
+        let guard = test_guard();
+        assert_eq!(guard.mine_sets.first().map(|s| s.name.as_str()), Some("BichonMines"),
+            "Configs/Mines.ini 的 Mine0 应作为第一套矿区加载");
+        assert_eq!(guard.mine_sets[0].total_slots, 120);
+        assert_eq!(guard.mine_sets[0].drops[0].item_name, "金矿");
+        assert_eq!(guard.mine_sets[0].drops[0].min_slot, 1);
+    }
+
+    #[test]
     fn mining_payout_applies_mine_rate_percent_bonus() {
         // C# `Attack:3398`：`Next(100) < (Mine.DropRate + Stats[Stat.MineRatePercent])`。
         // MineRatePercent（C# Stat=103，装备 `属性_挖矿速度%` + Buff stats 103 聚合）并入产出掷骰。

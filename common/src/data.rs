@@ -178,6 +178,58 @@ pub fn default_mine_sets() -> Vec<MineSet> {
     vec![MineSet::new(1, "黑铁矿区"), MineSet::new(2, "宝石矿区")]
 }
 
+/// C# `Settings.LoadMines`（`Server/Settings.cs:1927-1967`）：读取 `Configs/Mines.ini`。
+/// 文件缺失时用两套默认矿区（C# 行为一致）；节 `Mine{i}` 以 `SpotRegenRate != 255`
+/// 为存在判据（C# `InIReader.ReadByte` 缺键返回 255），产出段以 `D{j}-MinSlot != 255`
+/// 为判据；键缺失时回退 C# `MineSet` 构造默认（5/80/25/10/100）。
+pub fn load_mine_sets(root: &Path) -> Vec<MineSet> {
+    let path = root.join("Configs").join("Mines.ini");
+    let Ok(config) = IniConfig::load(&path) else {
+        return default_mine_sets();
+    };
+    let byte_or = |section: &str, key: &str, default: u8| -> u8 {
+        let v = config.i32(section, key, default as i32);
+        v.clamp(0, 255) as u8
+    };
+    let mut out = Vec::new();
+    let mut i = 0u32;
+    loop {
+        let section = format!("Mine{i}");
+        if byte_or(&section, "SpotRegenRate", 255) == 255 {
+            break;
+        }
+        let mut set = MineSet {
+            name: config.get_or(&section, "Name", "").to_string(),
+            spot_regen_rate: byte_or(&section, "SpotRegenRate", 5),
+            max_stones: byte_or(&section, "MaxStones", 80),
+            hit_rate: byte_or(&section, "HitRate", 25),
+            drop_rate: byte_or(&section, "DropRate", 10),
+            total_slots: byte_or(&section, "TotalSlots", 100) as u32,
+            drops: Vec::new(),
+        };
+        let mut j = 0u32;
+        loop {
+            let drop_key = format!("D{j}");
+            if byte_or(&section, &format!("{drop_key}-MinSlot"), 255) == 255 {
+                break;
+            }
+            set.drops.push(MineDrop {
+                item_name: config.get_or(&section, &format!("{drop_key}-ItemName"), "").to_string(),
+                min_slot: byte_or(&section, &format!("{drop_key}-MinSlot"), 255),
+                max_slot: byte_or(&section, &format!("{drop_key}-MaxSlot"), 255),
+                min_dura: byte_or(&section, &format!("{drop_key}-MinDura"), 255),
+                max_dura: byte_or(&section, &format!("{drop_key}-MaxDura"), 255),
+                bonus_chance: byte_or(&section, &format!("{drop_key}-BonusChance"), 255),
+                max_bonus_dura: byte_or(&section, &format!("{drop_key}-MaxBonusDura"), 255),
+            });
+            j += 1;
+        }
+        out.push(set);
+        i += 1;
+    }
+    out
+}
+
 /// MapInfo.txt 中的 RESPAWN(X,Y,怪物编号,数量,范围,间隔,随机间隔,朝向,刷怪编号)。
 /// 可选后缀：`ROUTE[巡逻路线]` / `SAVETIME` / `TICKS(n)`（对应 C# `RespawnInfo`）。
 #[derive(Clone, Debug, Default)]
@@ -2328,6 +2380,78 @@ pub fn parse_conquest_info_list(path: &Path) -> Result<Vec<ConquestInfo>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_mine_sets_reads_mines_ini() {
+        // C# `Settings.LoadMines`：节 `Mine{i}` 以 SpotRegenRate!=255 为判据，
+        // 产出段以 `D{j}-MinSlot != 255` 结束；键缺失回退 MineSet 构造默认。
+        let dir = std::env::temp_dir().join(format!("rustcrystal-mines-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("Configs")).unwrap();
+        let ini = "\
+[Mine0]
+Name=测试矿区
+SpotRegenRate=7
+MaxStones=60
+HitRate=30
+DropRate=15
+TotalSlots=50
+D0-ItemName=金矿
+D0-MinSlot=1
+D0-MaxSlot=2
+D0-MinDura=3
+D0-MaxDura=16
+D0-BonusChance=20
+D0-MaxBonusDura=10
+D1-ItemName=银矿
+D1-MinSlot=3
+D1-MaxSlot=20
+D2-MinSlot=255
+
+[Mine1]
+SpotRegenRate=5
+
+[Mine2]
+SpotRegenRate=255
+";
+        fs::write(dir.join("Configs").join("Mines.ini"), ini).unwrap();
+        let sets = load_mine_sets(&dir);
+        assert_eq!(sets.len(), 2, "Mine2 的 SpotRegenRate=255 应终止节循环");
+        assert_eq!(sets[0].name, "测试矿区");
+        assert_eq!(sets[0].spot_regen_rate, 7);
+        assert_eq!(sets[0].max_stones, 60);
+        assert_eq!(sets[0].hit_rate, 30);
+        assert_eq!(sets[0].drop_rate, 15);
+        assert_eq!(sets[0].total_slots, 50);
+        assert_eq!(sets[0].drops.len(), 2, "D2-MinSlot=255 应终止产出段循环");
+        assert_eq!(sets[0].drops[0].item_name, "金矿");
+        assert_eq!((sets[0].drops[0].min_slot, sets[0].drops[0].max_slot), (1, 2));
+        assert_eq!((sets[0].drops[0].min_dura, sets[0].drops[0].max_dura), (3, 16));
+        assert_eq!((sets[0].drops[0].bonus_chance, sets[0].drops[0].max_bonus_dura), (20, 10));
+        assert_eq!(sets[0].drops[1].item_name, "银矿");
+        // 缺失键回退 C# `MineSet` 默认（BonusChance=0/MaxBonusDura=1 为 C# MineDrop 字段默认，
+        // 但 LoadMines 以 255 为读取缺省——按 C# 行为取 255）。
+        assert_eq!((sets[0].drops[1].bonus_chance, sets[0].drops[1].max_bonus_dura), (255, 255));
+        // Mine1 只有 SpotRegenRate：其余键回退 MineSet 构造默认（5/80/25/10/100）。
+        assert_eq!(sets[1].name, "");
+        assert_eq!((sets[1].max_stones, sets[1].hit_rate), (80, 25));
+        assert_eq!((sets[1].drop_rate, sets[1].total_slots), (10, 100));
+        assert!(sets[1].drops.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_mine_sets_falls_back_to_defaults_when_missing() {
+        // C# `LoadMines`：文件不存在时加入两套默认矿区（MineSet(1)/MineSet(2)）。
+        let dir = std::env::temp_dir().join(format!("rustcrystal-mines-none-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sets = load_mine_sets(&dir);
+        let defaults = default_mine_sets();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].name, defaults[0].name);
+        assert_eq!(sets[0].total_slots, defaults[0].total_slots);
+        assert_eq!(sets[0].drops.len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn loads_existing_crystal_data() {

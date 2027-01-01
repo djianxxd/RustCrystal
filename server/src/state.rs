@@ -1758,7 +1758,7 @@ impl RuntimeState {
             pending_teleports: Vec::new(),
             retry_casts: Vec::new(),
             spell_objects: Vec::new(),
-            mine_sets: rustcrystal_common::data::default_mine_sets(),
+            mine_sets: rustcrystal_common::data::load_mine_sets(root),
             mine_spots: std::collections::HashMap::new(),
             next_spell_object_id: 0x4000_0000,
             next_enter_seq: 1,

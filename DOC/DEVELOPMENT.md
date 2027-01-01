@@ -487,7 +487,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-dist.ps1
   - `StonesLeft == 0`：`Next(time) > LastRegenTick` 时再生（`+SpotRegenRate*60*1000`，`stones = rand(MaxStones)`）。
 - `server/src/items.rs`：`mine_payout`（C# `GetMinePayout:958-994`：背包满 return、`slot = rand(TotalSlots)`、slot 段匹配 → `make_item` + 矿石持久 `(min+rand(range))*1000` + `Next(100) <= BonusChance` 追加 `rand(MaxBonusDura)*1000` → `bag_add_item` + `NewItemInfo`/`GainedItem`）；`damage_mining_weapon`（`DamageItem` 对齐）。
 - 测试：`magic_tests.rs` 新增 4 项——`mining_requires_pickaxe_and_mine_zone`（无锄/非矿区均静默）、`mining_attack_queues_delayed_mine_effect`（排队 `+400ms`、`StonesLeft` 递减、持久扣减、pump 后 `MapEffect{effect:12,value:朝向}` + Rubble 方向 +1 + `ObjectSpell{spell:201}`）、`mining_payout_grants_ore_with_dura`（金矿 827 入包、持久 3000..16000）、`mining_exhausted_spot_regens_stones`（耗尽再生）。验证：`cargo test --workspace -- --test-threads=1` 全绿 **390** 项（client 102、common 56、guiedit 24、microgateway 30、server 164、tools 14）。（续五新增 `mining_payout_applies_mine_rate_percent_bonus` 后为 **391** 项，server 165。）
-- 边界：`Mines.ini` 自定义矿区配置未读取（用 C# 默认两套）；SDL3 客户端已接 `S.MapEffect(141)` 的挖矿动画（`SpellEffect.Mine=12` 时在碎屑位置显示短暂"碎石"飘字近似原版粒子效果）。（`MineRatePercent` 已于续五建模，见下节。）
+- 边界：SDL3 客户端已接 `S.MapEffect(141)` 的挖矿动画（`SpellEffect.Mine=12` 时在碎屑位置显示短暂"碎石"飘字近似原版粒子效果）。（`MineRatePercent` 已于续五建模、`Mines.ini` 已于续七读取，见下节。）
 
 ### 阶段 40 续五：`MineRatePercent`（挖矿产出加成属性）建模
 
@@ -511,3 +511,12 @@ C# 真值源：`Map.cs:2348` 战吼命中怪物时 `target.Target = player; targ
 - `server/src/world.rs`：`process_monster_batch` 目标选择前置锁定校验——不在同图玩家列表（换图/下线）、隐身、安全区、守卫不可攻击平民或超出 `DATA_RANGE(16)` 时清除并回退最近玩家选择；有效则无视怪物 `view` 直接锁定（C# 校验用 `DataRange` 而非 `ViewRange`，战吼可把视野外的怪拉过来）。简化：C# `ProcessSearch` 的 `Next(3)==0` 换目标随机未建模，锁定期间保持不变（`FindTarget` 本身也偏向最近玩家，差异极小）。
 - 测试：`magic_tests.rs` 新增 `battle_cry_locks_monster_target_until_out_of_data_range`——战吼后 `forced_target_session == 施法者会话`；施法者走出视野(8)但留在 16 内时怪物仍追击一步（向西 6）；怪物移到 28 格外后下一 tick 锁定清除。
 - 验证：`cargo test --workspace -- --test-threads=1` 全绿 **392** 项（client 102、common 56、guiedit 24、microgateway 30、server 166、tools 14）。
+
+### 阶段 40 续七：`Mines.ini` 自定义矿区配置读取
+
+C# 真值源：`Settings.LoadMines`（`Server/Settings.cs:1927-1967`）——文件不存在时加入 `MineSet(1)`/`MineSet(2)` 两套默认并落盘；存在时按节 `Mine{i}` 读取，以 `SpotRegenRate != 255` 为节存在判据（`InIReader.ReadByte` 缺键返回 255），产出段以 `D{j}-MinSlot != 255` 为判据；键缺失回退 `MineSet` 构造默认（SpotRegenRate=5/MaxStones=80/HitRate=25/DropRate=10/TotalSlots=100）。
+
+- `common/src/data.rs`：新增 `load_mine_sets(root)` 读取 `Configs/Mines.ini`（复用 `IniConfig`）；`MineSet.total_slots` 由 `u8` 读取后升为 `u32` 存储；真实配置 `Mine0=BichonMines`（TotalSlots=120，金矿/银矿/铜矿/黑铁矿石）与 `Mine1=MineralMines` 均可解析。
+- `server/src/state.rs`：`RuntimeState` 构造由 `default_mine_sets()` 改为 `load_mine_sets(root)`。
+- 测试：`common` 新增 `load_mine_sets_reads_mines_ini`（自定义值/产出段 255 终止/缺键回退默认）与 `load_mine_sets_falls_back_to_defaults_when_missing`；`server` 新增 `runtime_loads_mines_ini_config`（真实 `Configs/Mines.ini` 经 `test_guard` 加载断言）。
+- 验证：`cargo test --workspace -- --test-threads=1` 全绿 **395** 项（client 102、common 58、guiedit 24、microgateway 30、server 167、tools 14）。
